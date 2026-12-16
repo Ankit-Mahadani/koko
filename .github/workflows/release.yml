@@ -34,8 +34,37 @@ jobs:
         shell: pwsh
         run: cargo build --release --bin koko-app
 
+      - name: Upload unsigned koko-app.exe for SignPath
+        if: ${{ vars.SIGNPATH_ORG_ID != '' && vars.SIGNPATH_PROJECT_SLUG != '' }}
+        id: upload_koko_app
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-koko-app
+          path: target/release/koko-app.exe
+          retention-days: 1
+
+      - name: Sign koko-app.exe (SignPath Foundation)
+        if: ${{ vars.SIGNPATH_ORG_ID != '' && vars.SIGNPATH_PROJECT_SLUG != '' }}
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: '${{ secrets.SIGNPATH_API_TOKEN }}'
+          organization-id: '${{ vars.SIGNPATH_ORG_ID }}'
+          project-slug: '${{ vars.SIGNPATH_PROJECT_SLUG }}'
+          signing-policy-slug: '${{ vars.SIGNPATH_POLICY_SLUG || ''release-signing'' }}'
+          github-artifact-id: '${{ steps.upload_koko_app.outputs.artifact-id }}'
+          wait-for-completion: true
+          output-artifact-directory: 'signed-koko-app'
+
+      - name: Restore SignPath-signed koko-app.exe
+        if: ${{ vars.SIGNPATH_ORG_ID != '' && vars.SIGNPATH_PROJECT_SLUG != '' }}
+        shell: pwsh
+        run: |
+          $signed = Get-ChildItem -Path "signed-koko-app" -Filter "koko-app.exe" -Recurse | Select-Object -First 1
+          if (-not $signed) { throw "Signed koko-app.exe not found in signed-koko-app/" }
+          Copy-Item -Force $signed.FullName "target/release/koko-app.exe"
+
       - name: Azure Login for Artifact Signing
-        if: ${{ vars.AZURE_SIGNING_ENDPOINT != '' }}
+        if: ${{ vars.SIGNPATH_ORG_ID == '' && vars.AZURE_SIGNING_ENDPOINT != '' }}
         uses: azure/login@v3
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
@@ -43,7 +72,7 @@ jobs:
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
       - name: Sign koko-app.exe (Azure Artifact Signing)
-        if: ${{ vars.AZURE_SIGNING_ENDPOINT != '' }}
+        if: ${{ vars.SIGNPATH_ORG_ID == '' && vars.AZURE_SIGNING_ENDPOINT != '' }}
         uses: azure/artifact-signing-action@v2
         with:
           endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
@@ -55,7 +84,7 @@ jobs:
           timestamp-digest: 'SHA256'
 
       - name: Sign koko-app.exe (PFX / Self-Signed fallback)
-        if: ${{ vars.AZURE_SIGNING_ENDPOINT == '' }}
+        if: ${{ vars.SIGNPATH_ORG_ID == '' && vars.AZURE_SIGNING_ENDPOINT == '' }}
         env:
           CODESIGN_PFX_BASE64: ${{ secrets.CODESIGN_PFX_BASE64 }}
           CODESIGN_PFX_PASSWORD: ${{ secrets.CODESIGN_PFX_PASSWORD }}
@@ -70,8 +99,37 @@ jobs:
           cargo build --release --bin koko --features embed-setup
           Remove-Item -Force -ErrorAction SilentlyContinue "target/release/koko-app.exe"
 
+      - name: Upload unsigned koko.exe for SignPath
+        if: ${{ vars.SIGNPATH_ORG_ID != '' && vars.SIGNPATH_PROJECT_SLUG != '' }}
+        id: upload_koko_installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-koko-installer
+          path: target/release/koko.exe
+          retention-days: 1
+
+      - name: Sign koko.exe (SignPath Foundation)
+        if: ${{ vars.SIGNPATH_ORG_ID != '' && vars.SIGNPATH_PROJECT_SLUG != '' }}
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: '${{ secrets.SIGNPATH_API_TOKEN }}'
+          organization-id: '${{ vars.SIGNPATH_ORG_ID }}'
+          project-slug: '${{ vars.SIGNPATH_PROJECT_SLUG }}'
+          signing-policy-slug: '${{ vars.SIGNPATH_POLICY_SLUG || ''release-signing'' }}'
+          github-artifact-id: '${{ steps.upload_koko_installer.outputs.artifact-id }}'
+          wait-for-completion: true
+          output-artifact-directory: 'signed-koko-installer'
+
+      - name: Restore SignPath-signed koko.exe
+        if: ${{ vars.SIGNPATH_ORG_ID != '' && vars.SIGNPATH_PROJECT_SLUG != '' }}
+        shell: pwsh
+        run: |
+          $signed = Get-ChildItem -Path "signed-koko-installer" -Filter "koko.exe" -Recurse | Select-Object -First 1
+          if (-not $signed) { throw "Signed koko.exe not found in signed-koko-installer/" }
+          Copy-Item -Force $signed.FullName "target/release/koko.exe"
+
       - name: Sign koko.exe (Azure Artifact Signing)
-        if: ${{ vars.AZURE_SIGNING_ENDPOINT != '' }}
+        if: ${{ vars.SIGNPATH_ORG_ID == '' && vars.AZURE_SIGNING_ENDPOINT != '' }}
         uses: azure/artifact-signing-action@v2
         with:
           endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
@@ -83,7 +141,7 @@ jobs:
           timestamp-digest: 'SHA256'
 
       - name: Sign koko.exe (PFX / Self-Signed fallback)
-        if: ${{ vars.AZURE_SIGNING_ENDPOINT == '' }}
+        if: ${{ vars.SIGNPATH_ORG_ID == '' && vars.AZURE_SIGNING_ENDPOINT == '' }}
         env:
           CODESIGN_PFX_BASE64: ${{ secrets.CODESIGN_PFX_BASE64 }}
           CODESIGN_PFX_PASSWORD: ${{ secrets.CODESIGN_PFX_PASSWORD }}
@@ -94,19 +152,20 @@ jobs:
 
       - name: Verify release code signature
         env:
-          USING_AZURE: ${{ vars.AZURE_SIGNING_ENDPOINT != '' }}
-          USING_PFX: ${{ secrets.CODESIGN_PFX_BASE64 != '' && secrets.CODESIGN_PFX_PASSWORD != '' }}
+          USING_SIGNPATH: ${{ vars.SIGNPATH_ORG_ID != '' && vars.SIGNPATH_PROJECT_SLUG != '' }}
+          USING_AZURE: ${{ vars.SIGNPATH_ORG_ID == '' && vars.AZURE_SIGNING_ENDPOINT != '' }}
+          USING_PFX: ${{ vars.SIGNPATH_ORG_ID == '' && vars.AZURE_SIGNING_ENDPOINT == '' && secrets.CODESIGN_PFX_BASE64 != '' && secrets.CODESIGN_PFX_PASSWORD != '' }}
         shell: pwsh
         run: |
           $sig = Get-AuthenticodeSignature "target/release/koko.exe"
           Write-Output "Authenticode Status: $($sig.Status)"
           Write-Output "Subject: $($sig.SignerCertificate.Subject)"
           Write-Output "Issuer:  $($sig.SignerCertificate.Issuer)"
-          if (($env:USING_AZURE -eq 'true' -or $env:USING_PFX -eq 'true') -and $sig.Status -ne 'Valid') {
+          if (($env:USING_SIGNPATH -eq 'true' -or $env:USING_AZURE -eq 'true' -or $env:USING_PFX -eq 'true') -and $sig.Status -ne 'Valid') {
             throw "Expected Valid CA signature on target/release/koko.exe, got $($sig.Status): $($sig.StatusMessage)"
           }
           if ($sig.Status -ne 'Valid') {
-            Write-Output "::warning::koko.exe is self-signed ($($sig.Status)). Configure Azure Artifact Signing or CODESIGN_PFX_BASE64 secrets (see docs/CODESIGNING.md) so Smart App Control & SmartScreen trust it."
+            Write-Output "::warning::koko.exe is self-signed ($($sig.Status)). Set SIGNPATH_ORG_ID + SIGNPATH_PROJECT_SLUG variables (with SIGNPATH_API_TOKEN secret) or CA secrets (see docs/CODESIGNING.md) so Smart App Control & SmartScreen trust it."
           }
 
       - name: Prepare release artifacts & manifest

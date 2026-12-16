@@ -163,6 +163,14 @@ See [docs/PRIVACY.md](docs/PRIVACY.md) for full details.
 
 ---
 
+## Code Signing Policy
+
+Free code signing provided by [SignPath.io](https://signpath.io/), using a certificate by the [SignPath Foundation](https://signpath.org/).
+
+Official Windows releases (`koko-app.exe` runtime and `koko.exe` installer) are built cleanly from `main` via GitHub Actions and verified against [SignPath](https://signpath.io/) signing policies so published binaries remain tamper-evident and trusted on Windows 11. See [docs/CODESIGNING.md](docs/CODESIGNING.md) for CI configuration details.
+
+---
+
 ## License
 
 [MIT](Cargo.toml)

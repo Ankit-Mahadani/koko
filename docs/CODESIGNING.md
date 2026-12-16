@@ -6,7 +6,22 @@ Koko's build & release workflow ([`.github/workflows/release.yml`](../.github/wo
 
 ---
 
-## Option A: Microsoft Azure Artifact Signing (Recommended for Smart App Control)
+## Option A: SignPath Foundation (Free for Open Source, Recommended globally)
+
+SignPath issues free, trusted Authenticode certificates to qualifying open-source projects worldwide (including India) without hardware USB tokens.
+
+1. Apply for open-source signing at <https://about.signpath.io/product/open-source> for `https://github.com/Ankit-Mahadani/koko`.
+2. In your SignPath dashboard, generate a **CI User API Token** and note your **Organization ID**, **Project Slug**, and **Signing Policy Slug** (usually `release-signing`).
+3. In GitHub → **Settings → Secrets and variables → Actions**:
+   - **Secret**: `SIGNPATH_API_TOKEN`
+   - **Variables**:
+     - `SIGNPATH_ORG_ID` *(your SignPath Organization GUID)*
+     - `SIGNPATH_PROJECT_SLUG` *(your SignPath Project Slug)*
+     - `SIGNPATH_POLICY_SLUG` *(optional — defaults to `release-signing`)*
+
+---
+
+## Option B: Microsoft Azure Artifact Signing (US / Canada Individuals & Supported Org Regions)
 
 Azure Artifact Signing issues short-lived certificates chaining directly to the **Microsoft Trusted Root Program**, which clears **Smart App Control** immediately without waiting weeks to build SmartScreen reputation.
 
@@ -26,7 +41,7 @@ Every push to `main` will now automatically sign both `koko-app.exe` and `koko.e
 
 ---
 
-## Option B: Commercial OV / EV Code-Signing `.pfx` Certificate
+## Option C: Commercial OV / EV Code-Signing `.pfx` Certificate
 
 If you purchase an Authenticode `.pfx` certificate (Sectigo, DigiCert, SSL.com, etc.):
 
