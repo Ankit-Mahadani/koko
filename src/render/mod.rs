@@ -37,7 +37,10 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows_numerics::{Matrix3x2, Vector2};
 
-use crate::app::{days_in_month, first_weekday_mon0, month_name, AppState, InputTarget, ReactionPhase};
+use crate::app::{
+    days_in_month, first_weekday_mon0, month_name, AppState, CreatorKind, InputTarget,
+    ReactionPhase,
+};
 use crate::pet::Mood;
 use crate::providers::hud::HudKind;
 use crate::providers::lyrics::{LyricsData, LyricsState};
@@ -45,7 +48,10 @@ use crate::providers::metrics::MetricKind;
 use crate::providers::screentime::format_duration_short;
 use crate::providers::updater::{local_build_rev, local_tag_display, UpdateState, LOCAL_VERSION};
 use crate::providers::weather::WeatherState;
-use crate::settings::{CollapsedStyle, PetSkin, ThemePreset};
+use crate::settings::{
+    CollapsedStyle, CustomSkinShape, InteractionFreq, PetSkin, ThemePreset, STYLE_PALETTE,
+    THEME_BG_PALETTE,
+};
 use crate::ui::{
     AiSubView, DipRect, DockSubView, FocusSubView, GamesSubView, IslandLayout, IslandTab,
     ScreenTimeRange, SystemSubView, CAL_QUICK_NOTES, CANVAS_HEIGHT_DIP, CANVAS_WIDTH_DIP,
@@ -107,6 +113,7 @@ pub struct DCompRenderer {
     subtitle_format: IDWriteTextFormat,
     small_format: IDWriteTextFormat,
     center_small_format: IDWriteTextFormat,
+    chess_piece_format: IDWriteTextFormat,
     swapchain: IDXGISwapChain1,
     dcomp_device: IDCompositionDevice,
     _dcomp_target: IDCompositionTarget,
@@ -174,6 +181,12 @@ impl DCompRenderer {
             10.5,
             DWRITE_TEXT_ALIGNMENT_CENTER,
         )?;
+        let chess_piece_format = create_text_format(
+            &dwrite_factory,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            15.5,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        )?;
 
         let (phys_w, phys_h) = canvas_physical_size(dpi);
         let dxgi_adapter = unsafe { dxgi_device.GetAdapter()? };
@@ -237,6 +250,7 @@ impl DCompRenderer {
             subtitle_format,
             small_format,
             center_small_format,
+            chess_piece_format,
             swapchain,
             dcomp_device,
             _dcomp_target: dcomp_target,
@@ -309,12 +323,25 @@ impl DCompRenderer {
                     radiusY: layout.radius,
                 };
 
-                // Pill glass background styled by selected ThemePreset.
-                let base_bg = match state.store.theme_preset {
-                    ThemePreset::Obsidian => rgba(0.047, 0.055, 0.082, 0.94),
-                    ThemePreset::Frosted => rgba(0.115, 0.135, 0.190, 0.88),
-                    ThemePreset::Neon => rgba(0.035, 0.045, 0.105, 0.95),
-                    ThemePreset::Rose => rgba(0.110, 0.055, 0.085, 0.94),
+                // Pill glass background styled by selected ThemePreset or Custom Theme.
+                let active_custom_th = state
+                    .store
+                    .active_custom_theme
+                    .and_then(|i| state.store.custom_themes.get(i));
+                let base_bg = if let Some(ct) = active_custom_th {
+                    rgba(
+                        ct.bg_rgb.0 as f32 / 255.0,
+                        ct.bg_rgb.1 as f32 / 255.0,
+                        ct.bg_rgb.2 as f32 / 255.0,
+                        0.93,
+                    )
+                } else {
+                    match state.store.theme_preset {
+                        ThemePreset::Obsidian => rgba(0.047, 0.055, 0.082, 0.94),
+                        ThemePreset::Frosted => rgba(0.115, 0.135, 0.190, 0.88),
+                        ThemePreset::Neon => rgba(0.035, 0.045, 0.105, 0.95),
+                        ThemePreset::Rose => rgba(0.110, 0.055, 0.085, 0.94),
+                    }
                 };
                 self.brush.SetColor(&base_bg);
                 self.d2d_ctx.FillRoundedRectangle(&pill_rounded, &self.brush);
@@ -393,11 +420,20 @@ impl DCompRenderer {
                         None,
                     );
                 } else {
-                    let rim_col = match state.store.theme_preset {
-                        ThemePreset::Neon => rgba(0.32, 0.86, 1.0, 0.36 + 0.16 * hover_boost),
-                        ThemePreset::Rose => rgba(0.98, 0.52, 0.74, 0.30 + 0.14 * hover_boost),
-                        ThemePreset::Frosted => rgba(0.85, 0.92, 1.0, 0.24 + 0.14 * hover_boost),
-                        ThemePreset::Obsidian => rgba(1.0, 1.0, 1.0, 0.12 + 0.10 * hover_boost),
+                    let rim_col = if let Some(ct) = active_custom_th {
+                        rgba(
+                            ct.accent_rgb.0 as f32 / 255.0,
+                            ct.accent_rgb.1 as f32 / 255.0,
+                            ct.accent_rgb.2 as f32 / 255.0,
+                            0.38 + 0.16 * hover_boost,
+                        )
+                    } else {
+                        match state.store.theme_preset {
+                            ThemePreset::Neon => rgba(0.32, 0.86, 1.0, 0.36 + 0.16 * hover_boost),
+                            ThemePreset::Rose => rgba(0.98, 0.52, 0.74, 0.30 + 0.14 * hover_boost),
+                            ThemePreset::Frosted => rgba(0.85, 0.92, 1.0, 0.24 + 0.14 * hover_boost),
+                            ThemePreset::Obsidian => rgba(1.0, 1.0, 1.0, 0.12 + 0.10 * hover_boost),
+                        }
                     };
                     self.brush.SetColor(&rim_col);
                     self.d2d_ctx.DrawRoundedRectangle(&rim_rounded, &self.brush, 1.0, None);
@@ -451,9 +487,10 @@ impl DCompRenderer {
                                 SystemSubView::Stats.label(),
                                 SystemSubView::Weather.label(),
                                 SystemSubView::Notif.label(),
+                                SystemSubView::Settings.label(),
                             ];
                             self.draw_sub_tabs(
-                                &layout.sub_tabs,
+                                &layout.sys_sub_tabs,
                                 &labels,
                                 state.sys_sub_view as usize,
                                 ar,
@@ -470,6 +507,9 @@ impl DCompRenderer {
                                 }
                                 SystemSubView::Notif => {
                                     self.draw_notif_tab(state, layout, ar, ag, ab, ui_alpha)
+                                }
+                                SystemSubView::Settings => {
+                                    self.draw_settings_tab(state, layout, ar, ag, ab, ui_alpha)
                                 }
                             }
                         }
@@ -506,9 +546,10 @@ impl DCompRenderer {
                                 GamesSubView::TicTacToe.label(),
                                 GamesSubView::Reaction.label(),
                                 GamesSubView::KokoRun.label(),
+                                GamesSubView::Chess.label(),
                             ];
                             self.draw_sub_tabs(
-                                &layout.games_sub_tabs,
+                                &layout.sys_sub_tabs,
                                 &labels,
                                 state.games_sub_view as usize,
                                 ar,
@@ -1091,21 +1132,23 @@ impl DCompRenderer {
         let aw = arena.right - arena.left;
         let ah = arena.bottom - arena.top;
 
-        let sx = arena.left + 12.0 + (aw - 24.0) * state.mini_game.star_x;
-        let sy = arena.top + 8.0 + (ah - 22.0) * state.mini_game.star_y.clamp(0.0, 1.0);
-        let star_col = if state.mini_game.is_golden {
-            rgba(1.0, 0.84, 0.25, alpha)
-        } else {
-            rgba(ar, ag, ab, alpha)
-        };
         unsafe {
-            self.brush.SetColor(&star_col);
-            let star = D2D1_ELLIPSE {
-                point: vec2(sx, sy),
-                radiusX: if state.mini_game.is_golden { 6.5 } else { 5.0 },
-                radiusY: if state.mini_game.is_golden { 6.5 } else { 5.0 },
-            };
-            self.d2d_ctx.FillEllipse(&star, &self.brush);
+            for star in &state.mini_game.stars {
+                let sx = arena.left + 12.0 + (aw - 24.0) * star.x.clamp(0.0, 1.0);
+                let sy = arena.top + 8.0 + (ah - 22.0) * star.y.clamp(0.0, 1.0);
+                let star_col = if star.is_golden {
+                    rgba(1.0, 0.84, 0.25, alpha)
+                } else {
+                    rgba(ar, ag, ab, alpha)
+                };
+                self.brush.SetColor(&star_col);
+                let dot = D2D1_ELLIPSE {
+                    point: vec2(sx, sy),
+                    radiusX: if star.is_golden { 6.0 } else { 4.6 },
+                    radiusY: if star.is_golden { 6.0 } else { 4.6 },
+                };
+                self.d2d_ctx.FillEllipse(&dot, &self.brush);
+            }
         }
 
         let px = arena.left + aw * state.mini_game.paddle_x;
@@ -1412,15 +1455,15 @@ impl DCompRenderer {
             GamesSubView::StarCatch => {
                 let hdr = if state.mini_game.active {
                     format!(
-                        "Star Catcher  \u{2022}  Score {}  (Best {})  \u{2022}  {}s",
+                        "Star Catcher  \u{2022}  Score {}  (Best {})  \u{2022}  Stars {}",
                         state.mini_game.score,
                         state.store.game_best,
-                        state.mini_game.remaining_s.ceil() as u32
+                        state.mini_game.stars.len()
                     )
                 } else {
                     format!(
-                        "Star Catcher  \u{2022}  Best: {}  \u{2022}  Energy {}%",
-                        state.store.game_best, state.store.pet_energy
+                        "Star Catcher  \u{2022}  Best: {}  \u{2022}  Bounce & Double!",
+                        state.store.game_best
                     )
                 };
                 unsafe {
@@ -1440,7 +1483,7 @@ impl DCompRenderer {
                 if !state.mini_game.active {
                     unsafe {
                         self.draw_text_utf8(
-                            "Move mouse over the arena to catch stars!",
+                            "Bounce stars on your paddle — every bounce doubles!",
                             &self.small_format,
                             &D2D_RECT_F {
                                 left: layout.games_arena.left + 12.0,
@@ -1677,6 +1720,165 @@ impl DCompRenderer {
                     rgba(0.98, 0.99, 1.0, alpha),
                 );
             }
+            GamesSubView::Chess => {
+                self.draw_chess_game(state, layout, ar, ag, ab, alpha);
+            }
+        }
+    }
+
+    unsafe fn draw_chess_game(
+        &self,
+        state: &AppState,
+        layout: &IslandLayout,
+        ar: f32,
+        ag: f32,
+        ab: f32,
+        alpha: f32,
+    ) {
+        let g = &state.chess_game;
+        unsafe {
+            // Board container backdrop
+            let board_bg = DipRect {
+                left: layout.chess_cells[0].left - 2.0,
+                top: layout.chess_cells[0].top - 2.0,
+                right: layout.chess_cells[63].right + 2.0,
+                bottom: layout.chess_cells[63].bottom + 2.0,
+            };
+            self.fill_round_rect(board_bg, 6.0, rgba(0.05, 0.06, 0.09, 0.90 * alpha));
+
+            for (i, cell) in layout.chess_cells.iter().enumerate() {
+                let row = i / 8;
+                let col = i % 8;
+                let light_sq = (row + col) % 2 == 0;
+                let mut bg = if light_sq {
+                    rgba(0.32, 0.36, 0.45, 0.88 * alpha)
+                } else {
+                    rgba(0.13, 0.16, 0.22, 0.94 * alpha)
+                };
+                if g.last_move
+                    .is_some_and(|(from, to)| from as usize == i || to as usize == i)
+                {
+                    bg = rgba(ar * 0.55 + 0.14, ag * 0.55 + 0.14, ab * 0.35 + 0.06, 0.85 * alpha);
+                }
+                if g.selected == Some(i as u8) {
+                    bg = rgba(ar, ag, ab, 0.72 * alpha);
+                }
+                if g.in_check {
+                    if let Some(pc) = g.piece_at(i) {
+                        if pc.kind == crate::chess::ChessKind::King && pc.white == g.is_white_turn()
+                        {
+                            bg = rgba(0.88, 0.20, 0.28, 0.88 * alpha);
+                        }
+                    }
+                }
+                self.brush.SetColor(&bg);
+                self.d2d_ctx.FillRectangle(&to_d2d_rect(*cell), &self.brush);
+
+                if g.legal_targets.contains(&(i as u8)) {
+                    let cx = (cell.left + cell.right) * 0.5;
+                    let cy = (cell.top + cell.bottom) * 0.5;
+                    if g.piece_at(i).is_some() {
+                        let ring = D2D1_ELLIPSE {
+                            point: vec2(cx, cy),
+                            radiusX: 8.5,
+                            radiusY: 8.5,
+                        };
+                        self.brush.SetColor(&rgba(0.35, 0.96, 0.64, 0.85 * alpha));
+                        self.d2d_ctx.DrawEllipse(&ring, &self.brush, 1.5, None);
+                    } else {
+                        let dot = D2D1_ELLIPSE {
+                            point: vec2(cx, cy),
+                            radiusX: 3.1,
+                            radiusY: 3.1,
+                        };
+                        self.brush.SetColor(&rgba(0.35, 0.96, 0.64, 0.78 * alpha));
+                        self.d2d_ctx.FillEllipse(&dot, &self.brush);
+                    }
+                }
+
+                if let Some(pc) = g.piece_at(i) {
+                    let fg = if pc.white {
+                        rgba(0.98, 0.99, 1.0, alpha)
+                    } else {
+                        rgba(1.0, 0.42, 0.52, alpha)
+                    };
+                    let glyph_rect = D2D_RECT_F {
+                        left: cell.left,
+                        top: cell.top + 1.0,
+                        right: cell.right,
+                        bottom: cell.bottom,
+                    };
+                    self.draw_text_utf8(pc.symbol(), &self.chess_piece_format, &glyph_rect, fg);
+                }
+            }
+
+            let info_left = layout.chess_reset_btn.left;
+            let info_right = layout.chess_reset_btn.right;
+            let top = layout.sub_body.top + 8.0;
+            self.draw_text_utf8(
+                "Chess vs Koko",
+                &self.subtitle_format,
+                &D2D_RECT_F {
+                    left: info_left,
+                    top,
+                    right: info_right,
+                    bottom: top + 20.0,
+                },
+                rgba(0.96, 0.98, 1.0, 0.96 * alpha),
+            );
+            let status = match g.outcome {
+                Some(crate::chess::ChessOutcome::WhiteWins) => "Checkmate! You Win!",
+                Some(crate::chess::ChessOutcome::BlackWins) => "Checkmate! Koko Wins",
+                Some(crate::chess::ChessOutcome::Draw) => "Stalemate / Draw",
+                None if g.koko_think_at.is_some() => "Koko thinking...",
+                None if g.in_check => "CHECK! Protect King",
+                None => "Your Turn (White)",
+            };
+            self.draw_text_utf8(
+                status,
+                &self.small_format,
+                &D2D_RECT_F {
+                    left: info_left,
+                    top: top + 24.0,
+                    right: info_right,
+                    bottom: top + 46.0,
+                },
+                if g.in_check {
+                    rgba(1.0, 0.48, 0.48, 0.96 * alpha)
+                } else {
+                    rgba(0.76, 0.85, 0.98, 0.92 * alpha)
+                },
+            );
+            let legend = "White = You   Pink = Koko";
+            self.draw_text_utf8(
+                legend,
+                &self.small_format,
+                &D2D_RECT_F {
+                    left: info_left,
+                    top: top + 48.0,
+                    right: info_right,
+                    bottom: top + 68.0,
+                },
+                rgba(0.62, 0.70, 0.82, 0.86 * alpha),
+            );
+            let score = format!("You {}  •  Draw {}  •  Koko {}", g.your_wins, g.draws, g.koko_wins);
+            self.draw_text_utf8(
+                &score,
+                &self.small_format,
+                &D2D_RECT_F {
+                    left: info_left,
+                    top: top + 74.0,
+                    right: info_right,
+                    bottom: top + 96.0,
+                },
+                rgba(0.86, 0.92, 1.0, 0.92 * alpha),
+            );
+            self.draw_pill_button(
+                layout.chess_reset_btn,
+                "New Game",
+                rgba(ar, ag, ab, 0.28 * alpha),
+                rgba(0.98, 0.99, 1.0, alpha),
+            );
         }
     }
 
@@ -1884,10 +2086,10 @@ impl DCompRenderer {
                 );
             } else if state.mini_game.active {
                 let score_hdr = format!(
-                    "Star Catcher  \u{2022}  Score {}  (Best {})  \u{2022}  {}s",
+                    "Star Catcher  \u{2022}  Score {}  (Best {})  \u{2022}  Stars {}",
                     state.mini_game.score,
                     state.store.game_best,
-                    state.mini_game.remaining_s.ceil() as u32
+                    state.mini_game.stars.len()
                 );
                 self.draw_text_utf8(
                     &score_hdr,
@@ -2028,13 +2230,13 @@ impl DCompRenderer {
                 );
                 self.draw_pill_button(
                     layout.home_skin_btn,
-                    state.store.pet_skin.label(),
+                    state.active_skin_label(),
                     rgba(1.0, 1.0, 1.0, 0.08 * alpha),
                     rgba(0.94, 0.97, 1.0, alpha),
                 );
                 self.draw_pill_button(
                     layout.home_theme_btn,
-                    state.store.theme_preset.label(),
+                    state.active_theme_label(),
                     rgba(1.0, 1.0, 1.0, 0.08 * alpha),
                     rgba(0.94, 0.97, 1.0, alpha),
                 );
@@ -2467,6 +2669,258 @@ impl DCompRenderer {
                 "Set",
                 rgba(ar, ag, ab, 0.25 * alpha),
                 rgba(0.98, 0.99, 1.0, alpha),
+            );
+        }
+    }
+
+    unsafe fn draw_settings_tab(
+        &self,
+        state: &AppState,
+        layout: &IslandLayout,
+        ar: f32,
+        ag: f32,
+        ab: f32,
+        alpha: f32,
+    ) {
+        unsafe {
+            if let Some(kind) = state.creator_mode {
+                let heading = match kind {
+                    CreatorKind::Skin => "Add Custom Pet Skin  •  Pick Name, Shape & Color",
+                    CreatorKind::Theme => "Add Custom Theme  •  Pick Name, Glass & Accent",
+                };
+                self.draw_text_utf8(
+                    heading,
+                    &self.subtitle_format,
+                    &D2D_RECT_F {
+                        left: layout.sub_body.left,
+                        top: layout.sub_body.top + 4.0,
+                        right: layout.sub_body.right,
+                        bottom: layout.sub_body.top + 24.0,
+                    },
+                    rgba(0.96, 0.98, 1.0, 0.96 * alpha),
+                );
+
+                let typing = state.active_input == Some(InputTarget::CustomStyleName);
+                self.fill_round_rect(
+                    layout.creator_name_input,
+                    8.0,
+                    if typing {
+                        rgba(ar, ag, ab, 0.16 * alpha)
+                    } else {
+                        rgba(1.0, 1.0, 1.0, 0.08 * alpha)
+                    },
+                );
+                if typing {
+                    self.stroke_round_rect(
+                        layout.creator_name_input,
+                        8.0,
+                        rgba(ar, ag, ab, 0.88 * alpha),
+                        1.2,
+                    );
+                }
+                let display_name = if state.creator_name.is_empty() {
+                    if kind == CreatorKind::Skin {
+                        "Skin name (click to type)"
+                    } else {
+                        "Theme name (click to type)"
+                    }
+                } else {
+                    &state.creator_name
+                };
+                self.draw_text_utf8(
+                    display_name,
+                    &self.small_format,
+                    &D2D_RECT_F {
+                        left: layout.creator_name_input.left + 10.0,
+                        top: layout.creator_name_input.top + 6.0,
+                        right: layout.creator_name_input.right - 8.0,
+                        bottom: layout.creator_name_input.bottom - 4.0,
+                    },
+                    rgba(
+                        0.96,
+                        0.98,
+                        1.0,
+                        if state.creator_name.is_empty() { 0.56 } else { 0.96 } * alpha,
+                    ),
+                );
+
+                let style_lbl = match kind {
+                    CreatorKind::Skin => format!("Shape: {}", state.creator_shape.label()),
+                    CreatorKind::Theme => {
+                        let (bg_name, _, _, _) =
+                            THEME_BG_PALETTE[state.creator_bg_idx % THEME_BG_PALETTE.len()];
+                        format!("Glass: {bg_name}")
+                    }
+                };
+                self.draw_pill_button(
+                    layout.creator_style_btn,
+                    &style_lbl,
+                    rgba(1.0, 1.0, 1.0, 0.10 * alpha),
+                    rgba(0.96, 0.98, 1.0, alpha),
+                );
+
+                for (i, sw) in layout.creator_swatches.iter().enumerate() {
+                    let (r, g, b) = STYLE_PALETTE[i];
+                    let selected = i == (state.creator_color_idx % STYLE_PALETTE.len());
+                    self.fill_round_rect(
+                        *sw,
+                        8.0,
+                        rgba(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 0.92 * alpha),
+                    );
+                    if selected {
+                        self.stroke_round_rect(*sw, 8.0, rgba(1.0, 1.0, 1.0, 0.98 * alpha), 2.0);
+                    }
+                }
+
+                self.draw_pill_button(
+                    layout.creator_cancel_btn,
+                    "Cancel",
+                    rgba(1.0, 1.0, 1.0, 0.08 * alpha),
+                    rgba(0.90, 0.94, 0.98, alpha),
+                );
+                self.draw_pill_button(
+                    layout.creator_save_btn,
+                    "Save",
+                    rgba(ar, ag, ab, 0.34 * alpha),
+                    rgba(0.98, 0.99, 1.0, alpha),
+                );
+                return;
+            }
+
+            // Main Settings View
+            self.draw_pill_button(
+                layout.set_skin_cycle,
+                &format!("Pet Skin: {}", state.active_skin_label()),
+                rgba(1.0, 1.0, 1.0, 0.08 * alpha),
+                rgba(0.96, 0.98, 1.0, alpha),
+            );
+            self.draw_pill_button(
+                layout.set_skin_add,
+                "+ Skin",
+                rgba(ar, ag, ab, 0.24 * alpha),
+                rgba(0.98, 0.99, 1.0, alpha),
+            );
+            self.draw_pill_button(
+                layout.set_skin_del,
+                "Del",
+                if state.store.active_custom_skin.is_some() {
+                    rgba(0.98, 0.34, 0.38, 0.28 * alpha)
+                } else {
+                    rgba(1.0, 1.0, 1.0, 0.04 * alpha)
+                },
+                rgba(
+                    0.98,
+                    0.90,
+                    0.90,
+                    if state.store.active_custom_skin.is_some() { 0.96 } else { 0.35 } * alpha,
+                ),
+            );
+
+            self.draw_pill_button(
+                layout.set_theme_cycle,
+                &format!("Theme: {}", state.active_theme_label()),
+                rgba(1.0, 1.0, 1.0, 0.08 * alpha),
+                rgba(0.96, 0.98, 1.0, alpha),
+            );
+            self.draw_pill_button(
+                layout.set_theme_add,
+                "+ Theme",
+                rgba(ar, ag, ab, 0.24 * alpha),
+                rgba(0.98, 0.99, 1.0, alpha),
+            );
+            self.draw_pill_button(
+                layout.set_theme_del,
+                "Del",
+                if state.store.active_custom_theme.is_some() {
+                    rgba(0.98, 0.34, 0.38, 0.28 * alpha)
+                } else {
+                    rgba(1.0, 1.0, 1.0, 0.04 * alpha)
+                },
+                rgba(
+                    0.98,
+                    0.90,
+                    0.90,
+                    if state.store.active_custom_theme.is_some() { 0.96 } else { 0.35 } * alpha,
+                ),
+            );
+
+            self.draw_text_utf8(
+                "Interact:",
+                &self.small_format,
+                &D2D_RECT_F {
+                    left: layout.sub_body.left,
+                    top: layout.sub_body.top + 79.0,
+                    right: layout.sub_body.left + 80.0,
+                    bottom: layout.sub_body.top + 100.0,
+                },
+                rgba(0.84, 0.89, 0.96, 0.92 * alpha),
+            );
+            for (i, rect) in layout.set_interact_btns.iter().enumerate() {
+                let freq = InteractionFreq::ALL[i];
+                let active = state.store.interact_freq == freq;
+                self.draw_pill_button(
+                    *rect,
+                    freq.label(),
+                    if active {
+                        rgba(ar, ag, ab, 0.28 * alpha)
+                    } else {
+                        rgba(1.0, 1.0, 1.0, 0.06 * alpha)
+                    },
+                    rgba(0.97, 0.99, 1.0, alpha),
+                );
+            }
+
+            fn tog(b: bool, on: &'static str, off: &'static str) -> &'static str {
+                if b {
+                    on
+                } else {
+                    off
+                }
+            }
+            let chips = [
+                (
+                    layout.set_talk_btn,
+                    tog(state.store.koko_talk_enabled, "Talk: ON", "Talk: OFF"),
+                    state.store.koko_talk_enabled,
+                ),
+                (
+                    layout.set_voice_btn,
+                    tog(state.store.voice_tts_enabled, "Voice: ON", "Voice: OFF"),
+                    state.store.voice_tts_enabled,
+                ),
+                (
+                    layout.set_sfx_btn,
+                    tog(state.store.sound_fx_enabled, "SFX: ON", "SFX: OFF"),
+                    state.store.sound_fx_enabled,
+                ),
+                (
+                    layout.set_ambient_btn,
+                    tog(state.store.ambient_light_enabled, "Glow: ON", "Glow: OFF"),
+                    state.store.ambient_light_enabled,
+                ),
+            ];
+            for (rect, lbl, on) in chips {
+                self.draw_pill_button(
+                    rect,
+                    lbl,
+                    if on {
+                        rgba(ar, ag, ab, 0.22 * alpha)
+                    } else {
+                        rgba(1.0, 1.0, 1.0, 0.06 * alpha)
+                    },
+                    rgba(0.96, 0.98, 1.0, alpha),
+                );
+            }
+            let style_lbl = match state.store.collapsed_style {
+                CollapsedStyle::Standard => "Pill: Std",
+                CollapsedStyle::EyesOnly => "Pill: Eyes",
+                CollapsedStyle::ThinBar => "Pill: Thin",
+            };
+            self.draw_pill_button(
+                layout.set_style_btn,
+                style_lbl,
+                rgba(1.0, 1.0, 1.0, 0.08 * alpha),
+                rgba(0.96, 0.98, 1.0, alpha),
             );
         }
     }
@@ -3979,11 +4433,31 @@ impl DCompRenderer {
             }
         }
 
-        // Pet Skin accents behind/around eyes.
+        // Pet Skin accents behind/around eyes (supports built-in & user-added custom skins).
+        let (active_shape, sr, sg, sb) = if let Some(cs) = state
+            .store
+            .active_custom_skin
+            .and_then(|i| state.store.custom_skins.get(i))
+        {
+            (
+                Some(cs.shape),
+                cs.color_rgb.0 as f32 / 255.0,
+                cs.color_rgb.1 as f32 / 255.0,
+                cs.color_rgb.2 as f32 / 255.0,
+            )
+        } else {
+            let sh = match state.store.pet_skin {
+                PetSkin::Cat => Some(CustomSkinShape::CatEars),
+                PetSkin::Cyber => Some(CustomSkinShape::CyberVisor),
+                PetSkin::Ghost => Some(CustomSkinShape::HaloAura),
+                PetSkin::Classic => None,
+            };
+            (sh, ar, ag, ab)
+        };
         unsafe {
-            match state.store.pet_skin {
-                PetSkin::Cat => {
-                    self.brush.SetColor(&rgba(ar, ag, ab, 0.90));
+            match active_shape {
+                Some(CustomSkinShape::CatEars) => {
+                    self.brush.SetColor(&rgba(sr, sg, sb, 0.92));
                     let s = layout.pet_scale;
                     for dir in [-1.0f32, 1.0] {
                         let ex = base_x + dir * 13.0 * s;
@@ -4004,7 +4478,22 @@ impl DCompRenderer {
                         );
                     }
                 }
-                PetSkin::Cyber => {
+                Some(CustomSkinShape::BunnyEars) => {
+                    self.brush.SetColor(&rgba(sr, sg, sb, 0.92));
+                    let s = layout.pet_scale;
+                    for dir in [-1.0f32, 1.0] {
+                        let ex = base_x + dir * 10.5 * s;
+                        let ey = base_y - 9.0 * s;
+                        let _ = self.d2d_ctx.DrawLine(
+                            vec2(ex, ey + 1.5 * s),
+                            vec2(ex + dir * 2.0 * s, ey - 9.0 * s),
+                            &self.brush,
+                            3.0 * s,
+                            &self.round_stroke,
+                        );
+                    }
+                }
+                Some(CustomSkinShape::CyberVisor) => {
                     let s = layout.pet_scale;
                     let visor = DipRect {
                         left: base_x - 19.5 * s,
@@ -4012,20 +4501,20 @@ impl DCompRenderer {
                         right: base_x + 19.5 * s,
                         bottom: base_y + 7.8 * s,
                     };
-                    self.fill_round_rect(visor, 5.0 * s, rgba(0.05, 0.85, 1.0, 0.14));
-                    self.stroke_round_rect(visor, 5.0 * s, rgba(0.25, 0.95, 1.0, 0.72), 1.2 * s);
+                    self.fill_round_rect(visor, 5.0 * s, rgba(sr, sg, sb, 0.16));
+                    self.stroke_round_rect(visor, 5.0 * s, rgba(sr, sg, sb, 0.80), 1.2 * s);
                 }
-                PetSkin::Ghost => {
+                Some(CustomSkinShape::HaloAura) => {
                     let s = layout.pet_scale;
-                    self.brush.SetColor(&rgba(0.88, 0.94, 1.0, 0.22));
+                    self.brush.SetColor(&rgba(sr, sg, sb, 0.34));
                     let aura = D2D1_ELLIPSE {
                         point: vec2(base_x, base_y - 1.0 * s),
                         radiusX: 19.0 * s,
                         radiusY: 12.0 * s,
                     };
-                    self.d2d_ctx.DrawEllipse(&aura, &self.brush, 1.5 * s, None);
+                    self.d2d_ctx.DrawEllipse(&aura, &self.brush, 1.6 * s, None);
                 }
-                PetSkin::Classic => {}
+                None => {}
             }
         }
 

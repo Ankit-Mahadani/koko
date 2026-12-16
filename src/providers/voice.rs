@@ -37,13 +37,15 @@ static SFX_SAX_WAV: &[u8] = include_bytes!("../../assets/sfx_sax.wav");
 static SFX_ERROR_WAV: &[u8] = include_bytes!("../../assets/sfx_error.wav");
 static SFX_MYSTERY_WAV: &[u8] = include_bytes!("../../assets/sfx_mystery.wav");
 static SFX_FAAAH_WAV: &[u8] = include_bytes!("../../assets/sfx_faaah.wav");
+static SFX_RIZZ_WAV: &[u8] = include_bytes!("../../assets/sfx_rizz.wav");
+static SFX_OVERGAME_WAV: &[u8] = include_bytes!("../../assets/sfx_overgame.wav");
 
 const SYSTEM_AUDIO_SPEECH_THRESHOLD: f32 = 0.032;
 const MAX_TTS_MP3_BYTES: usize = 256 * 1024;
 const MAX_VOICE_CACHE: usize = 32;
 
 /// Situational sound effects (`<= 4.6s`, 16-bit low volume):
-/// - Rare meme clips (10-min cooldown): `SadAwe`, `Boom`, `Win`, `Hype`, `Overload`
+/// - Rare meme/music clips (10-min cooldown): `SadAwe`, `Boom`, `Win`, `Hype`, `Overload`, `Rizz`
 /// - Regular SFX clips (2.5-min cooldown): `SaxChill`, `ErrorBonk`, `MysterySpy`, `Faaah`
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SituationalSfx {
@@ -52,6 +54,8 @@ pub enum SituationalSfx {
     Win,
     Hype,
     Overload,
+    Rizz,
+    Overgame,
     SaxChill,
     ErrorBonk,
     MysterySpy,
@@ -71,7 +75,12 @@ impl SituationalSfx {
         match self {
             Self::Boom | Self::ErrorBonk | Self::Faaah => 2,
             Self::Win | Self::SadAwe => 3,
-            Self::Hype | Self::Overload | Self::SaxChill | Self::MysterySpy => 5,
+            Self::Hype
+            | Self::Overload
+            | Self::Rizz
+            | Self::Overgame
+            | Self::SaxChill
+            | Self::MysterySpy => 5,
         }
     }
 }
@@ -167,17 +176,21 @@ impl VoiceSpeaker {
             SituationalSfx::ErrorBonk => SFX_ERROR_WAV,
             SituationalSfx::MysterySpy => SFX_MYSTERY_WAV,
             SituationalSfx::Faaah => SFX_FAAAH_WAV,
+            SituationalSfx::Rizz => SFX_RIZZ_WAV,
+            SituationalSfx::Overgame => SFX_OVERGAME_WAV,
         };
         self.play_wav_bytes(wav, sfx.max_secs());
     }
 
-    /// Stops any active `PlaySoundW` sound FX / onboarding clip immediately.
+    /// Stops any active `PlaySoundW` sound FX / onboarding clip without interrupting active TTS speech.
     pub fn stop_sfx(&self) {
         if let Ok(mut until) = self.sfx_busy_until.lock() {
             *until = Instant::now();
         }
-        unsafe {
-            let _ = PlaySoundW(PCWSTR::null(), None, SND_FLAGS(0));
+        if !self.is_speaking.load(Ordering::Acquire) {
+            unsafe {
+                let _ = PlaySoundW(PCWSTR::null(), None, SND_FLAGS(0));
+            }
         }
     }
 
@@ -392,35 +405,52 @@ fn play_mp3_blocking(
     };
 
     let (lock, cvar) = &**done_signal;
-    if let Ok(mut done) = lock.lock() {
-        *done = false;
+    if let Ok(session) = player.PlaybackSession() {
+        if session
+            .PlaybackState()
+            .is_ok_and(|s| s == MediaPlaybackState::Playing || s == MediaPlaybackState::Paused)
+        {
+            let _ = player.Pause();
+        }
     }
     if player.SetSource(&source).is_err() {
         return false;
+    }
+    if let Ok(mut done) = lock.lock() {
+        *done = false;
     }
     if player.Play().is_err() {
         return false;
     }
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // Wait up to 15s for full spoken sentence completion so long phrases never pause mid-word.
+    let deadline = Instant::now() + Duration::from_secs(15);
     let mut finished_cleanly = false;
     if let Ok(mut done) = lock.lock() {
+        if *done {
+            finished_cleanly = true;
+        }
         while !*done {
             let now = Instant::now();
             if now >= deadline {
                 break;
             }
-            let wait_for = deadline.saturating_duration_since(now);
+            let wait_for = deadline.saturating_duration_since(now).min(Duration::from_millis(400));
             let res = cvar.wait_timeout(done, wait_for);
             match res {
-                Ok((guard, timeout)) => {
+                Ok((guard, _)) => {
                     done = guard;
                     if *done {
-                        finished_cleanly = true;
-                        break;
-                    }
-                    if timeout.timed_out() {
-                        break;
+                        let still_playing = player
+                            .PlaybackSession()
+                            .ok()
+                            .and_then(|s| s.PlaybackState().ok())
+                            .is_some_and(|st| st == MediaPlaybackState::Playing);
+                        if !still_playing {
+                            finished_cleanly = true;
+                            break;
+                        }
+                        *done = false;
                     }
                 }
                 Err(_) => break,
@@ -429,7 +459,7 @@ fn play_mp3_blocking(
     }
     if finished_cleanly {
         // Let the USB DAC / output buffer finish trailing consonants cleanly.
-        thread::sleep(Duration::from_millis(55));
+        thread::sleep(Duration::from_millis(65));
     }
 
     if let Ok(session) = player.PlaybackSession() {
@@ -547,19 +577,19 @@ pub fn normalize_for_tts(raw: &str) -> String {
             format!("{num} percent")
         } else {
             let mapped = match lower.as_str() {
-                "frfr" | "fr" => "for real,",
-                "ngl" => "not gonna lie,",
-                "tbh" => "to be honest,",
-                "ong" => "honestly,",
+                "frfr" | "fr" => "for real",
+                "ngl" => "not gonna lie",
+                "tbh" => "to be honest",
+                "ong" => "honestly",
                 "rn" => "right now",
                 "af" => "super",
-                "iykyk" => "if you know, you know",
+                "iykyk" => "if you know you know",
                 "brb" => "be right back",
                 "lol" | "lmao" => "haha",
                 "u" => "you",
                 "ur" => "your",
                 "ayo" => "hey!",
-                "bruh" => "hey,",
+                "bruh" => "hey",
                 "fam" => "friend",
                 "lowkey" => "kinda",
                 "deadass" => "seriously",

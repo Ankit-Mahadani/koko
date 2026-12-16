@@ -1,8 +1,9 @@
 //! Application state, screen time, AI usage, notifications, clipboard, focus, weather, and springs.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
+use crate::chess::{ChessGame, ChessOutcome};
 use crate::pet::{Mood, PetState, SpeechContext};
 use crate::providers::audio::{
     adjust_system_volume, list_output_devices, toggle_system_mute, AudioLevelSnapshot,
@@ -16,7 +17,7 @@ use crate::providers::lyrics::{
 use crate::providers::metrics::{MetricKind, MetricsSnapshot};
 use crate::providers::notifications::{NotificationSnapshot, ToastItem};
 use crate::providers::privacy::PrivacySnapshot;
-use crate::providers::screentime::{classify_ai_app, pretty_exe_label};
+use crate::providers::screentime::{classify_ai_app, classify_game_app, pretty_exe_label};
 use crate::providers::updater::{
     local_build_rev, UpdateState, LOCAL_VERSION, RELEASES_PAGE_URL,
 };
@@ -25,8 +26,9 @@ use crate::providers::weather::WeatherState;
 use crate::providers::{MediaCommand, MediaSnapshot};
 use crate::render::Spring;
 use crate::settings::{
-    parse_ymd_days, ymd_to_days, AppShortcut, CalEvent, CollapsedStyle, DailyScreenEntry,
-    KokoStore, RingLogger, ScreenTimeEntry, TodoItem,
+    parse_ymd_days, ymd_to_days, AppShortcut, CalEvent, CollapsedStyle, CustomPetSkin,
+    CustomSkinShape, CustomThemePreset, DailyScreenEntry, InteractionFreq, KokoStore, RingLogger,
+    ScreenTimeEntry, TodoItem, STYLE_PALETTE, THEME_BG_PALETTE,
 };
 use crate::ui::{
     collapsed_metrics_width, AiSubView, DockSubView, FocusSubView, GamesSubView, HitZone,
@@ -44,9 +46,15 @@ const SLEEP_IDLE_MS: u32 = 60_000;
 const FOCUS_PRESETS_MIN: [u32; 3] = [15, 25, 45];
 const AI_BUDGET_PRESETS_MIN: [u32; 3] = [60, 120, 240];
 const MEME_SFX_COOLDOWN: Duration = Duration::from_secs(600);
-const REGULAR_SFX_COOLDOWN: Duration = Duration::from_secs(150);
 const MIN_ANY_SFX_GAP: Duration = Duration::from_secs(20);
 const MAX_AUDIO_DURATION: Duration = Duration::from_secs(5);
+
+/// Active inline custom creator mode inside `Sys -> Settings`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreatorKind {
+    Skin,
+    Theme,
+}
 
 /// Active inline text input target inside the expanded island.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +64,7 @@ pub enum InputTarget {
     WeatherCity,
     UserName,
     DevRepo,
+    CustomStyleName,
 }
 
 /// Queued audio cue played by `platform/mod.rs` via `VoiceSpeaker`.
@@ -138,17 +147,26 @@ pub struct ShelfItem {
     pub path: String,
 }
 
-/// 20-second mouse-steered Star Catcher mini-game inside Koko's Home card.
+const MAX_BOUNCE_STARS: usize = 24;
+
+/// Single bouncing star inside Star Catcher.
+#[derive(Debug, Clone)]
+pub struct BouncingStar {
+    pub x: f32,
+    pub y: f32,
+    pub vx: f32,
+    pub vy: f32,
+    pub is_golden: bool,
+    pub bounce_cd: f32,
+}
+
+/// Endless mouse-steered bouncing Star Catcher mini-game (every bounce doubles stars!).
 #[derive(Debug, Clone)]
 pub struct StarCatchGame {
     pub active: bool,
-    pub remaining_s: f32,
     pub score: u32,
     pub paddle_x: f32,
-    pub star_x: f32,
-    pub star_y: f32,
-    pub star_speed: f32,
-    pub is_golden: bool,
+    pub stars: Vec<BouncingStar>,
     prng: u32,
 }
 
@@ -156,13 +174,16 @@ impl Default for StarCatchGame {
     fn default() -> Self {
         Self {
             active: false,
-            remaining_s: 20.0,
             score: 0,
             paddle_x: 0.5,
-            star_x: 0.5,
-            star_y: 0.1,
-            star_speed: 0.55,
-            is_golden: false,
+            stars: vec![BouncingStar {
+                x: 0.5,
+                y: 0.16,
+                vx: 0.36,
+                vy: 0.50,
+                is_golden: false,
+                bounce_cd: 0.0,
+            }],
             prng: 0xC0FF_EE42,
         }
     }
@@ -171,47 +192,114 @@ impl Default for StarCatchGame {
 impl StarCatchGame {
     pub fn start(&mut self) {
         self.active = true;
-        self.remaining_s = 20.0;
         self.score = 0;
         self.paddle_x = 0.5;
-        self.spawn_star();
+        self.stars.clear();
+        self.stars.push(BouncingStar {
+            x: 0.45,
+            y: 0.14,
+            vx: 0.36,
+            vy: 0.52,
+            is_golden: false,
+            bounce_cd: 0.25,
+        });
     }
 
     pub fn stop(&mut self) {
         self.active = false;
     }
 
-    pub fn step(&mut self, dt: f32) -> Option<u32> {
-        if !self.active {
-            return None;
-        }
-        self.remaining_s = (self.remaining_s - dt).max(0.0);
-        self.star_y += self.star_speed * dt;
-        if self.star_y >= 0.80 && self.star_y <= 0.96 && (self.star_x - self.paddle_x).abs() <= 0.16
-        {
-            self.score = self.score.saturating_add(if self.is_golden { 3 } else { 1 });
-            self.spawn_star();
-        } else if self.star_y > 1.04 {
-            self.spawn_star();
-        }
-        if self.remaining_s <= 0.0 {
-            self.active = false;
-            return Some(self.score);
-        }
-        None
-    }
-
-    fn spawn_star(&mut self) {
+    fn next_rand(&mut self) -> u32 {
         let mut x = self.prng;
         x ^= x << 13;
         x ^= x >> 17;
         x ^= x << 5;
         self.prng = x;
-        let u = (x as f32) / (u32::MAX as f32);
-        self.star_x = 0.12 + u * 0.76;
-        self.star_y = 0.04;
-        self.star_speed = 0.48 + (u * 0.35);
-        self.is_golden = (x % 5) == 0;
+        x
+    }
+
+    pub fn step(&mut self, dt: f32) -> Option<u32> {
+        if !self.active {
+            return None;
+        }
+        let dt = dt.clamp(0.0, 0.05);
+        let mut clones: Vec<BouncingStar> = Vec::new();
+        let current_count = self.stars.len();
+
+        let mut i = 0;
+        while i < self.stars.len() {
+            let mut bounced = false;
+            {
+                let st = &mut self.stars[i];
+                st.bounce_cd = (st.bounce_cd - dt).max(0.0);
+                st.vy += 0.28 * dt;
+                st.x += st.vx * dt;
+                st.y += st.vy * dt;
+
+                if st.x <= 0.04 {
+                    st.x = 0.04;
+                    st.vx = st.vx.abs().max(0.24);
+                    bounced = true;
+                } else if st.x >= 0.96 {
+                    st.x = 0.96;
+                    st.vx = -st.vx.abs().max(0.24);
+                    bounced = true;
+                }
+
+                if st.y <= 0.06 {
+                    st.y = 0.06;
+                    st.vy = st.vy.abs().max(0.32);
+                    bounced = true;
+                }
+
+                if st.y >= 0.80
+                    && st.y <= 0.96
+                    && st.vy > 0.0
+                    && (st.x - self.paddle_x).abs() <= 0.16
+                {
+                    st.y = 0.79;
+                    self.score = self.score.saturating_add(if st.is_golden { 3 } else { 1 });
+                    let deflect = (st.x - self.paddle_x) * 1.45;
+                    st.vx = (st.vx + deflect).clamp(-0.78, 0.78);
+                    if st.vx.abs() < 0.18 {
+                        st.vx = if st.vx >= 0.0 { 0.24 } else { -0.24 };
+                    }
+                    st.vy = -0.62;
+                    bounced = true;
+                }
+            }
+
+            if self.stars[i].y > 1.04 {
+                self.stars.swap_remove(i);
+                continue;
+            }
+
+            if bounced
+                && self.stars[i].bounce_cd <= 0.0
+                && current_count + clones.len() < MAX_BOUNCE_STARS
+            {
+                let r = self.next_rand();
+                self.stars[i].bounce_cd = 0.55;
+                let base = &self.stars[i];
+                clones.push(BouncingStar {
+                    x: (base.x + if base.vx >= 0.0 { -0.02 } else { 0.02 }).clamp(0.05, 0.95),
+                    y: base.y,
+                    vx: (-base.vx * 0.92).clamp(-0.76, 0.76),
+                    vy: (base.vy * 0.95),
+                    is_golden: (r % 5) == 0,
+                    bounce_cd: 0.55,
+                });
+            }
+            i += 1;
+        }
+
+        self.stars.extend(clones);
+
+        if self.stars.is_empty() {
+            self.active = false;
+            return Some(self.score);
+        }
+        None
     }
 }
 
@@ -831,6 +919,7 @@ pub struct AppState {
     pub ttt_game: TicTacToeGame,
     pub reaction_game: ReactionGame,
     pub runner_game: CatRunnerGame,
+    pub chess_game: ChessGame,
     treat_idx: usize,
     prev_build: Option<String>,
     build_started_at: Option<Instant>,
@@ -840,6 +929,13 @@ pub struct AppState {
     last_meme_sfx_at: Option<Instant>,
     last_regular_sfx_at: Option<Instant>,
     last_any_sfx_at: Option<Instant>,
+    recent_sfx: VecDeque<SituationalSfx>,
+    sfx_cycle_cursor: usize,
+    pub creator_mode: Option<CreatorKind>,
+    pub creator_name: String,
+    pub creator_shape: CustomSkinShape,
+    pub creator_bg_idx: usize,
+    pub creator_color_idx: usize,
     pub speech_bubble: Option<(String, Instant)>,
     pub active_alert: Option<(String, Instant)>,
     next_talk_at: Instant,
@@ -864,6 +960,15 @@ pub struct AppState {
     last_screen_tick: Instant,
     last_save_tick: Instant,
     last_tick: Instant,
+    prev_ac_online: Option<bool>,
+    low_battery_warned: bool,
+    last_hud_speech_at: Option<Instant>,
+    last_stress_speech_at: Option<Instant>,
+    last_media_title: String,
+    rizz_line_count: u32,
+    game_play_rounds: u32,
+    game_active_secs: u32,
+    last_overgame_roast_at: Option<Instant>,
 }
 
 impl AppState {
@@ -959,6 +1064,7 @@ impl AppState {
             ttt_game: TicTacToeGame::default(),
             reaction_game: ReactionGame::default(),
             runner_game: CatRunnerGame::default(),
+            chess_game: ChessGame::default(),
             treat_idx: 0,
             prev_build: None,
             build_started_at: None,
@@ -968,6 +1074,13 @@ impl AppState {
             last_meme_sfx_at: None,
             last_regular_sfx_at: None,
             last_any_sfx_at: None,
+            recent_sfx: VecDeque::with_capacity(6),
+            sfx_cycle_cursor: 0,
+            creator_mode: None,
+            creator_name: String::new(),
+            creator_shape: CustomSkinShape::CatEars,
+            creator_bg_idx: 0,
+            creator_color_idx: 0,
             speech_bubble: None,
             active_alert: None,
             next_talk_at: now + Duration::from_secs(28),
@@ -992,6 +1105,15 @@ impl AppState {
             last_screen_tick: now,
             last_save_tick: now,
             last_tick: now,
+            prev_ac_online: None,
+            low_battery_warned: false,
+            last_hud_speech_at: None,
+            last_stress_speech_at: None,
+            last_media_title: String::new(),
+            rizz_line_count: 0,
+            game_play_rounds: 0,
+            game_active_secs: 0,
+            last_overgame_roast_at: None,
         };
         state.sync_targets();
         state.width.value = state.width.target;
@@ -1045,7 +1167,7 @@ impl AppState {
             || self.is_onboarding()
             || self.media.is_playing
             || self.privacy.mic_active
-            || self.audio.peak >= 0.032
+            || (self.audio.peak >= 0.032 && sfx != SituationalSfx::Overgame)
             || self.sfx_stop_at.is_some()
             || self.pet.mood == Mood::Sleepy
             || self.pending_audio_cue.is_some()
@@ -1059,9 +1181,10 @@ impl AppState {
         {
             return false;
         }
+        let reg_cooldown = Duration::from_secs(self.store.interact_freq.regular_sfx_secs());
         let tier_ok = if sfx.is_regular() {
             self.last_regular_sfx_at
-                .is_none_or(|t| now.duration_since(t) >= REGULAR_SFX_COOLDOWN)
+                .is_none_or(|t| now.duration_since(t) >= reg_cooldown)
         } else {
             self.last_meme_sfx_at
                 .is_none_or(|t| now.duration_since(t) >= MEME_SFX_COOLDOWN)
@@ -1075,9 +1198,85 @@ impl AppState {
             self.last_meme_sfx_at = Some(now);
         }
         self.last_any_sfx_at = Some(now);
+        if self.recent_sfx.len() >= 5 {
+            self.recent_sfx.pop_front();
+        }
+        self.recent_sfx.push_back(sfx);
         self.pending_audio_cue = Some(AudioCue::Situational(sfx));
         self.sfx_stop_at = Some(now + MAX_AUDIO_DURATION);
         true
+    }
+
+    /// Picks the next eligible situational SFX from `pool`, avoiding recent back-to-back repeats.
+    pub fn trigger_cycled_sfx(&mut self, pool: &[SituationalSfx]) -> bool {
+        if pool.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        let reg_cooldown = Duration::from_secs(self.store.interact_freq.regular_sfx_secs());
+        let eligible: Vec<SituationalSfx> = pool
+            .iter()
+            .copied()
+            .filter(|sfx| {
+                if sfx.is_regular() {
+                    self.last_regular_sfx_at
+                        .is_none_or(|t| now.duration_since(t) >= reg_cooldown)
+                } else {
+                    self.last_meme_sfx_at
+                        .is_none_or(|t| now.duration_since(t) >= MEME_SFX_COOLDOWN)
+                }
+            })
+            .collect();
+
+        if eligible.is_empty() {
+            return false;
+        }
+
+        let fresh: Vec<SituationalSfx> = eligible
+            .iter()
+            .copied()
+            .filter(|sfx| !self.recent_sfx.contains(sfx))
+            .collect();
+        let pick_list = if !fresh.is_empty() {
+            fresh
+        } else {
+            let last = self.recent_sfx.back().copied();
+            let non_last: Vec<SituationalSfx> = eligible
+                .iter()
+                .copied()
+                .filter(|sfx| Some(*sfx) != last)
+                .collect();
+            if non_last.is_empty() {
+                eligible
+            } else {
+                non_last
+            }
+        };
+
+        let idx = self.sfx_cycle_cursor % pick_list.len();
+        self.sfx_cycle_cursor = self.sfx_cycle_cursor.wrapping_add(1);
+        let chosen = pick_list[idx];
+        self.trigger_situational_sfx(chosen)
+    }
+
+    /// Active skin display name (custom skin if selected, else built-in preset).
+    pub fn active_skin_label(&self) -> &str {
+        if let Some(idx) = self.store.active_custom_skin {
+            if let Some(sk) = self.store.custom_skins.get(idx) {
+                return &sk.name;
+            }
+        }
+        self.store.pet_skin.label()
+    }
+
+    /// Active theme display name (custom theme if selected, else built-in preset).
+    pub fn active_theme_label(&self) -> &str {
+        if let Some(idx) = self.store.active_custom_theme {
+            if let Some(th) = self.store.custom_themes.get(idx) {
+                return &th.name;
+            }
+        }
+        self.store.theme_preset.label()
     }
 
     /// Displays a short speech bubble line for `secs` seconds and queues matching voice/SFX audio.
@@ -1103,8 +1302,29 @@ impl AppState {
         self.reset_clock();
     }
 
+    fn maybe_say_event(&mut self, msg: impl Into<String>, secs: u64) {
+        if self.store.koko_talk_enabled
+            && !self.is_onboarding()
+            && self.store.interact_freq != InteractionFreq::Off
+            && self.active_speech().is_none()
+        {
+            self.say(msg, secs);
+        }
+    }
+
     /// Generates and displays a fresh, non-repeating contextual Gen-Z line based on live state.
     pub fn say_contextual(&mut self, secs: u64) {
+        let (weather_cond, weather_temp_c) = match &self.weather {
+            WeatherState::Ready(w) => (Some(w.condition.as_str()), Some(w.temp_c)),
+            _ => (None, None),
+        };
+        let hud_summary = self
+            .active_hud
+            .as_ref()
+            .filter(|(_, until)| Instant::now() < *until)
+            .map(|(ev, _)| ev.title.as_str());
+        let todo_pending = self.store.todos.iter().filter(|t| !t.done).count();
+        let unread_notifs = self.notifications.items.len();
         let ctx = SpeechContext {
             user_name: self.store.user_name.as_deref(),
             idle_secs: self.user_idle_ms / 1000,
@@ -1123,8 +1343,26 @@ impl AppState {
             ai_active: self.running_ai_apps.iter().next().map(|s| s.as_str()),
             is_building: self.dev.active_build.is_some(),
             git_dirty: self.dev.git.as_ref().map(|g| g.dirty_count).unwrap_or(0),
+            weather_cond,
+            weather_temp_c,
+            privacy_live: self.privacy.mic_active || self.privacy.cam_active,
+            hud_summary,
+            focus_running: self.focus.running,
+            todo_pending,
+            unread_notifs,
+            chess_in_check: self.active_tab == IslandTab::Games
+                && self.games_sub_view == GamesSubView::Chess
+                && self.chess_game.in_check,
         };
-        let line = self.pet.pick_contextual_line(&ctx);
+        let (line, is_rizz) = self.pet.pick_contextual_line(&ctx);
+        if is_rizz {
+            self.pet.on_pet();
+            self.rizz_line_count = self.rizz_line_count.wrapping_add(1);
+            // Play the rizz track only sometimes (every other rizz line + 10-minute cooldown).
+            if self.rizz_line_count % 2 == 1 {
+                let _ = self.trigger_situational_sfx(SituationalSfx::Rizz);
+            }
+        }
         self.say(line, secs);
     }
 
@@ -1232,13 +1470,43 @@ impl AppState {
 
     /// Surfaces a transient Wi-Fi, Bluetooth, Volume, Power, or Caps Lock HUD event on the island.
     pub fn set_hud_event(&mut self, ev: SystemHudEvent) {
+        let now = Instant::now();
         if ev.kind == HudKind::Volume {
             if let Some(pct) = ev.level_pct {
                 self.volume.percent = pct;
                 self.volume.muted = !ev.active;
             }
         }
-        self.active_hud = Some((ev, Instant::now() + Duration::from_secs(3)));
+        let msg = match ev.kind {
+            HudKind::Wifi if !ev.active => Some(("wi-fi dropped! offline arc", false)),
+            HudKind::Wifi => Some(("wi-fi connected, back online!", true)),
+            HudKind::Bluetooth if !ev.active => Some(("bluetooth disconnected", false)),
+            HudKind::Bluetooth => Some(("bluetooth paired & vibing", true)),
+            HudKind::Power if ev.active => Some(("charger plugged in, full juice!", true)),
+            HudKind::Power => Some(("unplugged! running on battery rn", false)),
+            HudKind::CapsLock if ev.active => Some(("CAPS LOCK ON!! who we yelling at", true)),
+            HudKind::Volume if !ev.active || ev.level_pct == Some(0) => {
+                Some(("muted audio fr", false))
+            }
+            _ => None,
+        };
+        if let Some((_, happy)) = msg {
+            if happy {
+                self.pet.on_pet();
+            } else {
+                self.pet.express_mood(Mood::Sad);
+            }
+        }
+        let hud_cd_ok = self
+            .last_hud_speech_at
+            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(12));
+        if hud_cd_ok {
+            if let Some((line, _)) = msg {
+                self.last_hud_speech_at = Some(now);
+                self.maybe_say_event(line, 3);
+            }
+        }
+        self.active_hud = Some((ev, now + Duration::from_secs(3)));
         self.sync_targets();
         self.sync_contextual_mood();
         self.reset_clock();
@@ -1568,69 +1836,120 @@ impl AppState {
 
         self.reaction_game.step(now);
         if let Some(ttt_result) = self.ttt_game.step(now) {
-            self.pet.on_pet();
-            match ttt_result {
-                Some(true) => {
-                    self.trigger_situational_sfx(SituationalSfx::Win);
-                    self.say("ok ok you cooked me in Tic-Tac-Toe", 4);
+            if !self.record_game_round(None) {
+                match ttt_result {
+                    Some(true) => {
+                        self.pet.express_mood(Mood::Sad);
+                        self.trigger_cycled_sfx(&[
+                            SituationalSfx::Win,
+                            SituationalSfx::Hype,
+                            SituationalSfx::Boom,
+                        ]);
+                        self.say("ok ok you cooked me in Tic-Tac-Toe", 4);
+                    }
+                    Some(false) => {
+                        self.pet.on_pet();
+                        self.trigger_cycled_sfx(&[
+                            SituationalSfx::SadAwe,
+                            SituationalSfx::Faaah,
+                            SituationalSfx::ErrorBonk,
+                        ]);
+                        self.say("gg ez, Koko owns the board", 4);
+                    }
+                    None => self.say("stalemate fr, run it back", 4),
                 }
-                Some(false) => {
-                    self.trigger_situational_sfx(SituationalSfx::SadAwe);
-                    self.say("gg ez, Koko owns the board", 4);
-                }
-                None => self.say("stalemate fr, run it back", 4),
+            }
+        }
+
+        if let Some(chess_res) = self.chess_game.step(now) {
+            if !self.record_game_round(Some("Chess")) {
+                self.on_chess_outcome(chess_res);
             }
         }
 
         if let Some(summary) = self.runner_game.step(dt) {
+            let roasted = self.record_game_round(Some("Koko Run"));
             let new_best = summary.score > self.store.runner_best;
             if new_best {
                 self.store.runner_best = summary.score;
             }
             self.store.pet_energy = self.store.pet_energy.saturating_add(6).min(100);
             self.store.save();
-            self.pet.on_pet();
-            if new_best && summary.score >= 40 {
-                self.trigger_situational_sfx(SituationalSfx::Win);
-                self.say(
-                    format!("NEW PR! Koko ran {} pts ({} treats)!", summary.score, summary.treats),
-                    4,
-                );
-            } else {
-                self.trigger_situational_sfx(SituationalSfx::ErrorBonk);
-                self.say(
-                    format!("bonked at {}! (best {})", summary.score, self.store.runner_best),
-                    4,
-                );
+            if !roasted {
+                if new_best && summary.score >= 40 {
+                    self.pet.on_pet();
+                    self.trigger_cycled_sfx(&[
+                        SituationalSfx::Win,
+                        SituationalSfx::Hype,
+                        SituationalSfx::Boom,
+                    ]);
+                    self.say(
+                        format!(
+                            "NEW PR! Koko ran {} pts ({} treats)!",
+                            summary.score, summary.treats
+                        ),
+                        4,
+                    );
+                } else {
+                    self.pet.express_mood(Mood::Sad);
+                    self.trigger_cycled_sfx(&[
+                        SituationalSfx::ErrorBonk,
+                        SituationalSfx::Faaah,
+                        SituationalSfx::SadAwe,
+                    ]);
+                    self.say(
+                        format!("bonked at {}! (best {})", summary.score, self.store.runner_best),
+                        4,
+                    );
+                }
             }
         }
 
         if let Some(finished_score) = self.mini_game.step(dt) {
+            let roasted = self.record_game_round(Some("Star Catch"));
             let new_best = finished_score > self.store.game_best;
             if new_best {
                 self.store.game_best = finished_score;
             }
             self.store.pet_energy = self.store.pet_energy.saturating_add(10).min(100);
             self.store.save();
-            self.pet.on_pet();
-            if new_best && finished_score >= 5 {
-                self.trigger_situational_sfx(SituationalSfx::Win);
-            } else if finished_score >= 8 {
-                self.trigger_situational_sfx(SituationalSfx::Hype);
-            } else if finished_score < 4 {
-                self.trigger_situational_sfx(SituationalSfx::SadAwe);
+            if !roasted {
+                self.pet.on_pet();
+                if new_best && finished_score >= 5 {
+                    self.trigger_cycled_sfx(&[
+                        SituationalSfx::Win,
+                        SituationalSfx::Hype,
+                        SituationalSfx::SaxChill,
+                    ]);
+                } else if finished_score >= 8 {
+                    self.trigger_cycled_sfx(&[
+                        SituationalSfx::Hype,
+                        SituationalSfx::Win,
+                        SituationalSfx::MysterySpy,
+                    ]);
+                } else if finished_score < 4 {
+                    self.trigger_cycled_sfx(&[
+                        SituationalSfx::SadAwe,
+                        SituationalSfx::Faaah,
+                        SituationalSfx::ErrorBonk,
+                    ]);
+                }
+                self.say(
+                    format!("clutch! scored {finished_score} (best {})", self.store.game_best),
+                    4,
+                );
             }
-            self.say(
-                format!("clutch! scored {finished_score} (best {})", self.store.game_best),
-                4,
-            );
         }
 
         let mut action = UiAction::None;
         if self.focus.check_completed() {
             self.record_focus_completion();
             self.pet.on_pet();
-            self.trigger_situational_sfx(SituationalSfx::Win);
+            self.trigger_cycled_sfx(&[
+                SituationalSfx::Win,
+                SituationalSfx::Hype,
+                SituationalSfx::SaxChill,
+            ]);
             self.say("understood the assignment, W focus", 4);
             self.logger.push("focus timer completed");
             self.sync_targets();
@@ -1682,6 +2001,7 @@ impl AppState {
                 || self.has_active_notif_toast()
                 || self.active_hud_event().is_some()
                 || self.ttt_game.koko_think_at.is_some()
+                || self.chess_game.koko_think_at.is_some()
                 || matches!(self.reaction_game.phase, ReactionPhase::Waiting(_))
                 || self.active_speech().is_some()
                 || self.has_volume_osd()
@@ -1701,8 +2021,23 @@ impl AppState {
         if self.media == next {
             return;
         }
+        let changed_track = next.is_playing
+            && !next.title.is_empty()
+            && next.title != self.last_media_title;
+        if next.title.is_empty() {
+            self.last_media_title.clear();
+        } else if changed_track {
+            self.last_media_title = next.title.clone();
+        }
         self.media = next;
         self.pet.roblox_eyes = is_huss_media(&self.media);
+        if changed_track {
+            match classify_song_sentiment(&self.media.title, &self.media.artist, &self.lyrics) {
+                SongSentiment::Happy | SongSentiment::Energetic => self.pet.on_pet(),
+                SongSentiment::Sad => self.pet.express_mood(Mood::Sad),
+                SongSentiment::Neutral => {}
+            }
+        }
         self.sync_targets();
         self.sync_contextual_mood();
         self.reset_clock();
@@ -1723,11 +2058,30 @@ impl AppState {
 
     /// Updates real-time telemetry metrics snapshot and checks alert thresholds.
     pub fn set_metrics(&mut self, next: MetricsSnapshot) {
+        let now = Instant::now();
+        let prev_ac = self.prev_ac_online;
+        self.prev_ac_online = next.ac_online;
+        if prev_ac == Some(false) && next.ac_online == Some(true) {
+            self.low_battery_warned = false;
+            self.pet.on_pet();
+            self.maybe_say_event("charger plugged in, energy restored!", 3);
+        } else if next.ac_online == Some(false)
+            && next.battery_pct.is_some_and(|b| b <= 20)
+            && !self.low_battery_warned
+        {
+            self.low_battery_warned = true;
+            self.pet.express_mood(Mood::Sleepy);
+            let b = next.battery_pct.unwrap_or(0);
+            self.maybe_say_event(format!("battery at {b}%! plug in soon fam"), 4);
+        } else if next.battery_pct.is_some_and(|b| b > 25) || next.ac_online == Some(true) {
+            self.low_battery_warned = false;
+        }
+
         self.metrics = next;
+        self.sync_contextual_mood();
         if !self.store.alerts_enabled {
             return;
         }
-        let now = Instant::now();
         let cooldown_ok = self
             .last_alert_at
             .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(45));
@@ -1745,14 +2099,35 @@ impl AppState {
         };
         if let Some(msg) = alert {
             self.last_alert_at = Some(now);
-            self.active_alert = Some((msg, now + Duration::from_secs(5)));
+            self.active_alert = Some((msg.clone(), now + Duration::from_secs(5)));
+            if next.cpu_pct >= 92 || next.ram_pct >= 92 {
+                let stress_ok = self
+                    .last_stress_speech_at
+                    .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(60));
+                if stress_ok {
+                    self.last_stress_speech_at = Some(now);
+                    self.maybe_say_event(format!("{msg}, pc sweating rn!"), 4);
+                }
+            }
             let played_meme = if next.cpu_pct >= 88 && next.ram_pct >= 85 {
-                self.trigger_situational_sfx(SituationalSfx::Overload)
+                self.trigger_cycled_sfx(&[
+                    SituationalSfx::Overload,
+                    SituationalSfx::Boom,
+                    SituationalSfx::Hype,
+                ])
             } else {
-                self.trigger_situational_sfx(SituationalSfx::Boom)
+                self.trigger_cycled_sfx(&[
+                    SituationalSfx::Boom,
+                    SituationalSfx::Overload,
+                    SituationalSfx::MysterySpy,
+                ])
             };
             if !played_meme {
-                self.trigger_situational_sfx(SituationalSfx::Faaah);
+                self.trigger_cycled_sfx(&[
+                    SituationalSfx::Faaah,
+                    SituationalSfx::ErrorBonk,
+                    SituationalSfx::MysterySpy,
+                ]);
             }
             self.sync_targets();
             self.reset_clock();
@@ -1848,11 +2223,30 @@ impl AppState {
         if self.weather == next {
             return;
         }
+        let prev_cond = match &self.weather {
+            WeatherState::Ready(w) => Some(w.condition.clone()),
+            _ => None,
+        };
         if matches!(next, WeatherState::Error) {
             self.trigger_malfunction("weather network error");
+        } else if let WeatherState::Ready(ref data) = next {
+            if prev_cond.as_deref() != Some(data.condition.as_str()) {
+                let low = data.condition.to_ascii_lowercase();
+                if low.contains("thunder") || low.contains("storm") {
+                    self.pet.express_mood(Mood::Scared);
+                    self.maybe_say_event(format!("{} outside! stay cozy inside", data.condition), 4);
+                } else if low.contains("rain") || low.contains("drizzle") || low.contains("shower") {
+                    self.maybe_say_event("rainy vibes outside right now", 4);
+                } else if data.temp_c >= 36 {
+                    self.maybe_say_event(format!("{}°C outside!! drink water fam", data.temp_c), 4);
+                } else if data.temp_c <= 5 {
+                    self.maybe_say_event(format!("brr {}°C outside, stay warm!", data.temp_c), 4);
+                }
+            }
         }
         self.weather = next;
         self.sync_targets();
+        self.sync_contextual_mood();
         self.reset_clock();
     }
 
@@ -1967,6 +2361,12 @@ impl AppState {
                     let label = pretty_exe_label(stem);
                     let is_ai = classify_ai_app(stem).is_some();
                     self.add_screen_time(&today, &label, elapsed_s, is_ai);
+                    if let Some(game_name) = classify_game_app(stem) {
+                        self.game_active_secs = self.game_active_secs.saturating_add(elapsed_s);
+                        if self.game_active_secs >= 1800 {
+                            self.maybe_roast_overgaming(Some(game_name));
+                        }
+                    }
                 }
             }
             // Also credit running CLI/background AI tools if user is active in Terminal/IDE.
@@ -1978,6 +2378,12 @@ impl AppState {
                     .any(|e| e.date == today && e.name.eq_ignore_ascii_case(ai_name))
                 {
                     self.add_screen_time(&today, ai_name, elapsed_s, true);
+                }
+            }
+            if self.mode == IslandMode::Expanded && self.active_tab == IslandTab::Games {
+                self.game_active_secs = self.game_active_secs.saturating_add(elapsed_s);
+                if self.game_active_secs >= 240 {
+                    self.maybe_roast_overgaming(None);
                 }
             }
         }
@@ -1994,7 +2400,13 @@ impl AppState {
         self.vitals = vitals;
         self.privacy = privacy;
         if !was_privacy_active && (privacy.mic_active || privacy.cam_active) {
-            self.trigger_situational_sfx(SituationalSfx::MysterySpy);
+            self.pet.on_pet();
+            self.trigger_cycled_sfx(&[
+                SituationalSfx::MysterySpy,
+                SituationalSfx::Faaah,
+                SituationalSfx::SaxChill,
+            ]);
+            self.maybe_say_event("cam or mic live! staying muted for u", 3);
         }
         if let Some(vol) = volume {
             self.volume = vol;
@@ -2009,7 +2421,11 @@ impl AppState {
                     self.build_started_at = Some(now);
                     self.prev_build = Some(tool.clone());
                     if !self.running_ai_apps.is_empty() {
-                        self.trigger_situational_sfx(SituationalSfx::Hype);
+                        self.trigger_cycled_sfx(&[
+                            SituationalSfx::Hype,
+                            SituationalSfx::MysterySpy,
+                            SituationalSfx::SaxChill,
+                        ]);
                     }
                 }
                 (Some(_tool), None) => {
@@ -2020,7 +2436,11 @@ impl AppState {
                     self.build_started_at = None;
                     if dur_ok {
                         self.pet.on_pet();
-                        self.trigger_situational_sfx(SituationalSfx::Win);
+                        self.trigger_cycled_sfx(&[
+                            SituationalSfx::Win,
+                            SituationalSfx::Hype,
+                            SituationalSfx::Boom,
+                        ]);
                         self.say("build finished, let him cook", 4);
                     }
                 }
@@ -2050,23 +2470,41 @@ impl AppState {
         if was_sleeping && idle_ms < 2_000 {
             self.pet.on_wake_scared();
             self.say("hus hus huss!!", 4);
-            self.next_talk_at = now + Duration::from_secs(38);
-        } else if self.is_visible
-            && self.store.koko_talk_enabled
-            && !self.is_onboarding()
-            && self.pet.mood != Mood::Sleepy
-            && self.active_speech().is_none()
-            && now >= self.next_talk_at
-        {
-            if idle_ms >= BORED_IDLE_MS && self.store.pet_energy < 35 {
-                self.trigger_situational_sfx(SituationalSfx::SadAwe);
-            } else if (self.now_local.hour >= 22 || self.now_local.hour < 5)
-                && self.metrics.cpu_pct < 60
+            let gap = self.store.interact_freq.talk_secs().unwrap_or(180);
+            self.next_talk_at = now + Duration::from_secs(gap);
+        } else if let Some(interval_secs) = self.store.interact_freq.talk_secs() {
+            if self.is_visible
+                && self.store.koko_talk_enabled
+                && !self.is_onboarding()
+                && self.pet.mood != Mood::Sleepy
+                && self.active_speech().is_none()
+                && now >= self.next_talk_at
             {
-                self.trigger_situational_sfx(SituationalSfx::SaxChill);
+                self.say_contextual(4);
+                if idle_ms >= BORED_IDLE_MS && self.store.pet_energy < 35 {
+                    self.trigger_cycled_sfx(&[
+                        SituationalSfx::SadAwe,
+                        SituationalSfx::Faaah,
+                        SituationalSfx::SaxChill,
+                    ]);
+                } else if (self.now_local.hour >= 22 || self.now_local.hour < 5)
+                    && self.metrics.cpu_pct < 60
+                {
+                    self.trigger_cycled_sfx(&[
+                        SituationalSfx::SaxChill,
+                        SituationalSfx::MysterySpy,
+                        SituationalSfx::SadAwe,
+                    ]);
+                } else {
+                    self.trigger_cycled_sfx(&[
+                        SituationalSfx::MysterySpy,
+                        SituationalSfx::SaxChill,
+                        SituationalSfx::Hype,
+                        SituationalSfx::Faaah,
+                    ]);
+                }
+                self.next_talk_at = now + Duration::from_secs(interval_secs);
             }
-            self.say_contextual(4);
-            self.next_talk_at = now + Duration::from_secs(52);
         }
         if self.is_visible {
             self.pet.trigger_idle_heartbeat(self.is_hovered);
@@ -2154,6 +2592,7 @@ impl AppState {
             self.is_onboarding(),
             self.is_update_required(),
             self.mini_game.active,
+            self.creator_mode.is_some(),
             x_dip,
             y_dip,
         );
@@ -2165,6 +2604,7 @@ impl AppState {
                 | HitZone::WeatherCityInput
                 | HitZone::NameInput
                 | HitZone::DevRepoInput
+                | HitZone::CreatorNameInput
         ) && self.active_input.is_some();
         if leaving_input {
             self.active_input = None;
@@ -2207,9 +2647,17 @@ impl AppState {
                 self.malfunction_until = None;
                 self.pet.on_pet();
                 if was_angry {
-                    self.trigger_situational_sfx(SituationalSfx::Faaah);
+                    self.trigger_cycled_sfx(&[
+                        SituationalSfx::Faaah,
+                        SituationalSfx::ErrorBonk,
+                        SituationalSfx::Boom,
+                    ]);
                 } else if self.privacy.mic_active || self.privacy.cam_active {
-                    self.trigger_situational_sfx(SituationalSfx::MysterySpy);
+                    self.trigger_cycled_sfx(&[
+                        SituationalSfx::MysterySpy,
+                        SituationalSfx::SaxChill,
+                        SituationalSfx::Hype,
+                    ]);
                 }
                 if self.store.koko_talk_enabled && !self.is_onboarding() {
                     self.say_contextual(4);
@@ -2254,16 +2702,104 @@ impl AppState {
                 UiAction::EnableKeyboardInput(false)
             }
             HitZone::HomeSkinCycle => {
-                self.store.pet_skin = self.store.pet_skin.next();
-                self.store.save();
+                self.cycle_skin();
                 self.pet.on_pet();
-                self.say(format!("{} skin is ultra drip", self.store.pet_skin.label()), 3);
+                let label = self.active_skin_label().to_string();
+                self.say(format!("{label} skin unlocked, fresh"), 3);
                 UiAction::None
             }
             HitZone::HomeThemeCycle => {
-                self.store.theme_preset = self.store.theme_preset.next();
+                self.cycle_theme();
+                let label = self.active_theme_label().to_string();
+                self.say(format!("{label} theme enabled"), 3);
+                UiAction::None
+            }
+            HitZone::SetInteractFreq(idx) => {
+                if let Some(&freq) = InteractionFreq::ALL.get(idx) {
+                    self.store.interact_freq = freq;
+                    if let Some(secs) = freq.talk_secs() {
+                        self.next_talk_at = Instant::now() + Duration::from_secs(secs);
+                    }
+                    self.store.save();
+                }
+                UiAction::None
+            }
+            HitZone::SetAddSkinOpen => {
+                self.creator_mode = Some(CreatorKind::Skin);
+                self.creator_name.clear();
+                self.creator_shape = CustomSkinShape::CatEars;
+                self.creator_color_idx = 0;
+                self.active_input = Some(InputTarget::CustomStyleName);
+                UiAction::EnableKeyboardInput(true)
+            }
+            HitZone::SetAddThemeOpen => {
+                self.creator_mode = Some(CreatorKind::Theme);
+                self.creator_name.clear();
+                self.creator_bg_idx = 0;
+                self.creator_color_idx = 0;
+                self.active_input = Some(InputTarget::CustomStyleName);
+                UiAction::EnableKeyboardInput(true)
+            }
+            HitZone::SetDelSkin => {
+                if let Some(idx) = self.store.active_custom_skin.take() {
+                    if idx < self.store.custom_skins.len() {
+                        self.store.custom_skins.remove(idx);
+                    }
+                    self.store.save();
+                }
+                UiAction::None
+            }
+            HitZone::SetDelTheme => {
+                if let Some(idx) = self.store.active_custom_theme.take() {
+                    if idx < self.store.custom_themes.len() {
+                        self.store.custom_themes.remove(idx);
+                    }
+                    self.store.save();
+                }
+                UiAction::None
+            }
+            HitZone::CreatorNameInput => {
+                self.active_input = Some(InputTarget::CustomStyleName);
+                UiAction::EnableKeyboardInput(true)
+            }
+            HitZone::CreatorStyleCycle => {
+                match self.creator_mode {
+                    Some(CreatorKind::Skin) => self.creator_shape = self.creator_shape.next(),
+                    Some(CreatorKind::Theme) => {
+                        self.creator_bg_idx = (self.creator_bg_idx + 1) % THEME_BG_PALETTE.len();
+                    }
+                    None => {}
+                }
+                UiAction::None
+            }
+            HitZone::CreatorColor(idx) => {
+                if idx < STYLE_PALETTE.len() {
+                    self.creator_color_idx = idx;
+                }
+                UiAction::None
+            }
+            HitZone::CreatorSave => {
+                self.save_custom_style();
+                self.active_input = None;
+                UiAction::EnableKeyboardInput(false)
+            }
+            HitZone::CreatorCancel => {
+                self.creator_mode = None;
+                self.creator_name.clear();
+                self.active_input = None;
+                UiAction::EnableKeyboardInput(false)
+            }
+            HitZone::SetVoiceToggle => {
+                self.store.voice_tts_enabled = !self.store.voice_tts_enabled;
                 self.store.save();
-                self.say(format!("{} vibe enabled, clean af", self.store.theme_preset.label()), 3);
+                UiAction::None
+            }
+            HitZone::SetSfxToggle => {
+                self.store.sound_fx_enabled = !self.store.sound_fx_enabled;
+                self.store.save();
+                if !self.store.sound_fx_enabled {
+                    self.pending_stop_sfx = true;
+                }
                 UiAction::None
             }
             HitZone::HomeTalkToggle => {
@@ -2306,14 +2842,16 @@ impl AppState {
             }
             HitZone::TttCell(cell) => {
                 if let Some(outcome) = self.ttt_game.player_move(cell) {
-                    self.pet.on_pet();
                     match outcome {
                         Some(true) => {
+                            self.pet.express_mood(Mood::Sad);
                             self.trigger_situational_sfx(SituationalSfx::Win);
                             self.say("W dubs! you beat Koko", 4);
                         }
                         None => self.say("draw fr, rematch!", 4),
-                        Some(false) => {}
+                        Some(false) => {
+                            self.pet.on_pet();
+                        }
                     }
                 }
                 self.reset_clock();
@@ -2326,11 +2864,13 @@ impl AppState {
             }
             HitZone::ReactPad => {
                 if let Some(won) = self.reaction_game.on_click(Instant::now()) {
-                    self.pet.on_pet();
-                    if won {
-                        self.trigger_situational_sfx(SituationalSfx::Win);
-                    } else if matches!(self.reaction_game.phase, ReactionPhase::TooSoon) {
-                        self.trigger_situational_sfx(SituationalSfx::ErrorBonk);
+                    if !self.record_game_round(Some("Reflex")) {
+                        self.pet.on_pet();
+                        if won {
+                            self.trigger_situational_sfx(SituationalSfx::Win);
+                        } else if matches!(self.reaction_game.phase, ReactionPhase::TooSoon) {
+                            self.trigger_situational_sfx(SituationalSfx::ErrorBonk);
+                        }
                     }
                 }
                 self.reset_clock();
@@ -2350,6 +2890,21 @@ impl AppState {
                     self.runner_game.start();
                     self.pet.on_pet();
                 }
+                self.reset_clock();
+                UiAction::None
+            }
+            HitZone::ChessCell(sq) => {
+                let was_check = self.chess_game.in_check;
+                if let Some(outcome) = self.chess_game.click_square(sq) {
+                    self.on_chess_outcome(outcome);
+                } else if !was_check && self.chess_game.in_check {
+                    self.say("check!! bold move fam", 3);
+                }
+                self.reset_clock();
+                UiAction::None
+            }
+            HitZone::ChessReset => {
+                self.chess_game.reset_board();
                 self.reset_clock();
                 UiAction::None
             }
@@ -2812,6 +3367,7 @@ impl AppState {
             InputTarget::WeatherCity => &mut self.weather_city_draft,
             InputTarget::UserName => &mut self.name_draft,
             InputTarget::DevRepo => &mut self.dev_repo_draft,
+            InputTarget::CustomStyleName => &mut self.creator_name,
         };
         if buf.chars().count() < 64 {
             buf.push(ch);
@@ -2841,6 +3397,7 @@ impl AppState {
                     InputTarget::WeatherCity => &mut self.weather_city_draft,
                     InputTarget::UserName => &mut self.name_draft,
                     InputTarget::DevRepo => &mut self.dev_repo_draft,
+                    InputTarget::CustomStyleName => &mut self.creator_name,
                 };
                 buf.pop();
                 UiAction::None
@@ -2870,6 +3427,10 @@ impl AppState {
                     InputTarget::DevRepo => {
                         self.commit_dev_repo_draft();
                         UiAction::RefreshDev
+                    }
+                    InputTarget::CustomStyleName => {
+                        self.save_custom_style();
+                        UiAction::EnableKeyboardInput(false)
                     }
                 }
             }
@@ -2911,6 +3472,141 @@ impl AppState {
     fn commit_dev_repo_draft(&mut self) {
         self.store.watched_repo = self.dev_repo_draft.trim().to_string();
         self.store.save();
+    }
+
+    pub fn cycle_skin(&mut self) {
+        if let Some(idx) = self.store.active_custom_skin {
+            if idx + 1 < self.store.custom_skins.len() {
+                self.store.active_custom_skin = Some(idx + 1);
+            } else {
+                self.store.active_custom_skin = None;
+                self.store.pet_skin = crate::settings::PetSkin::Classic;
+            }
+        } else if self.store.pet_skin == crate::settings::PetSkin::Ghost
+            && !self.store.custom_skins.is_empty()
+        {
+            self.store.active_custom_skin = Some(0);
+        } else {
+            self.store.pet_skin = self.store.pet_skin.next();
+        }
+        self.store.save();
+    }
+
+    fn record_game_round(&mut self, game_name: Option<&str>) -> bool {
+        self.game_play_rounds = self.game_play_rounds.saturating_add(1);
+        if self.game_play_rounds >= 4 {
+            return self.maybe_roast_overgaming(game_name);
+        }
+        false
+    }
+
+    fn maybe_roast_overgaming(&mut self, game_name: Option<&str>) -> bool {
+        let now = Instant::now();
+        let cooldown_ok = self
+            .last_overgame_roast_at
+            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(600));
+        if !cooldown_ok {
+            return false;
+        }
+        self.last_overgame_roast_at = Some(now);
+        self.game_play_rounds = 0;
+        self.game_active_secs = 0;
+        let _ = self.trigger_situational_sfx(SituationalSfx::Overgame);
+        let msg = if let Some(game) = game_name {
+            format!("oh my... {game} nonstop fr?? go touch grass for 5m fam")
+        } else {
+            match (now.elapsed().as_nanos() as usize) % 3 {
+                0 => "oh my... too much gaming rn! rest ur eyes for 5 mins fam".to_string(),
+                1 => "bro touch grass rq, ur keyboard is actually begging for mercy".to_string(),
+                _ => "caught in 4k spamming games nonstop, pause & grab water twin".to_string(),
+            }
+        };
+        if self.store.koko_talk_enabled && !self.is_onboarding() {
+            self.say(msg, 5);
+        }
+        true
+    }
+
+    fn on_chess_outcome(&mut self, outcome: ChessOutcome) {
+        match outcome {
+            ChessOutcome::WhiteWins => {
+                self.pet.express_mood(Mood::Sad);
+                self.trigger_cycled_sfx(&[
+                    SituationalSfx::Win,
+                    SituationalSfx::Hype,
+                    SituationalSfx::Boom,
+                ]);
+                self.say("checkmate!! you cooked grandmaster Koko", 4);
+            }
+            ChessOutcome::BlackWins => {
+                self.pet.on_celebrate();
+                self.trigger_cycled_sfx(&[
+                    SituationalSfx::ErrorBonk,
+                    SituationalSfx::Faaah,
+                    SituationalSfx::SadAwe,
+                ]);
+                self.say("checkmate! Koko grandmaster era fr", 4);
+            }
+            ChessOutcome::Draw => self.say("stalemate draw, run it back!", 4),
+        }
+    }
+
+    pub fn cycle_theme(&mut self) {
+        if let Some(idx) = self.store.active_custom_theme {
+            if idx + 1 < self.store.custom_themes.len() {
+                self.store.active_custom_theme = Some(idx + 1);
+            } else {
+                self.store.active_custom_theme = None;
+                self.store.theme_preset = crate::settings::ThemePreset::Obsidian;
+            }
+        } else if self.store.theme_preset == crate::settings::ThemePreset::Rose
+            && !self.store.custom_themes.is_empty()
+        {
+            self.store.active_custom_theme = Some(0);
+        } else {
+            self.store.theme_preset = self.store.theme_preset.next();
+        }
+        self.store.save();
+    }
+
+    pub fn save_custom_style(&mut self) {
+        let color_rgb = STYLE_PALETTE[self.creator_color_idx % STYLE_PALETTE.len()];
+        let trimmed = self.creator_name.trim().to_string();
+        match self.creator_mode {
+            Some(CreatorKind::Skin) => {
+                let name = if trimmed.is_empty() {
+                    format!("Custom {}", self.store.custom_skins.len() + 1)
+                } else {
+                    trimmed
+                };
+                self.store.custom_skins.push(CustomPetSkin {
+                    name,
+                    shape: self.creator_shape,
+                    color_rgb,
+                });
+                self.store.active_custom_skin = Some(self.store.custom_skins.len() - 1);
+                self.store.save();
+                self.pet.on_pet();
+            }
+            Some(CreatorKind::Theme) => {
+                let name = if trimmed.is_empty() {
+                    format!("Theme {}", self.store.custom_themes.len() + 1)
+                } else {
+                    trimmed
+                };
+                let (_, r, g, b) = THEME_BG_PALETTE[self.creator_bg_idx % THEME_BG_PALETTE.len()];
+                self.store.custom_themes.push(CustomThemePreset {
+                    name,
+                    bg_rgb: (r, g, b),
+                    accent_rgb: color_rgb,
+                });
+                self.store.active_custom_theme = Some(self.store.custom_themes.len() - 1);
+                self.store.save();
+            }
+            None => {}
+        }
+        self.creator_mode = None;
+        self.creator_name.clear();
     }
 
     fn commit_name_draft(&mut self) {
@@ -3137,17 +3833,67 @@ impl AppState {
 
     fn sync_contextual_mood(&mut self) {
         let now = Instant::now();
-        let target_mood = if self.is_update_required() {
+        let viewing_games = self.mode == IslandMode::Expanded && self.active_tab == IslandTab::Games;
+        let target_mood = if self.is_update_required()
+            || self.malfunction_until.is_some_and(|until| now < until)
+        {
             Mood::Angry
-        } else if self.malfunction_until.is_some_and(|until| now < until) {
-            Mood::Angry
-        } else if self.active_hud_event().is_some() {
-            Mood::Curious
-        } else if matches!(self.reaction_game.phase, ReactionPhase::Go(_)) {
+        } else if let Some(ev) = self.active_hud_event() {
+            match ev.kind {
+                HudKind::Wifi | HudKind::Bluetooth if !ev.active => Mood::Sad,
+                HudKind::Volume if !ev.active || ev.level_pct == Some(0) => Mood::Sad,
+                HudKind::Volume if ev.level_pct.is_some_and(|v| v >= 85) => Mood::Excited,
+                HudKind::Wifi | HudKind::Bluetooth | HudKind::Power if ev.active => Mood::Happy,
+                HudKind::CapsLock if ev.active => Mood::Excited,
+                _ => Mood::Curious,
+            }
+        } else if (viewing_games
+            && self.games_sub_view == GamesSubView::Reaction
+            && matches!(self.reaction_game.phase, ReactionPhase::Go(_)))
+            || (self.mini_game.active
+                && (self.active_tab == IslandTab::Home
+                    || (viewing_games && self.games_sub_view == GamesSubView::StarCatch)))
+            || (viewing_games
+                && self.games_sub_view == GamesSubView::KokoRun
+                && self.runner_game.active)
+        {
             Mood::Excited
+        } else if viewing_games && self.games_sub_view == GamesSubView::Chess {
+            match self.chess_game.outcome {
+                Some(ChessOutcome::WhiteWins) => Mood::Sad,
+                Some(ChessOutcome::BlackWins) => Mood::Excited,
+                Some(ChessOutcome::Draw) => Mood::Calm,
+                None if self.chess_game.in_check && !self.chess_game.is_white_turn() => {
+                    Mood::Scared
+                }
+                None if self.chess_game.in_check => Mood::Excited,
+                None if self.chess_game.koko_think_at.is_some() => Mood::Curious,
+                None => Mood::Focused,
+            }
+        } else if viewing_games
+            && self.games_sub_view == GamesSubView::KokoRun
+            && self.runner_game.game_over
+        {
+            Mood::Sad
+        } else if viewing_games && self.games_sub_view == GamesSubView::TicTacToe {
+            match self.ttt_game.outcome {
+                Some(Some(true)) => Mood::Sad,
+                Some(Some(false)) => Mood::Excited,
+                Some(None) => Mood::Calm,
+                None if self.ttt_game.koko_think_at.is_some() => Mood::Curious,
+                None => Mood::Focused,
+            }
         } else if self.breathe.active {
             Mood::Calm
-        } else if self.focus.running {
+        } else if self.metrics.cpu_pct >= 88 || self.metrics.ram_pct >= 90 {
+            Mood::Angry
+        } else if self.metrics.battery_pct.is_some_and(|b| b <= 20)
+            && self.metrics.ac_online == Some(false)
+        {
+            Mood::Sleepy
+        } else if self.privacy.cam_active || self.privacy.mic_active {
+            Mood::Curious
+        } else if self.focus.running || self.dev.active_build.is_some() {
             Mood::Focused
         } else if self.media.is_playing {
             match classify_song_sentiment(&self.media.title, &self.media.artist, &self.lyrics) {
@@ -3168,6 +3914,8 @@ impl AppState {
             Mood::Sleepy
         } else if self.user_idle_ms >= BORED_IDLE_MS {
             Mood::Bored
+        } else if self.store.pet_energy <= 20 {
+            Mood::Sad
         } else {
             Mood::Focused
         };
@@ -3382,9 +4130,9 @@ mod tests {
             idle_secs: 25,
             ..Default::default()
         };
-        let q1 = state.pet.pick_contextual_line(&ctx);
-        let q2 = state.pet.pick_contextual_line(&ctx);
-        let q3 = state.pet.pick_contextual_line(&ctx);
+        let q1 = state.pet.pick_contextual_line(&ctx).0;
+        let q2 = state.pet.pick_contextual_line(&ctx).0;
+        let q3 = state.pet.pick_contextual_line(&ctx).0;
         assert_ne!(q1, q2);
         assert_ne!(q2, q3);
         assert_ne!(q1, q3);
@@ -3463,5 +4211,103 @@ mod tests {
             let _ = state.runner_game.step(0.025);
         }
         assert!(state.runner_game.distance > 0.0);
+        state.runner_game.stop();
+
+        // Interaction frequency & non-repeating SFX cycler + custom skin/theme creator tests.
+        state.store.interact_freq = InteractionFreq::Often;
+        assert_eq!(state.store.interact_freq.talk_secs(), Some(20));
+        state.last_any_sfx_at = None;
+        state.last_regular_sfx_at = None;
+        state.sfx_stop_at = None;
+        let pool = [
+            SituationalSfx::SaxChill,
+            SituationalSfx::MysterySpy,
+            SituationalSfx::Faaah,
+        ];
+        assert!(state.trigger_cycled_sfx(&pool));
+        let first_cue = state.take_audio_cue();
+        state.sfx_stop_at = None;
+        state.last_any_sfx_at = None;
+        state.last_regular_sfx_at = None;
+        assert!(state.trigger_cycled_sfx(&pool));
+        let second_cue = state.take_audio_cue();
+        assert_ne!(first_cue, second_cue);
+
+        state.creator_mode = Some(CreatorKind::Skin);
+        state.creator_name = "Sakura Fox".to_string();
+        state.creator_shape = CustomSkinShape::BunnyEars;
+        state.save_custom_style();
+        assert_eq!(state.active_skin_label(), "Sakura Fox");
+
+        state.creator_mode = Some(CreatorKind::Theme);
+        state.creator_name = "Mint Glass".to_string();
+        state.save_custom_style();
+        assert_eq!(state.active_theme_label(), "Mint Glass");
+
+        // Star Catcher: no timer, bouncing stars double on bounce.
+        state.mini_game.start();
+        assert_eq!(state.mini_game.stars.len(), 1);
+        state.mini_game.stars[0].bounce_cd = 0.0;
+        state.mini_game.stars[0].x = 0.95;
+        state.mini_game.stars[0].vx = 0.8;
+        let _ = state.mini_game.step(0.05);
+        assert_eq!(state.mini_game.stars.len(), 2);
+        state.mini_game.stop();
+
+        // Rich situational reactions across HUD, CPU load, low battery, and Chess outcomes.
+        state.set_hud_event(SystemHudEvent {
+            kind: HudKind::Wifi,
+            title: "Wi-Fi OFF".to_string(),
+            active: false,
+            level_pct: None,
+        });
+        assert_eq!(state.pet.mood, Mood::Sad);
+        state.active_hud = None;
+
+        let hot_metrics = MetricsSnapshot {
+            cpu_pct: 94,
+            ..Default::default()
+        };
+        state.set_metrics(hot_metrics);
+        assert_eq!(state.pet.mood, Mood::Angry);
+
+        let low_batt = MetricsSnapshot {
+            cpu_pct: 18,
+            battery_pct: Some(15),
+            ac_online: Some(false),
+            ..Default::default()
+        };
+        state.set_metrics(low_batt);
+        assert_eq!(state.pet.mood, Mood::Sleepy);
+
+        state.mode = IslandMode::Expanded;
+        state.active_tab = IslandTab::Games;
+        state.games_sub_view = GamesSubView::Chess;
+        state.on_chess_outcome(ChessOutcome::BlackWins);
+        assert_eq!(state.pet.mood, Mood::Excited);
+
+        // Rizz audio gate: triggers Rizz SFX at most sometimes (respecting meme cooldown & parity).
+        state.sfx_stop_at = None;
+        state.last_any_sfx_at = None;
+        state.last_meme_sfx_at = None;
+        let _ = state.take_audio_cue();
+        assert!(state.trigger_situational_sfx(SituationalSfx::Rizz));
+        assert_eq!(
+            state.take_audio_cue(),
+            Some(AudioCue::Situational(SituationalSfx::Rizz))
+        );
+
+        // Too much gaming trigger: after 4 rounds / threshold, queues Overgame SFX + roast speech.
+        state.sfx_stop_at = None;
+        state.last_any_sfx_at = None;
+        state.last_meme_sfx_at = None;
+        state.last_overgame_roast_at = None;
+        state.game_play_rounds = 3;
+        state.maybe_roast_overgaming(Some("Valorant"));
+        assert_eq!(
+            state.take_audio_cue(),
+            Some(AudioCue::Situational(SituationalSfx::Overgame))
+        );
+        assert!(state.active_speech().is_some_and(|s| s.contains("Valorant")));
     }
 }

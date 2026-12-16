@@ -44,6 +44,49 @@ pub fn classify_ai_app(exe_stem: &str) -> Option<&'static str> {
     }
 }
 
+/// Recognizes popular PC games and game clients by executable stem for play-time reactions.
+pub fn classify_game_app(exe_stem: &str) -> Option<&'static str> {
+    let lower = exe_stem.to_ascii_lowercase();
+    let table: &[(&str, &str)] = &[
+        ("valorant", "Valorant"),
+        ("cs2", "CS2"),
+        ("csgo", "CS:GO"),
+        ("fortnite", "Fortnite"),
+        ("minecraft", "Minecraft"),
+        ("javaw", "Minecraft"),
+        ("roblox", "Roblox"),
+        ("gta", "GTA"),
+        ("eldenring", "Elden Ring"),
+        ("league", "League of Legends"),
+        ("dota2", "Dota 2"),
+        ("r5apex", "Apex Legends"),
+        ("overwatch", "Overwatch"),
+        ("cyberpunk", "Cyberpunk 2077"),
+        ("genshin", "Genshin Impact"),
+        ("starrail", "Honkai Star Rail"),
+        ("wuthering", "Wuthering Waves"),
+        ("rocketleague", "Rocket League"),
+        ("tslgame", "PUBG"),
+        ("palworld", "Palworld"),
+        ("witcher3", "The Witcher 3"),
+        ("helldivers", "Helldivers 2"),
+        ("bg3", "Baldur's Gate 3"),
+        ("hollow_knight", "Hollow Knight"),
+        ("stardew", "Stardew Valley"),
+        ("terraria", "Terraria"),
+        ("marvel-win64", "Marvel Rivals"),
+        ("fc24", "EA FC"),
+        ("fc25", "EA FC"),
+        ("fifa", "FIFA"),
+        ("sekiro", "Sekiro"),
+        ("forzahorizon", "Forza Horizon"),
+    ];
+    table
+        .iter()
+        .find(|(needle, _)| lower.contains(needle))
+        .map(|(_, label)| *label)
+}
+
 /// Scans running Windows processes once and returns normalized display names of active AI apps.
 pub fn scan_running_ai_apps() -> HashSet<String> {
     let mut found = HashSet::new();

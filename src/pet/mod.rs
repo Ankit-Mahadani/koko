@@ -113,6 +113,14 @@ pub struct SpeechContext<'a> {
     pub ai_active: Option<&'a str>,
     pub is_building: bool,
     pub git_dirty: usize,
+    pub weather_cond: Option<&'a str>,
+    pub weather_temp_c: Option<i32>,
+    pub privacy_live: bool,
+    pub hud_summary: Option<&'a str>,
+    pub focus_running: bool,
+    pub todo_pending: usize,
+    pub unread_notifs: usize,
+    pub chess_in_check: bool,
 }
 
 /// Procedural pet state machine driven by events, idle state, and brief animation bursts.
@@ -178,6 +186,19 @@ impl PetState {
                 self.antic_elapsed_s = 0.0;
             }
         }
+    }
+
+    /// Forces an immediate emotional expression (e.g. game loss, disconnect, startled) cleanly.
+    pub fn express_mood(&mut self, mood: Mood) {
+        self.reaction_s = 0.0;
+        if mood != Mood::Scared {
+            self.scared_s = 0.0;
+        }
+        if mood == Mood::Angry && self.mood != Mood::Angry {
+            self.angry_phase = 0.0;
+        }
+        self.mood = mood;
+        self.blink_progress = Some(0.0);
     }
 
     /// Startles Koko awake from sleep (`Mood::Scared` + tremble + jump).
@@ -358,6 +379,12 @@ impl PetState {
         self.blink_progress = Some(0.0);
     }
 
+    /// Celebrates a win or achievement with a playful hop and `Mood::Excited`.
+    pub fn on_celebrate(&mut self) {
+        self.on_pet();
+        self.mood = Mood::Excited;
+    }
+
     /// Returns true while any blink, reaction, antic, or continuous mood animation runs.
     pub fn is_animating(&self) -> bool {
         self.blink_progress.is_some()
@@ -471,9 +498,8 @@ impl PetState {
         }
     }
 
-    /// Picks an original, situational Gen-Z response from `genz_slang_dataset_final(2020_2026).csv`
-    /// without repeating recent lines.
-    pub fn pick_contextual_line(&mut self, ctx: &SpeechContext<'_>) -> String {
+    /// Picks a fresh, contextual line along with `true` when Koko is rizzing the user up.
+    pub fn pick_contextual_line(&mut self, ctx: &SpeechContext<'_>) -> (String, bool) {
         let name_tag = ctx
             .user_name
             .filter(|n| !n.trim().is_empty())
@@ -499,6 +525,14 @@ impl PetState {
             pool.push((110, "huss mode unlocked, roblox side eye going crazy".into()));
             pool.push((111, "nah fr this huss audio is living rent free rn".into()));
             pool.push((112, "caught in 4k blasting huss type beat, iconic".into()));
+        } else if ctx.chess_in_check {
+            pool.push((125, "king in danger fr!! watch the diagonal".into()));
+            pool.push((126, "yo checkmate radar going off rn, lock in".into()));
+        } else if ctx.privacy_live {
+            pool.push((127, "cam or mic is live, Koko staying quiet & locked in".into()));
+            pool.push((128, "privacy light spotted, audio cues muted for ur call".into()));
+        } else if let Some(hud) = ctx.hud_summary {
+            pool.push((129, format!("{hud} detected, adjusting vibes rn")));
         } else if self.mood == Mood::Angry {
             pool.push((120, "big yikes, something just cooked af on the network".into()));
             pool.push((121, "outta pocket error rn, lowkey making me salty".into()));
@@ -522,6 +556,9 @@ impl PetState {
         } else if ctx.pet_energy <= 35 {
             pool.push((160, format!("{name_comma}running on bare minimum energy, toss a coffee")));
             pool.push((161, format!("stomach empty at {}% energy, feed me ramen ngl", ctx.pet_energy)));
+        } else if ctx.focus_running {
+            pool.push((165, format!("focus timer locked in {name_tag}zero distractions era")));
+            pool.push((166, "deep work aura unmatched right now, keep cooking".into()));
         } else if ctx.is_building || ctx.git_dirty >= 4 {
             if ctx.is_building {
                 pool.push((170, "compiler working overtime rn, let him cook".into()));
@@ -541,6 +578,24 @@ impl PetState {
             pool.push((190, format!("cooking with {ai_name} rn, straight aura farming")));
             pool.push((191, format!("{ai_name} & {name_tag}in their bag today, W combo")));
             pool.push((192, "shipping high effort code today, not throwing a single rep".into()));
+        }
+
+        // Situational weather, backlog, and notification cues
+        if let Some(cond) = ctx.weather_cond {
+            let low = cond.to_ascii_lowercase();
+            if low.contains("rain") || low.contains("drizzle") || low.contains("storm") {
+                pool.push((193, format!("{cond} outside today, peak indoor coding vibe")));
+            } else if ctx.weather_temp_c.is_some_and(|t| t >= 35) {
+                pool.push((194, "weather straight furnace outside, stay hydrated fam".into()));
+            } else if ctx.weather_temp_c.is_some_and(|t| t <= 7) {
+                pool.push((195, "chilly af outside, cozy screen hours valid today".into()));
+            }
+        }
+        if ctx.todo_pending >= 3 {
+            pool.push((196, format!("{} todos queued up, let's knock one out rq", ctx.todo_pending)));
+        }
+        if ctx.unread_notifs >= 2 {
+            pool.push((197, format!("{} notifications chilling, peek System -> Alerts?", ctx.unread_notifs)));
         }
 
         // Always mix in fresh situational time-of-day / active-session lines if pool is small.
@@ -566,6 +621,23 @@ impl PetState {
             pool.push((219, "if something breaks we debug it together, easy".into()));
         }
 
+        // Playful rizz lines mixed in during calm/happy/active moments (never during errors, sleep, or calls).
+        let rizz_ok = !ctx.privacy_live
+            && !ctx.chess_in_check
+            && !matches!(self.mood, Mood::Scared | Mood::Angry | Mood::Sleepy)
+            && ctx.cpu_pct < 80
+            && ctx.ram_pct < 84
+            && ctx.pet_energy > 35;
+        if rizz_ok {
+            pool.push((220, format!("wait a minute... {name_tag}u got crazy main character aura ngl")));
+            pool.push((221, format!("not to rizz u up {name_comma}but u lowkey look goated today")));
+            pool.push((222, "zero cap, hanging out on ur screen is peak happiness fr".into()));
+            pool.push((223, "okay chill with the aura, making my eyes turn into hearts".into()));
+            pool.push((224, format!("between us {name_comma}u easily carry the whole room's energy")));
+            pool.push((225, "side note: u looking effortlessly locked in today, valid af".into()));
+            pool.push((226, "lowkey catching vibes over how clean u handle stuff".into()));
+        }
+
         // Filter out lines already spoken in the last 24 messages so nothing repeats back-to-back.
         let fresh: Vec<(u16, String)> = pool
             .iter()
@@ -580,7 +652,8 @@ impl PetState {
             self.recent_speech_ids.pop_front();
         }
         self.recent_speech_ids.push_back(picked_id);
-        line
+        let is_rizz = (220..=229).contains(&picked_id);
+        (line, is_rizz)
     }
 
     fn start_antic(&mut self, antic: Antic) {

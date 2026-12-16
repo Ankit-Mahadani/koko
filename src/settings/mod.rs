@@ -130,6 +130,112 @@ impl PetSkin {
     }
 }
 
+/// How often Koko spontaneously initiates chatter or ambient reactions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InteractionFreq {
+    Off = 0,
+    Rare = 1,
+    Balanced = 2,
+    Often = 3,
+}
+
+impl InteractionFreq {
+    pub const ALL: [Self; 4] = [Self::Off, Self::Rare, Self::Balanced, Self::Often];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Rare => "Chill",
+            Self::Balanced => "Normal",
+            Self::Often => "Chatty",
+        }
+    }
+
+    pub fn talk_secs(self) -> Option<u64> {
+        match self {
+            Self::Off => None,
+            Self::Rare => Some(180),
+            Self::Balanced => Some(50),
+            Self::Often => Some(20),
+        }
+    }
+
+    pub fn regular_sfx_secs(self) -> u64 {
+        match self {
+            Self::Off => 900,
+            Self::Rare => 220,
+            Self::Balanced => 135,
+            Self::Often => 65,
+        }
+    }
+}
+
+/// Procedural overlay shape for user-created custom pet skins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CustomSkinShape {
+    CatEars = 0,
+    BunnyEars = 1,
+    CyberVisor = 2,
+    HaloAura = 3,
+}
+
+impl CustomSkinShape {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CatEars => "Cat Ears",
+            Self::BunnyEars => "Bunny Ears",
+            Self::CyberVisor => "Cyber Visor",
+            Self::HaloAura => "Halo Aura",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::CatEars => Self::BunnyEars,
+            Self::BunnyEars => Self::CyberVisor,
+            Self::CyberVisor => Self::HaloAura,
+            Self::HaloAura => Self::CatEars,
+        }
+    }
+}
+
+/// Curated accent RGB palette for custom skins & themes.
+pub const STYLE_PALETTE: [(u8, u8, u8); 8] = [
+    (238, 42, 72),   // Crimson Koko
+    (56, 189, 248),  // Sky Cyan
+    (52, 211, 153),  // Mint Green
+    (251, 191, 36),  // Warm Gold
+    (167, 139, 250), // Lavender
+    (251, 113, 133), // Coral Rose
+    (163, 230, 53),  // Neon Lime
+    (226, 232, 240), // Ice Pearl
+];
+
+/// Curated glass background bases `(name, r, g, b)` for custom themes.
+pub const THEME_BG_PALETTE: [(&str, u8, u8, u8); 5] = [
+    ("Obsidian", 12, 14, 21),
+    ("Slate", 28, 34, 48),
+    ("Midnight", 10, 14, 34),
+    ("Velvet", 30, 14, 24),
+    ("Forest", 11, 26, 20),
+];
+
+/// User-added custom Pet Skin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomPetSkin {
+    pub name: String,
+    pub shape: CustomSkinShape,
+    pub color_rgb: (u8, u8, u8),
+}
+
+/// User-added custom Glass Theme.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomThemePreset {
+    pub name: String,
+    pub bg_rgb: (u8, u8, u8),
+    pub accent_rgb: (u8, u8, u8),
+}
+
 /// Selectable color theme preset for the Dynamic Island pill.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemePreset {
@@ -168,6 +274,11 @@ pub struct KokoStore {
     pub collapsed_style: CollapsedStyle,
     pub pet_skin: PetSkin,
     pub theme_preset: ThemePreset,
+    pub custom_skins: Vec<CustomPetSkin>,
+    pub active_custom_skin: Option<usize>,
+    pub custom_themes: Vec<CustomThemePreset>,
+    pub active_custom_theme: Option<usize>,
+    pub interact_freq: InteractionFreq,
     pub ambient_light_enabled: bool,
     pub koko_talk_enabled: bool,
     pub sound_fx_enabled: bool,
@@ -211,6 +322,11 @@ impl Default for KokoStore {
             collapsed_style: CollapsedStyle::Standard,
             pet_skin: PetSkin::Classic,
             theme_preset: ThemePreset::Obsidian,
+            custom_skins: Vec::new(),
+            active_custom_skin: None,
+            custom_themes: Vec::new(),
+            active_custom_theme: None,
+            interact_freq: InteractionFreq::Balanced,
             ambient_light_enabled: true,
             koko_talk_enabled: true,
             sound_fx_enabled: true,
@@ -277,6 +393,11 @@ impl KokoStore {
             collapsed_style: CollapsedStyle::Standard,
             pet_skin: PetSkin::Classic,
             theme_preset: ThemePreset::Obsidian,
+            custom_skins: Vec::new(),
+            active_custom_skin: None,
+            custom_themes: Vec::new(),
+            active_custom_theme: None,
+            interact_freq: InteractionFreq::Balanced,
             ambient_light_enabled: true,
             koko_talk_enabled: true,
             sound_fx_enabled: true,
@@ -345,6 +466,58 @@ impl KokoStore {
                 }
                 Some("KOKO_TALK") if parts.len() >= 2 => {
                     store.koko_talk_enabled = parts[1] == "1";
+                }
+                Some("INTERACT_FREQ") if parts.len() >= 2 => {
+                    store.interact_freq = match parts[1] {
+                        "off" => InteractionFreq::Off,
+                        "rare" => InteractionFreq::Rare,
+                        "often" => InteractionFreq::Often,
+                        _ => InteractionFreq::Balanced,
+                    };
+                }
+                Some("CSKIN") if parts.len() >= 6 => {
+                    let name = unescape_field(parts[1]);
+                    let shape = match parts[2] {
+                        "bunny" => CustomSkinShape::BunnyEars,
+                        "visor" => CustomSkinShape::CyberVisor,
+                        "halo" => CustomSkinShape::HaloAura,
+                        _ => CustomSkinShape::CatEars,
+                    };
+                    if !name.is_empty() {
+                        store.custom_skins.push(CustomPetSkin {
+                            name,
+                            shape,
+                            color_rgb: (
+                                parts[3].parse::<u8>().unwrap_or(238),
+                                parts[4].parse::<u8>().unwrap_or(42),
+                                parts[5].parse::<u8>().unwrap_or(72),
+                            ),
+                        });
+                    }
+                }
+                Some("ACTIVE_CSKIN") if parts.len() >= 2 => {
+                    store.active_custom_skin = parts[1].parse::<usize>().ok();
+                }
+                Some("CTHEME") if parts.len() >= 8 => {
+                    let name = unescape_field(parts[1]);
+                    if !name.is_empty() {
+                        store.custom_themes.push(CustomThemePreset {
+                            name,
+                            bg_rgb: (
+                                parts[2].parse::<u8>().unwrap_or(12),
+                                parts[3].parse::<u8>().unwrap_or(14),
+                                parts[4].parse::<u8>().unwrap_or(21),
+                            ),
+                            accent_rgb: (
+                                parts[5].parse::<u8>().unwrap_or(238),
+                                parts[6].parse::<u8>().unwrap_or(42),
+                                parts[7].parse::<u8>().unwrap_or(72),
+                            ),
+                        });
+                    }
+                }
+                Some("ACTIVE_CTHEME") if parts.len() >= 2 => {
+                    store.active_custom_theme = parts[1].parse::<usize>().ok();
                 }
                 Some("SOUND_FX") if parts.len() >= 3 => {
                     store.sound_fx_enabled = parts[1] == "1";
@@ -518,6 +691,12 @@ impl KokoStore {
         if store.fav_apps.is_empty() {
             store.fav_apps = default_fav_apps();
         }
+        if store.active_custom_skin.is_some_and(|i| i >= store.custom_skins.len()) {
+            store.active_custom_skin = None;
+        }
+        if store.active_custom_theme.is_some_and(|i| i >= store.custom_themes.len()) {
+            store.active_custom_theme = None;
+        }
         store
     }
 
@@ -586,6 +765,48 @@ impl KokoStore {
         ));
         out.push_str(&format!("AMBIENT\t{}\n", b01(self.ambient_light_enabled)));
         out.push_str(&format!("KOKO_TALK\t{}\n", b01(self.koko_talk_enabled)));
+        out.push_str(&format!(
+            "INTERACT_FREQ\t{}\n",
+            match self.interact_freq {
+                InteractionFreq::Off => "off",
+                InteractionFreq::Rare => "rare",
+                InteractionFreq::Balanced => "balanced",
+                InteractionFreq::Often => "often",
+            }
+        ));
+        for sk in &self.custom_skins {
+            out.push_str(&format!(
+                "CSKIN\t{}\t{}\t{}\t{}\t{}\n",
+                escape_field(&sk.name),
+                match sk.shape {
+                    CustomSkinShape::CatEars => "cat",
+                    CustomSkinShape::BunnyEars => "bunny",
+                    CustomSkinShape::CyberVisor => "visor",
+                    CustomSkinShape::HaloAura => "halo",
+                },
+                sk.color_rgb.0,
+                sk.color_rgb.1,
+                sk.color_rgb.2
+            ));
+        }
+        if let Some(idx) = self.active_custom_skin {
+            out.push_str(&format!("ACTIVE_CSKIN\t{idx}\n"));
+        }
+        for th in &self.custom_themes {
+            out.push_str(&format!(
+                "CTHEME\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                escape_field(&th.name),
+                th.bg_rgb.0,
+                th.bg_rgb.1,
+                th.bg_rgb.2,
+                th.accent_rgb.0,
+                th.accent_rgb.1,
+                th.accent_rgb.2
+            ));
+        }
+        if let Some(idx) = self.active_custom_theme {
+            out.push_str(&format!("ACTIVE_CTHEME\t{idx}\n"));
+        }
         out.push_str(&format!(
             "SOUND_FX\t{}\t{}\n",
             b01(self.sound_fx_enabled),

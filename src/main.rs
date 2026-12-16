@@ -3,6 +3,7 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod chess;
 mod pet;
 mod platform;
 mod providers;

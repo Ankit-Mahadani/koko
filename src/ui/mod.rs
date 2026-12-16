@@ -50,22 +50,25 @@ pub enum GamesSubView {
     TicTacToe = 1,
     Reaction = 2,
     KokoRun = 3,
+    Chess = 4,
 }
 
 impl GamesSubView {
-    pub const ALL: [GamesSubView; 4] = [
+    pub const ALL: [GamesSubView; 5] = [
         GamesSubView::StarCatch,
         GamesSubView::TicTacToe,
         GamesSubView::Reaction,
         GamesSubView::KokoRun,
+        GamesSubView::Chess,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
             GamesSubView::StarCatch => "Star Catch",
-            GamesSubView::TicTacToe => "Tic-Tac-Toe",
-            GamesSubView::Reaction => "Reflex Duel",
+            GamesSubView::TicTacToe => "TicTacToe",
+            GamesSubView::Reaction => "Reflex",
             GamesSubView::KokoRun => "Koko Run",
+            GamesSubView::Chess => "Chess",
         }
     }
 }
@@ -76,13 +79,15 @@ pub enum SystemSubView {
     Stats = 0,
     Weather = 1,
     Notif = 2,
+    Settings = 3,
 }
 
 impl SystemSubView {
-    pub const ALL: [SystemSubView; 3] = [
+    pub const ALL: [SystemSubView; 4] = [
         SystemSubView::Stats,
         SystemSubView::Weather,
         SystemSubView::Notif,
+        SystemSubView::Settings,
     ];
 
     pub fn label(self) -> &'static str {
@@ -90,6 +95,7 @@ impl SystemSubView {
             SystemSubView::Stats => "Stats",
             SystemSubView::Weather => "Weather",
             SystemSubView::Notif => "Notif",
+            SystemSubView::Settings => "Settings",
         }
     }
 }
@@ -275,6 +281,20 @@ pub enum HitZone {
     ReactPad,
     RunnerArena,
     RunnerToggle,
+    SetInteractFreq(usize),
+    SetAddSkinOpen,
+    SetAddThemeOpen,
+    SetDelSkin,
+    SetDelTheme,
+    CreatorNameInput,
+    CreatorStyleCycle,
+    CreatorColor(usize),
+    CreatorSave,
+    CreatorCancel,
+    SetVoiceToggle,
+    SetSfxToggle,
+    ChessCell(usize),
+    ChessReset,
 }
 
 /// Simple DIP rectangle.
@@ -356,7 +376,8 @@ pub struct IslandLayout {
     pub collapse_hit: DipRect,
     pub tabs: [DipRect; 7],
     pub sub_tabs: [DipRect; 3],
-    pub games_sub_tabs: [DipRect; 4],
+    pub sys_sub_tabs: [DipRect; 4],
+    pub games_sub_tabs: [DipRect; 5],
     pub body: DipRect,
     pub sub_body: DipRect,
     pub collapsed_media_rect: DipRect,
@@ -462,6 +483,26 @@ pub struct IslandLayout {
     pub react_pad: DipRect,
     pub runner_arena: DipRect,
     pub runner_btn: DipRect,
+    pub chess_cells: [DipRect; 64],
+    pub chess_reset_btn: DipRect,
+    // Settings sub-tab (under System)
+    pub set_skin_cycle: DipRect,
+    pub set_skin_add: DipRect,
+    pub set_skin_del: DipRect,
+    pub set_theme_cycle: DipRect,
+    pub set_theme_add: DipRect,
+    pub set_theme_del: DipRect,
+    pub set_interact_btns: [DipRect; 4],
+    pub set_talk_btn: DipRect,
+    pub set_voice_btn: DipRect,
+    pub set_sfx_btn: DipRect,
+    pub set_ambient_btn: DipRect,
+    pub set_style_btn: DipRect,
+    pub creator_name_input: DipRect,
+    pub creator_style_btn: DipRect,
+    pub creator_swatches: [DipRect; 8],
+    pub creator_save_btn: DipRect,
+    pub creator_cancel_btn: DipRect,
 }
 
 impl IslandLayout {
@@ -561,10 +602,21 @@ impl IslandLayout {
                 bottom: body.top + 20.0,
             };
         }
-        let mut games_sub_tabs = [dummy_rect; 4];
-        let gsub_w = (body.right - body.left - 18.0) / 4.0;
+        let mut sys_sub_tabs = [dummy_rect; 4];
+        let ssub_w = (body.right - body.left - 18.0) / 4.0;
+        for (i, slot) in sys_sub_tabs.iter_mut().enumerate() {
+            let x0 = body.left + (i as f32) * (ssub_w + 6.0);
+            *slot = DipRect {
+                left: x0,
+                top: body.top,
+                right: x0 + ssub_w,
+                bottom: body.top + 20.0,
+            };
+        }
+        let mut games_sub_tabs = [dummy_rect; 5];
+        let gsub_w = (body.right - body.left - 16.0) / 5.0;
         for (i, slot) in games_sub_tabs.iter_mut().enumerate() {
-            let x0 = body.left + (i as f32) * (gsub_w + 6.0);
+            let x0 = body.left + (i as f32) * (gsub_w + 4.0);
             *slot = DipRect {
                 left: x0,
                 top: body.top,
@@ -1229,6 +1281,146 @@ impl IslandLayout {
             right: body.right,
             bottom: body.bottom - 4.0,
         };
+        let mut chess_cells = [dummy_rect; 64];
+        let sq = 22.0;
+        for row in 0..8 {
+            for col in 0..8 {
+                let x0 = home_text_rect.left + 2.0 + (col as f32) * sq;
+                let y0 = sub_body.top + 6.0 + (row as f32) * sq;
+                chess_cells[row * 8 + col] = DipRect {
+                    left: x0,
+                    top: y0,
+                    right: x0 + sq,
+                    bottom: y0 + sq,
+                };
+            }
+        }
+        let chess_reset_btn = DipRect {
+            left: home_text_rect.left + 190.0,
+            top: body.bottom - 34.0,
+            right: body.right,
+            bottom: body.bottom - 6.0,
+        };
+
+        // Settings sub-tab (under System, uses full `sub_body` width `444` DIP)
+        let set_skin_cycle = DipRect {
+            left: sub_body.left,
+            top: sub_body.top + 4.0,
+            right: sub_body.right - 134.0,
+            bottom: sub_body.top + 30.0,
+        };
+        let set_skin_add = DipRect {
+            left: set_skin_cycle.right + 6.0,
+            top: sub_body.top + 4.0,
+            right: sub_body.right - 50.0,
+            bottom: sub_body.top + 30.0,
+        };
+        let set_skin_del = DipRect {
+            left: set_skin_add.right + 6.0,
+            top: sub_body.top + 4.0,
+            right: sub_body.right,
+            bottom: sub_body.top + 30.0,
+        };
+
+        let set_theme_cycle = DipRect {
+            left: sub_body.left,
+            top: sub_body.top + 36.0,
+            right: sub_body.right - 134.0,
+            bottom: sub_body.top + 62.0,
+        };
+        let set_theme_add = DipRect {
+            left: set_theme_cycle.right + 6.0,
+            top: sub_body.top + 36.0,
+            right: sub_body.right - 50.0,
+            bottom: sub_body.top + 62.0,
+        };
+        let set_theme_del = DipRect {
+            left: set_theme_add.right + 6.0,
+            top: sub_body.top + 36.0,
+            right: sub_body.right,
+            bottom: sub_body.top + 62.0,
+        };
+
+        let mut set_interact_btns = [dummy_rect; 4];
+        let interact_x0 = sub_body.left + 84.0;
+        let interact_w = (sub_body.right - interact_x0 - 15.0) / 4.0;
+        for (i, slot) in set_interact_btns.iter_mut().enumerate() {
+            let x0 = interact_x0 + (i as f32) * (interact_w + 5.0);
+            *slot = DipRect {
+                left: x0,
+                top: sub_body.top + 74.0,
+                right: x0 + interact_w,
+                bottom: sub_body.top + 100.0,
+            };
+        }
+
+        let tog5_w = (sub_body.right - sub_body.left - 20.0) / 5.0;
+        let set_talk_btn = DipRect {
+            left: sub_body.left,
+            top: sub_body.top + 114.0,
+            right: sub_body.left + tog5_w,
+            bottom: sub_body.top + 140.0,
+        };
+        let set_voice_btn = DipRect {
+            left: set_talk_btn.right + 5.0,
+            top: sub_body.top + 114.0,
+            right: set_talk_btn.right + 5.0 + tog5_w,
+            bottom: sub_body.top + 140.0,
+        };
+        let set_sfx_btn = DipRect {
+            left: set_voice_btn.right + 5.0,
+            top: sub_body.top + 114.0,
+            right: set_voice_btn.right + 5.0 + tog5_w,
+            bottom: sub_body.top + 140.0,
+        };
+        let set_ambient_btn = DipRect {
+            left: set_sfx_btn.right + 5.0,
+            top: sub_body.top + 114.0,
+            right: set_sfx_btn.right + 5.0 + tog5_w,
+            bottom: sub_body.top + 140.0,
+        };
+        let set_style_btn = DipRect {
+            left: set_ambient_btn.right + 5.0,
+            top: sub_body.top + 114.0,
+            right: sub_body.right,
+            bottom: sub_body.top + 140.0,
+        };
+
+        let creator_name_input = DipRect {
+            left: sub_body.left,
+            top: sub_body.top + 32.0,
+            right: sub_body.right - 146.0,
+            bottom: sub_body.top + 60.0,
+        };
+        let creator_style_btn = DipRect {
+            left: creator_name_input.right + 8.0,
+            top: sub_body.top + 32.0,
+            right: sub_body.right,
+            bottom: sub_body.top + 60.0,
+        };
+        let mut creator_swatches = [dummy_rect; 8];
+        let sw_w = (sub_body.right - sub_body.left - 35.0) / 8.0;
+        for (i, slot) in creator_swatches.iter_mut().enumerate() {
+            let x0 = sub_body.left + (i as f32) * (sw_w + 5.0);
+            *slot = DipRect {
+                left: x0,
+                top: sub_body.top + 76.0,
+                right: x0 + sw_w,
+                bottom: sub_body.top + 106.0,
+            };
+        }
+        let creator_cancel_btn = DipRect {
+            left: sub_body.right - 178.0,
+            top: sub_body.top + 124.0,
+            right: sub_body.right - 94.0,
+            bottom: sub_body.top + 152.0,
+        };
+        let creator_save_btn = DipRect {
+            left: sub_body.right - 88.0,
+            top: sub_body.top + 124.0,
+            right: sub_body.right,
+            bottom: sub_body.top + 152.0,
+        };
 
         Self {
             pill,
@@ -1244,6 +1436,7 @@ impl IslandLayout {
             collapse_hit,
             tabs,
             sub_tabs,
+            sys_sub_tabs,
             games_sub_tabs,
             body,
             sub_body,
@@ -1337,6 +1530,25 @@ impl IslandLayout {
             react_pad,
             runner_arena,
             runner_btn,
+            chess_cells,
+            chess_reset_btn,
+            set_skin_cycle,
+            set_skin_add,
+            set_skin_del,
+            set_theme_cycle,
+            set_theme_add,
+            set_theme_del,
+            set_interact_btns,
+            set_talk_btn,
+            set_voice_btn,
+            set_sfx_btn,
+            set_ambient_btn,
+            set_style_btn,
+            creator_name_input,
+            creator_style_btn,
+            creator_swatches,
+            creator_save_btn,
+            creator_cancel_btn,
         }
     }
 
@@ -1436,6 +1648,7 @@ impl IslandLayout {
         onboarding: bool,
         update_required: bool,
         mini_game_active: bool,
+        settings_creator_open: bool,
         x: f32,
         y: f32,
     ) -> HitZone {
@@ -1478,7 +1691,13 @@ impl IslandLayout {
                     return HitZone::SubTab(idx);
                 }
             }
-        } else if matches!(tab, IslandTab::System | IslandTab::Focus | IslandTab::Dock) {
+        } else if tab == IslandTab::System {
+            for (idx, rect) in self.sys_sub_tabs.iter().enumerate() {
+                if rect.contains(x, y) {
+                    return HitZone::SubTab(idx);
+                }
+            }
+        } else if matches!(tab, IslandTab::Focus | IslandTab::Dock) {
             for (idx, rect) in self.sub_tabs.iter().enumerate() {
                 if rect.contains(x, y) {
                     return HitZone::SubTab(idx);
@@ -1592,6 +1811,66 @@ impl IslandLayout {
                     for (i, r) in self.notif_dismisses.iter().enumerate() {
                         if r.contains(x, y) {
                             return HitZone::NotifDismiss(i);
+                        }
+                    }
+                }
+                SystemSubView::Settings => {
+                    if settings_creator_open {
+                        if self.creator_name_input.contains(x, y) {
+                            return HitZone::CreatorNameInput;
+                        }
+                        if self.creator_style_btn.contains(x, y) {
+                            return HitZone::CreatorStyleCycle;
+                        }
+                        for (i, r) in self.creator_swatches.iter().enumerate() {
+                            if r.contains(x, y) {
+                                return HitZone::CreatorColor(i);
+                            }
+                        }
+                        if self.creator_save_btn.contains(x, y) {
+                            return HitZone::CreatorSave;
+                        }
+                        if self.creator_cancel_btn.contains(x, y) {
+                            return HitZone::CreatorCancel;
+                        }
+                    } else {
+                        if self.set_skin_cycle.contains(x, y) {
+                            return HitZone::HomeSkinCycle;
+                        }
+                        if self.set_skin_add.contains(x, y) {
+                            return HitZone::SetAddSkinOpen;
+                        }
+                        if self.set_skin_del.contains(x, y) {
+                            return HitZone::SetDelSkin;
+                        }
+                        if self.set_theme_cycle.contains(x, y) {
+                            return HitZone::HomeThemeCycle;
+                        }
+                        if self.set_theme_add.contains(x, y) {
+                            return HitZone::SetAddThemeOpen;
+                        }
+                        if self.set_theme_del.contains(x, y) {
+                            return HitZone::SetDelTheme;
+                        }
+                        for (i, r) in self.set_interact_btns.iter().enumerate() {
+                            if r.contains(x, y) {
+                                return HitZone::SetInteractFreq(i);
+                            }
+                        }
+                        if self.set_talk_btn.contains(x, y) {
+                            return HitZone::HomeTalkToggle;
+                        }
+                        if self.set_voice_btn.contains(x, y) {
+                            return HitZone::SetVoiceToggle;
+                        }
+                        if self.set_sfx_btn.contains(x, y) {
+                            return HitZone::SetSfxToggle;
+                        }
+                        if self.set_ambient_btn.contains(x, y) {
+                            return HitZone::AmbientButton;
+                        }
+                        if self.set_style_btn.contains(x, y) {
+                            return HitZone::HomeStyleCycle;
                         }
                     }
                 }
@@ -1798,6 +2077,16 @@ impl IslandLayout {
                         }
                         if self.runner_btn.contains(x, y) {
                             return HitZone::RunnerToggle;
+                        }
+                    }
+                    GamesSubView::Chess => {
+                        for (i, r) in self.chess_cells.iter().enumerate() {
+                            if r.contains(x, y) {
+                                return HitZone::ChessCell(i);
+                            }
+                        }
+                        if self.chess_reset_btn.contains(x, y) {
+                            return HitZone::ChessReset;
                         }
                     }
                 }
