@@ -4,15 +4,33 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+use windows::Win32::Foundation::{HWND, LPARAM, RPC_E_CHANGED_MODE, WPARAM};
+use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioMeterInformation};
 use windows::Win32::Media::Audio::{
-    eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator,
+    eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
 };
+use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+    COINIT_MULTITHREADED, STGM_READ,
 };
+use windows::Win32::System::Variant::VT_LPWSTR;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+/// Master system output volume & mute snapshot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MasterVolumeSnapshot {
+    pub percent: u8,
+    pub muted: bool,
+}
+
+/// Active audio output device entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioOutputDevice {
+    pub name: String,
+    pub is_default: bool,
+}
 
 /// Real-time audio energy snapshot from the default Windows render endpoint.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -213,5 +231,140 @@ fn run_audio_worker(
         if !guard.shutdown && guard.active {
             let _ = cv.wait_timeout(guard, Duration::from_millis(sleep_ms));
         }
+    }
+}
+
+struct ScopedCom(bool);
+
+impl Drop for ScopedCom {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+fn with_default_endpoint_volume<F>(f: F) -> Option<MasterVolumeSnapshot>
+where
+    F: FnOnce(&IAudioEndpointVolume) -> Option<MasterVolumeSnapshot>,
+{
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _guard = ScopedCom(hr.is_ok() && hr != RPC_E_CHANGED_MODE);
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+        let vol = device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok()?;
+        f(&vol)
+    }
+}
+
+/// Reads the default output endpoint's master volume (0..=100) and mute state.
+pub fn poll_master_volume() -> Option<MasterVolumeSnapshot> {
+    with_default_endpoint_volume(|vol| unsafe {
+        let scalar = vol.GetMasterVolumeLevelScalar().ok()?.clamp(0.0, 1.0);
+        let muted = vol.GetMute().ok()?.as_bool();
+        Some(MasterVolumeSnapshot {
+            percent: (scalar * 100.0).round() as u8,
+            muted,
+        })
+    })
+}
+
+/// Adjusts master output volume by `delta_steps` (each step = 4%) and returns new snapshot.
+pub fn adjust_system_volume(delta_steps: i32) -> Option<MasterVolumeSnapshot> {
+    with_default_endpoint_volume(|vol| unsafe {
+        let current = vol.GetMasterVolumeLevelScalar().ok()?.clamp(0.0, 1.0);
+        let next = (current + delta_steps as f32 * 0.04).clamp(0.0, 1.0);
+        let _ = vol.SetMasterVolumeLevelScalar(next, std::ptr::null());
+        if delta_steps > 0 {
+            let _ = vol.SetMute(false, std::ptr::null());
+        }
+        let muted = vol.GetMute().ok().map(|b| b.as_bool()).unwrap_or(false);
+        Some(MasterVolumeSnapshot {
+            percent: (next * 100.0).round() as u8,
+            muted,
+        })
+    })
+}
+
+/// Toggles master mute on the default audio endpoint.
+pub fn toggle_system_mute() -> Option<MasterVolumeSnapshot> {
+    with_default_endpoint_volume(|vol| unsafe {
+        let was_muted = vol.GetMute().ok()?.as_bool();
+        let next_mute = !was_muted;
+        let _ = vol.SetMute(next_mute, std::ptr::null());
+        let scalar = vol
+            .GetMasterVolumeLevelScalar()
+            .ok()
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0);
+        Some(MasterVolumeSnapshot {
+            percent: (scalar * 100.0).round() as u8,
+            muted: next_mute,
+        })
+    })
+}
+
+/// Lists active Windows render audio endpoints, marking the default output device.
+pub fn list_output_devices() -> Vec<AudioOutputDevice> {
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _guard = ScopedCom(hr.is_ok() && hr != RPC_E_CHANGED_MODE);
+        let Ok(enumerator): windows::core::Result<IMMDeviceEnumerator> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return Vec::new();
+        };
+
+        let default_id = enumerator
+            .GetDefaultAudioEndpoint(eRender, eConsole)
+            .ok()
+            .and_then(|dev| dev.GetId().ok())
+            .map(|pw| {
+                let s = pw.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(pw.0 as *const _));
+                s
+            })
+            .unwrap_or_default();
+
+        let Ok(col) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else {
+            return Vec::new();
+        };
+        let count = col.GetCount().unwrap_or(0);
+        let mut out = Vec::with_capacity(count as usize);
+        for idx in 0..count {
+            let Ok(dev) = col.Item(idx) else {
+                continue;
+            };
+            let id = dev
+                .GetId()
+                .ok()
+                .map(|pw| {
+                    let s = pw.to_string().unwrap_or_default();
+                    CoTaskMemFree(Some(pw.0 as *const _));
+                    s
+                })
+                .unwrap_or_default();
+            let mut name = String::new();
+            if let Ok(store) = dev.OpenPropertyStore(STGM_READ) {
+                if let Ok(mut prop) = store.GetValue(&PKEY_Device_FriendlyName) {
+                    if prop.Anonymous.Anonymous.vt == VT_LPWSTR {
+                        let pw = prop.Anonymous.Anonymous.Anonymous.pwszVal;
+                        if !pw.is_null() {
+                            name = pw.to_string().unwrap_or_default();
+                        }
+                    }
+                    let _ = PropVariantClear(&mut prop);
+                }
+            }
+            if !name.is_empty() {
+                out.push(AudioOutputDevice {
+                    name,
+                    is_default: !default_id.is_empty() && id == default_id,
+                });
+            }
+        }
+        out
     }
 }

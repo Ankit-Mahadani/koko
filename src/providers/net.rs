@@ -4,8 +4,8 @@ use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
     WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
-    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER,
-    WINHTTP_QUERY_STATUS_CODE,
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_CONTENT_LENGTH,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
 
 struct WinHttpHandle(*mut core::ffi::c_void);
@@ -20,6 +20,32 @@ impl Drop for WinHttpHandle {
 
 /// Performs a synchronous HTTPS GET via WinHTTP, returning `(status_code, utf8_body)`.
 pub fn winhttp_get(host: &str, path: &str, max_bytes: usize) -> Option<(u32, String)> {
+    let (status, bytes) = winhttp_get_bytes(host, path, Some(w!("application/json")), max_bytes, |_| {})?;
+    let text = String::from_utf8(bytes).ok()?;
+    Some((status, text))
+}
+
+/// Downloads an arbitrary `https://host/path` resource into raw bytes, reporting progress bytes.
+pub fn winhttp_download_https<F: FnMut(usize)>(
+    url: &str,
+    max_bytes: usize,
+    on_progress: F,
+) -> Option<(u32, Vec<u8>)> {
+    let rest = url.strip_prefix("https://")?;
+    let (host, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    winhttp_get_bytes(host, path, None, max_bytes, on_progress)
+}
+
+fn winhttp_get_bytes<F: FnMut(usize)>(
+    host: &str,
+    path: &str,
+    accept: Option<PCWSTR>,
+    max_bytes: usize,
+    mut on_progress: F,
+) -> Option<(u32, Vec<u8>)> {
     let session = WinHttpHandle(unsafe {
         WinHttpOpen(
             w!("Koko/0.1.0"),
@@ -40,8 +66,12 @@ pub fn winhttp_get(host: &str, path: &str, max_bytes: usize) -> Option<(u32, Str
     }
 
     let path_w = HSTRING::from(path);
-    let accept_json = w!("application/json");
-    let accept_types = [accept_json, PCWSTR::null()];
+    let accept_types = [accept.unwrap_or_else(PCWSTR::null), PCWSTR::null()];
+    let accept_ptr = if accept.is_some() {
+        accept_types.as_ptr()
+    } else {
+        core::ptr::null()
+    };
     let request = WinHttpHandle(unsafe {
         WinHttpOpenRequest(
             connect.0,
@@ -49,7 +79,7 @@ pub fn winhttp_get(host: &str, path: &str, max_bytes: usize) -> Option<(u32, Str
             &path_w,
             PCWSTR::null(),
             PCWSTR::null(),
-            accept_types.as_ptr(),
+            accept_ptr,
             WINHTTP_FLAG_SECURE,
         )
     });
@@ -77,21 +107,39 @@ pub fn winhttp_get(host: &str, path: &str, max_bytes: usize) -> Option<(u32, Str
         .ok()?;
     }
 
-    let mut body = Vec::with_capacity(4096);
+    let mut content_len: u32 = 0;
+    let mut len_size: u32 = std::mem::size_of::<u32>() as u32;
+    let mut len_idx: u32 = 0;
+    let _ = unsafe {
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some((&mut content_len as *mut u32).cast()),
+            &mut len_size,
+            &mut len_idx,
+        )
+    };
+
+    let mut body = Vec::with_capacity((content_len as usize).min(max_bytes).max(4096));
     loop {
         let mut avail: u32 = 0;
         if unsafe { WinHttpQueryDataAvailable(request.0, &mut avail) }.is_err() || avail == 0 {
             break;
         }
-        let chunk_len = avail.min(16 * 1024) as usize;
+        let chunk_len = avail.min(32 * 1024) as usize;
         let start = body.len();
-        body.resize(start + chunk_len, 0);
+        if start >= max_bytes {
+            return None;
+        }
+        let allowed = chunk_len.min(max_bytes - start);
+        body.resize(start + allowed, 0);
         let mut read: u32 = 0;
         if unsafe {
             WinHttpReadData(
                 request.0,
                 body[start..].as_mut_ptr().cast(),
-                chunk_len as u32,
+                allowed as u32,
                 &mut read,
             )
         }
@@ -100,13 +148,10 @@ pub fn winhttp_get(host: &str, path: &str, max_bytes: usize) -> Option<(u32, Str
             return None;
         }
         body.truncate(start + read as usize);
-        if body.len() >= max_bytes {
-            break;
-        }
+        on_progress(body.len());
     }
 
-    let text = String::from_utf8(body).ok()?;
-    Some((status_code, text))
+    Some((status_code, body))
 }
 
 /// Percent-encodes UTF-8 query parameter values.
@@ -144,6 +189,17 @@ pub fn json_bool_field(json: &str, key: &str) -> Option<bool> {
         Some(false)
     } else {
         None
+    }
+}
+
+/// Extracts an unsigned integer JSON field by exact key name.
+pub fn json_u64_field(json: &str, key: &str) -> Option<u64> {
+    let rest = find_json_value_start(json, key)?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<u64>().ok()
     }
 }
 

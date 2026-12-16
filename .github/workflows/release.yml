@@ -1,0 +1,81 @@
+name: Release Koko
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    name: Build & Publish Windows Release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Build optimized release binary
+        run: cargo build --release --locked
+
+      - name: Prepare release artifacts & manifest
+        id: meta
+        shell: pwsh
+        run: |
+          $cargoToml = Get-Content -Raw Cargo.toml
+          if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+            $ver = $matches[1]
+          } else {
+            throw "Could not parse version from Cargo.toml"
+          }
+          $rev = (git rev-list --count HEAD).Trim()
+          $sha = (git rev-parse --short HEAD).Trim()
+          $tag = "v$ver.$rev"
+          $repo = "${{ github.repository }}"
+          $exe = "target/release/koko.exe"
+          $hash = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $url = "https://github.com/$repo/releases/download/$tag/koko.exe"
+
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item -Force $exe "dist/koko.exe"
+          "$hash  koko.exe" | Set-Content -Encoding ascii "dist/SHA256SUMS.txt"
+
+          @{
+            version      = $ver
+            build_rev    = [int]$rev
+            tag          = $tag
+            sha          = $sha
+            mandatory    = $true
+            sha256       = $hash
+            download_url = $url
+          } | ConvertTo-Json | Set-Content -Encoding utf8 "dist/manifest.json"
+
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "ver=$ver" >> $env:GITHUB_OUTPUT
+          "rev=$rev" >> $env:GITHUB_OUTPUT
+          "sha=$sha" >> $env:GITHUB_OUTPUT
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $sha = "${{ steps.meta.outputs.sha }}"
+          $notes = "Automated Koko release ($tag @ $sha). Built directly from main."
+          $exists = gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag dist/koko.exe dist/manifest.json dist/SHA256SUMS.txt --clobber
+          } else {
+            gh release create $tag dist/koko.exe dist/manifest.json dist/SHA256SUMS.txt --latest --title "Koko $tag" --notes "$notes"
+          }

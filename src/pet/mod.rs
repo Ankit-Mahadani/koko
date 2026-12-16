@@ -1,4 +1,6 @@
-//! Procedural eye model, contextual mood state machine, and autonomous antics.
+//! Procedural eye model, contextual mood state machine, and anti-repeat Gen-Z speech.
+
+use std::collections::VecDeque;
 
 /// Emotional / activity state of the Koko pet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,6 +14,7 @@ pub enum Mood {
     Bored,
     Sleepy,
     Angry,
+    Scared,
 }
 
 impl Mood {
@@ -27,6 +30,7 @@ impl Mood {
             Mood::Bored => "Mood: Bored  \u{2022}  Entertaining myself",
             Mood::Sleepy => "Mood: Sleepy  \u{2022}  Dozy Zzz...",
             Mood::Angry => "Mood: Angry  \u{2022}  Something malfunctioned!",
+            Mood::Scared => "Mood: Startled  \u{2022}  hus hus huss!!",
         }
     }
 
@@ -42,6 +46,7 @@ impl Mood {
             Mood::Bored => (0.85, 0.72, 0.98),   // soft plum
             Mood::Sleepy => (0.65, 0.68, 0.96),  // twilight lavender
             Mood::Angry => (0.99, 0.36, 0.36),   // fiery red
+            Mood::Scared => (1.00, 0.74, 0.34),  // startled amber
         }
     }
 }
@@ -88,12 +93,32 @@ pub struct EyeFrame {
     pub happy_arch: f32,
     pub tear_alpha: f32,
     pub sleep_zzz_phase: Option<f32>,
+    pub roblox_eyes: bool,
     pub mood: Mood,
+}
+
+/// Live situation snapshot used to pick natural, non-repeating Gen-Z dialogue.
+#[derive(Debug, Clone, Default)]
+pub struct SpeechContext<'a> {
+    pub user_name: Option<&'a str>,
+    pub idle_secs: u32,
+    pub hour: u8,
+    pub media_playing: bool,
+    pub media_title: Option<&'a str>,
+    pub cpu_pct: u8,
+    pub ram_pct: u8,
+    pub battery_pct: Option<u8>,
+    pub ac_online: Option<bool>,
+    pub pet_energy: u8,
+    pub ai_active: Option<&'a str>,
+    pub is_building: bool,
+    pub git_dirty: usize,
 }
 
 /// Procedural pet state machine driven by events, idle state, and brief animation bursts.
 pub struct PetState {
     pub mood: Mood,
+    pub roblox_eyes: bool,
     gaze_x: f32,
     gaze_y: f32,
     target_gaze_x: f32,
@@ -102,11 +127,13 @@ pub struct PetState {
     next_blink_s: f32,
     blink_progress: Option<f32>,
     reaction_s: f32,
+    scared_s: f32,
     antic: Antic,
     antic_elapsed_s: f32,
     sleep_zzz_phase: f32,
     angry_phase: f32,
     prng: u32,
+    recent_speech_ids: VecDeque<u16>,
 }
 
 impl PetState {
@@ -114,6 +141,7 @@ impl PetState {
     pub fn new() -> Self {
         Self {
             mood: Mood::Calm,
+            roblox_eyes: false,
             gaze_x: 0.0,
             gaze_y: 0.0,
             target_gaze_x: 0.0,
@@ -122,17 +150,19 @@ impl PetState {
             next_blink_s: 3.6,
             blink_progress: None,
             reaction_s: 0.0,
+            scared_s: 0.0,
             antic: Antic::None,
             antic_elapsed_s: 0.0,
             sleep_zzz_phase: 0.0,
             angry_phase: 0.0,
             prng: 0x5A17_9E37,
+            recent_speech_ids: VecDeque::with_capacity(24),
         }
     }
 
-    /// Updates mood cleanly when context changes, preserving active petting reactions.
+    /// Updates mood cleanly when context changes, preserving active petting or scared reactions.
     pub fn set_context_mood(&mut self, next: Mood) {
-        if self.reaction_s > 0.0 && next != Mood::Angry {
+        if (self.reaction_s > 0.0 || self.scared_s > 0.0) && next != Mood::Angry {
             return;
         }
         if self.mood != next {
@@ -148,6 +178,15 @@ impl PetState {
                 self.antic_elapsed_s = 0.0;
             }
         }
+    }
+
+    /// Startles Koko awake from sleep (`Mood::Scared` + tremble + jump).
+    pub fn on_wake_scared(&mut self) {
+        self.mood = Mood::Scared;
+        self.scared_s = 2.8;
+        self.angry_phase = 0.0;
+        self.blink_progress = None;
+        self.start_antic(Antic::PlayfulHop);
     }
 
     /// Returns true when the pet wants live global cursor tracking across the screen.
@@ -197,6 +236,10 @@ impl PetState {
 
         if self.reaction_s > 0.0 {
             self.reaction_s = (self.reaction_s - dt).max(0.0);
+        }
+        if self.scared_s > 0.0 {
+            self.scared_s = (self.scared_s - dt).max(0.0);
+            self.angry_phase = (self.angry_phase + dt * 32.0) % std::f32::consts::TAU;
         }
 
         if self.antic != Antic::None {
@@ -314,6 +357,7 @@ impl PetState {
     pub fn is_animating(&self) -> bool {
         self.blink_progress.is_some()
             || self.reaction_s > 0.0
+            || self.scared_s > 0.0
             || self.antic != Antic::None
             || self.mood == Mood::Sleepy
             || self.mood == Mood::Angry
@@ -334,7 +378,7 @@ impl PetState {
             Mood::Bored => 0.72,
             Mood::Sad => 0.76,
             Mood::Angry => 0.80,
-            Mood::Excited => 1.14,
+            Mood::Excited | Mood::Scared => 1.16,
             _ => 1.0,
         };
 
@@ -372,12 +416,15 @@ impl PetState {
         let (left_brow_tilt, right_brow_tilt) = match self.mood {
             Mood::Angry => (-1.0, 1.0),  // sharp inward "\ /"
             Mood::Sad => (0.85, -0.85),   // upturned inner "/ \"
+            Mood::Scared => (0.95, -0.95), // high startled brows
             Mood::Curious => (0.0, -0.45),
             _ => (0.0, 0.0),
         };
 
         let shake_x = if self.mood == Mood::Angry {
             self.angry_phase.sin() * 1.1 * scale
+        } else if self.mood == Mood::Scared {
+            self.angry_phase.sin() * 1.45 * scale
         } else {
             0.0
         };
@@ -385,10 +432,11 @@ impl PetState {
         let eye_spacing = 10.5 * scale;
         let eye_rx = match self.mood {
             Mood::Focused => 3.9 * scale,
+            Mood::Scared => 4.6 * scale,
             _ => 4.0 * scale,
         };
         let eye_ry = match self.mood {
-            Mood::Excited => 6.4 * scale,
+            Mood::Excited | Mood::Scared => 6.4 * scale,
             Mood::Curious => 5.8 * scale,
             _ => 5.4 * scale,
         };
@@ -413,8 +461,119 @@ impl PetState {
             } else {
                 None
             },
+            roblox_eyes: self.roblox_eyes,
             mood: self.mood,
         }
+    }
+
+    /// Picks an original, situational Gen-Z response from `genz_slang_dataset_final(2020_2026).csv`
+    /// without repeating recent lines.
+    pub fn pick_contextual_line(&mut self, ctx: &SpeechContext<'_>) -> String {
+        let name_tag = ctx
+            .user_name
+            .filter(|n| !n.trim().is_empty())
+            .map(|n| format!("{n} "))
+            .unwrap_or_default();
+        let name_comma = ctx
+            .user_name
+            .filter(|n| !n.trim().is_empty())
+            .map(|n| format!("{n}, "))
+            .unwrap_or_default();
+        let short_track = ctx
+            .media_title
+            .map(|t| t.chars().take(20).collect::<String>())
+            .unwrap_or_else(|| "this track".to_string());
+
+        let mut pool: Vec<(u16, String)> = Vec::new();
+
+        if self.mood == Mood::Scared {
+            pool.push((100, "hus hus huss!!".into()));
+            pool.push((101, format!("ayo hus hus huss!! {name_tag}u caught me lacking")));
+            pool.push((102, "bruh hus hus huss!! deadass jumped outta my nap".into()));
+        } else if self.roblox_eyes && ctx.media_playing {
+            pool.push((110, "huss mode unlocked, roblox side eye going crazy".into()));
+            pool.push((111, "nah fr this huss audio is living rent free rn".into()));
+            pool.push((112, "caught in 4k blasting huss type beat, iconic".into()));
+        } else if self.mood == Mood::Angry {
+            pool.push((120, "big yikes, something just cooked af on the network".into()));
+            pool.push((121, "outta pocket error rn, lowkey making me salty".into()));
+            pool.push((122, "nah fr that bug is super mid, run it back".into()));
+            pool.push((123, "caught in 4k glitching out, let's fix that quick".into()));
+        } else if self.mood == Mood::Bored || ctx.idle_secs >= 18 {
+            pool.push((130, format!("yo {name_comma}don't ghost me fam lol")));
+            pool.push((131, "hello?? entered the head empty era & left me solo".into()));
+            pool.push((132, "lowkey giving abandoned npc energy while u dipped".into()));
+            pool.push((133, format!("side eye heavy rn {name_comma}u touching grass or sleeping?")));
+            pool.push((134, "been untouched for a minute, zero thoughts vibes only".into()));
+            pool.push((135, "caught u lacking away from the mouse, what's the tea?".into()));
+        } else if ctx.cpu_pct >= 80 || ctx.ram_pct >= 84 {
+            pool.push((140, format!("cpu at {}% rn, ur pc fighting for its life ngl", ctx.cpu_pct)));
+            pool.push((141, format!("ram sitting at {}%, close 20 tabs before we overcooked", ctx.ram_pct)));
+            pool.push((142, "fans going feral rn, high effort workload frfr".into()));
+        } else if ctx.battery_pct.is_some_and(|b| b <= 22) && ctx.ac_online == Some(false) {
+            let b = ctx.battery_pct.unwrap_or(0);
+            pool.push((150, format!("battery at {b}% bruh, plug in before we cooked")));
+            pool.push((151, format!("down to {b}% juice, grabbing the charger is valid rn")));
+        } else if ctx.pet_energy <= 35 {
+            pool.push((160, format!("{name_comma}running on bare minimum energy, toss a coffee")));
+            pool.push((161, format!("stomach empty at {}% energy, feed me ramen ngl", ctx.pet_energy)));
+        } else if ctx.is_building || ctx.git_dirty >= 4 {
+            if ctx.is_building {
+                pool.push((170, "compiler working overtime rn, let him cook".into()));
+                pool.push((171, "building the vision steady, pure clutch energy".into()));
+            }
+            if ctx.git_dirty >= 4 {
+                pool.push((172, format!("{} dirty files waiting, villain era commit incoming", ctx.git_dirty)));
+                pool.push((173, "git diff hella stacked rn, commit before forgetting ngl".into()));
+            }
+        } else if ctx.media_playing {
+            pool.push((180, format!("wait '{short_track}' is actually bussin, on repeat")));
+            pool.push((181, "queue got zero skips tbh, straight fire af".into()));
+            pool.push((182, "this soundtrack giving main character aura rn, iykyk".into()));
+            pool.push((183, format!("{name_comma}music taste hella valid ong, no cap")));
+            pool.push((184, "not a single mid beat detected, immaculate vibe".into()));
+        } else if let Some(ai_name) = ctx.ai_active {
+            pool.push((190, format!("cooking with {ai_name} rn, straight aura farming")));
+            pool.push((191, format!("{ai_name} & {name_tag}in their bag today, W combo")));
+            pool.push((192, "shipping high effort code today, not throwing a single rep".into()));
+        }
+
+        // Always mix in fresh situational time-of-day / active-session lines if pool is small.
+        if pool.len() < 4 {
+            if ctx.hour < 5 || ctx.hour >= 23 {
+                pool.push((200, "late night overthinking hours rn, don't get overcooked".into()));
+                pool.push((201, format!("{name_comma}grinding past midnight is bold, sleep hits different though")));
+            } else if ctx.hour < 12 {
+                pool.push((202, format!("morning glow up check {name_comma}ready to eat today's tasks")));
+                pool.push((203, "fresh start energy, zero brainrot allowed this morning".into()));
+            }
+            pool.push((210, format!("{name_comma}locked in steady today, you understood the assignment")));
+            pool.push((211, "nah fr this workflow is clean, zero cringe detected".into()));
+            pool.push((212, "deadass proud of this pace, say less & keep cooking".into()));
+            pool.push((213, "big moves happening quietly over here, super based".into()));
+            pool.push((214, "hot take: taking a 1m breather lowkey boosts the rizz".into()));
+            pool.push((215, format!("tbh everything running smooth, peak corecore session {name_tag}")));
+            pool.push((216, "no cap u ate that last block of work, huge W".into()));
+            pool.push((217, "in my helpful arc today ong, drag files or spin focus anytime".into()));
+            pool.push((218, "goated focus stamina rn, zero delulu purely locked in".into()));
+            pool.push((219, "if it breaks we debug it, not pressed at all frfr".into()));
+        }
+
+        // Filter out lines already spoken in the last 24 messages so nothing repeats back-to-back.
+        let fresh: Vec<(u16, String)> = pool
+            .iter()
+            .filter(|(id, _)| !self.recent_speech_ids.contains(id))
+            .cloned()
+            .collect();
+        let choices = if fresh.is_empty() { pool } else { fresh };
+        let idx = (self.next_unit() * choices.len() as f32) as usize % choices.len();
+        let (picked_id, line) = choices[idx].clone();
+
+        if self.recent_speech_ids.len() >= 24 {
+            self.recent_speech_ids.pop_front();
+        }
+        self.recent_speech_ids.push_back(picked_id);
+        line
     }
 
     fn start_antic(&mut self, antic: Antic) {

@@ -32,8 +32,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     LASTINPUTINFO, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::Shell::{
-    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-    NOTIFYICONDATAW,
+    DragAcceptFiles, DragFinish, DragQueryFileW, ShellExecuteW, Shell_NotifyIconW, HDROP,
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
@@ -43,22 +43,25 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
     GWLP_USERDATA, GWL_EXSTYLE, HICON, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION, MB_OK,
     MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SM_CXVIRTUALSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
-    SW_SHOWNORMAL, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP,
-    WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NULL, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOREDRAW,
+    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNORMAL, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::app::{AppState, LocalDateTime, SystemVitals, UiAction};
-use crate::providers::audio::AudioMeterProvider;
+use crate::app::{AppState, AudioCue, InputTarget, LocalDateTime, SystemVitals, UiAction};
+use crate::providers::audio::{list_output_devices, poll_master_volume, AudioMeterProvider};
 use crate::providers::clipboard::{read_clipboard_text, write_clipboard_text};
+use crate::providers::dev::poll_dev_snapshot;
 use crate::providers::lyrics::LyricsProvider;
 use crate::providers::metrics::MetricsProvider;
 use crate::providers::notifications::NotificationProvider;
+use crate::providers::privacy::{is_startup_enabled, poll_privacy_status, set_startup_enabled};
 use crate::providers::screentime::{read_codex_used_percent, scan_running_ai_apps};
+use crate::providers::updater::UpdateProvider;
+use crate::providers::voice::VoiceSpeaker;
 use crate::providers::weather::WeatherProvider;
 use crate::providers::MediaProvider;
 use crate::render::{canvas_physical_size, DCompRenderer};
@@ -74,6 +77,7 @@ const IDLE_INTERVAL_MS: u32 = 2200;
 const OUTSIDE_CLICK_INTERVAL_MS: u32 = 35;
 const THIN_PROXIMITY_INTERVAL_MS: u32 = 55;
 
+const WM_DROPFILES: u32 = 0x0233;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_CLIPBOARDUPDATE: u32 = 0x031D;
 const WM_TRAY_ICON: u32 = WM_APP + 100;
@@ -83,6 +87,7 @@ const WM_METRICS_UPDATED: u32 = WM_APP + 103;
 const WM_WEATHER_UPDATED: u32 = WM_APP + 104;
 const WM_NOTIF_UPDATED: u32 = WM_APP + 105;
 const WM_AUDIO_UPDATED: u32 = WM_APP + 106;
+const WM_UPDATE_CHANGED: u32 = WM_APP + 107;
 
 const CMD_TOGGLE_VISIBILITY: usize = 1001;
 const CMD_TOGGLE_EXPAND: usize = 1002;
@@ -93,7 +98,9 @@ const CMD_STYLE_STANDARD: usize = 1006;
 const CMD_STYLE_EYES: usize = 1007;
 const CMD_STYLE_THIN: usize = 1008;
 const CMD_TOGGLE_AMBIENT: usize = 1009;
-const CMD_EXIT: usize = 1010;
+const CMD_TOGGLE_STARTUP: usize = 1010;
+const CMD_CHECK_UPDATES: usize = 1011;
+const CMD_EXIT: usize = 1012;
 
 /// Owns the named single-instance mutex for the lifetime of the process.
 pub struct SingleInstanceGuard {
@@ -146,6 +153,8 @@ struct WindowController {
     weather_provider: WeatherProvider,
     notif_provider: NotificationProvider,
     audio_provider: AudioMeterProvider,
+    update_provider: UpdateProvider,
+    voice: VoiceSpeaker,
     heartbeat_ticks: u32,
     anim_running: bool,
     outside_watch_running: bool,
@@ -186,6 +195,7 @@ impl WindowController {
         );
         let notif_provider = NotificationProvider::start(hwnd, WM_NOTIF_UPDATED);
         let audio_provider = AudioMeterProvider::start(hwnd, WM_AUDIO_UPDATED);
+        let update_provider = UpdateProvider::start(hwnd, WM_UPDATE_CHANGED);
         let initial_snap = media_provider.snapshot();
         lyrics_provider.request_for_track(initial_snap.track_query());
         state.set_media(initial_snap);
@@ -194,6 +204,16 @@ impl WindowController {
         state.set_notifications(notif_provider.snapshot());
         state.running_ai_apps = scan_running_ai_apps();
         state.codex_quota_pct = read_codex_used_percent();
+        state.privacy = poll_privacy_status();
+        if let Some(vol) = poll_master_volume() {
+            state.volume = vol;
+        }
+        state.audio_devices = list_output_devices();
+        state.dev = poll_dev_snapshot(&state.store.watched_repo, true);
+        let voice = VoiceSpeaker::start();
+        if state.is_onboarding() {
+            state.active_input = Some(InputTarget::UserName);
+        }
         if let Some(clip) = read_clipboard_text(hwnd) {
             state.on_clipboard_text(clip);
         }
@@ -211,6 +231,8 @@ impl WindowController {
             weather_provider,
             notif_provider,
             audio_provider,
+            update_provider,
+            voice,
             heartbeat_ticks: 0,
             anim_running: false,
             outside_watch_running: false,
@@ -228,9 +250,13 @@ impl WindowController {
 
         controller.sync_region_and_render();
         unsafe {
+            DragAcceptFiles(hwnd, true);
             let _ = AddClipboardFormatListener(hwnd);
             SetTimer(Some(hwnd), IDLE_TIMER_ID, IDLE_INTERVAL_MS, None);
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        if controller.state.active_input.is_some() {
+            set_keyboard_focus_mode(hwnd, true);
         }
         Ok(controller)
     }
@@ -317,6 +343,17 @@ impl WindowController {
             }
         }
 
+        if self.state.take_stop_sfx() {
+            self.voice.stop_sfx();
+        }
+        if let Some(cue) = self.state.take_audio_cue() {
+            match cue {
+                AudioCue::HusSfx => self.voice.play_hus_sfx(),
+                AudioCue::OnboardingMusic => self.voice.play_onboarding_loop(),
+                AudioCue::Situational(sfx) => self.voice.play_situational(sfx),
+                AudioCue::Speak(text) => self.voice.speak(&text),
+            }
+        }
         let _ = self.renderer.render(&self.state, &layout);
         self.metrics_provider
             .set_active(self.state.wants_metrics_polling());
@@ -357,6 +394,10 @@ impl WindowController {
                 self.weather_provider.refresh_now();
                 self.state.set_weather(self.weather_provider.state());
             }
+            UiAction::RefreshDev => {
+                set_keyboard_focus_mode(self.hwnd, false);
+                self.state.dev = poll_dev_snapshot(&self.state.store.watched_repo, true);
+            }
             UiAction::DismissNotification(id) => {
                 self.notif_provider.dismiss(id);
             }
@@ -368,6 +409,15 @@ impl WindowController {
             }
             UiAction::ReorientPosition => {
                 position_window_top_center(self.hwnd, self.dpi);
+            }
+            UiAction::OpenSoundSettings => {
+                launch_app_path("ms-settings:sound");
+            }
+            UiAction::InstallUpdate => {
+                self.update_provider.install_now();
+            }
+            UiAction::OpenUrl(url) => {
+                launch_app_path(&url);
             }
         }
     }
@@ -428,6 +478,12 @@ fn show_popup_menu(
             MF_STRING
         };
 
+        let startup_flags = if is_startup_enabled() {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING | MF_UNCHECKED
+        };
+
         let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE_EXPAND, expand_label);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, std_flags, CMD_STYLE_STANDARD, w!("Mode: Standard"));
@@ -436,6 +492,8 @@ fn show_popup_menu(
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, amb_flags, CMD_TOGGLE_AMBIENT, w!("Ambient Light"));
         let _ = AppendMenuW(menu, lock_flags, CMD_TOGGLE_LOCK, w!("Lock Position"));
+        let _ = AppendMenuW(menu, startup_flags, CMD_TOGGLE_STARTUP, w!("Run at Startup"));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_CHECK_UPDATES, w!("Check for Updates"));
         let _ = AppendMenuW(menu, MF_STRING, CMD_RESET_POSITION, w!("Reorient (Top Center)"));
         let _ = AppendMenuW(menu, MF_STRING, CMD_PET_KOKO, w!("Pet Koko"));
         let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE_VISIBILITY, vis_label);
@@ -941,10 +999,29 @@ unsafe extern "system" fn island_wnd_proc(
                     } else {
                         None
                     };
+                    let privacy = poll_privacy_status();
+                    let vol = poll_master_volume();
+                    let devs = if ctrl.heartbeat_ticks % 5 == 0 {
+                        Some(list_output_devices())
+                    } else {
+                        None
+                    };
+                    let dev = if ctrl.heartbeat_ticks % 2 == 0 {
+                        Some(poll_dev_snapshot(
+                            &ctrl.state.store.watched_repo,
+                            ctrl.heartbeat_ticks % 6 == 0,
+                        ))
+                    } else {
+                        None
+                    };
                     ctrl.state.on_heartbeat(
                         idle_ms,
                         local_now,
                         vitals,
+                        privacy,
+                        vol,
+                        devs,
+                        dev,
                         fg_exe.as_deref(),
                         running_ai,
                         codex_quota,
@@ -965,6 +1042,7 @@ unsafe extern "system" fn island_wnd_proc(
                         && !ctrl.pointer_down
                         && !ctrl.is_dragging
                         && !ctrl.in_context_menu.get()
+                        && !ctrl.state.keeps_open_on_outside_click()
                         && !cursor_inside_pill(hwnd, ctrl.dpi, &ctrl.state.layout())
                     {
                         ctrl.state.clear_input_focus();
@@ -1090,6 +1168,43 @@ unsafe extern "system" fn island_wnd_proc(
             ctrl.sync_region_and_render();
             LRESULT(0)
         }
+        WM_MOUSEWHEEL => {
+            let mut ctrl = cell.borrow_mut();
+            let raw_delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let steps = if raw_delta == 0 {
+                0
+            } else if raw_delta.abs() >= 120 {
+                raw_delta / 120
+            } else {
+                raw_delta.signum()
+            };
+            ctrl.state.on_mouse_wheel(steps);
+            ctrl.sync_region_and_render();
+            LRESULT(0)
+        }
+        WM_DROPFILES => {
+            let hdrop = HDROP(wparam.0 as *mut core::ffi::c_void);
+            let paths = unsafe {
+                let count = DragQueryFileW(hdrop, u32::MAX, None);
+                let mut out = Vec::with_capacity(count as usize);
+                for idx in 0..count {
+                    let needed = DragQueryFileW(hdrop, idx, None);
+                    if needed > 0 {
+                        let mut buf = vec![0u16; (needed + 1) as usize];
+                        let written = DragQueryFileW(hdrop, idx, Some(&mut buf));
+                        if written > 0 {
+                            out.push(String::from_utf16_lossy(&buf[..written as usize]));
+                        }
+                    }
+                }
+                DragFinish(hdrop);
+                out
+            };
+            let mut ctrl = cell.borrow_mut();
+            ctrl.state.on_files_dropped(paths);
+            ctrl.sync_region_and_render();
+            LRESULT(0)
+        }
         WM_CHAR => {
             let mut ctrl = cell.borrow_mut();
             if let Some(ch) = char::from_u32(wparam.0 as u32) {
@@ -1109,7 +1224,10 @@ unsafe extern "system" fn island_wnd_proc(
             let mut ctrl = cell.borrow_mut();
             ctrl.state.clear_input_focus();
             set_keyboard_focus_mode(hwnd, false);
-            if ctrl.state.mode == IslandMode::Expanded && !ctrl.in_context_menu.get() {
+            if ctrl.state.mode == IslandMode::Expanded
+                && !ctrl.in_context_menu.get()
+                && !ctrl.state.keeps_open_on_outside_click()
+            {
                 ctrl.state.set_mode(IslandMode::Collapsed);
             }
             ctrl.sync_region_and_render();
@@ -1205,6 +1323,23 @@ unsafe extern "system" fn island_wnd_proc(
             ctrl.sync_region_and_render();
             LRESULT(0)
         }
+        WM_UPDATE_CHANGED => {
+            let should_close = {
+                let mut ctrl = cell.borrow_mut();
+                let next = ctrl.update_provider.state();
+                let ready = ctrl.state.set_update_state(next);
+                if ready {
+                    ctrl.state.store.save();
+                } else {
+                    ctrl.apply_visibility();
+                }
+                ready
+            };
+            if should_close {
+                let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            }
+            LRESULT(0)
+        }
         WM_CLIPBOARDUPDATE => {
             let mut ctrl = cell.borrow_mut();
             if let Some(text) = read_clipboard_text(hwnd) {
@@ -1263,6 +1398,26 @@ unsafe extern "system" fn island_wnd_proc(
                     ctrl.state.toggle_ambient_light();
                     ctrl.sync_region_and_render();
                 }
+                CMD_TOGGLE_STARTUP => {
+                    let next = !is_startup_enabled();
+                    let _ = set_startup_enabled(next);
+                    let mut ctrl = cell.borrow_mut();
+                    ctrl.state.say(
+                        if next {
+                            "locked in at Windows startup"
+                        } else {
+                            "removed from startup"
+                        },
+                        3,
+                    );
+                    ctrl.sync_region_and_render();
+                }
+                CMD_CHECK_UPDATES => {
+                    let mut ctrl = cell.borrow_mut();
+                    ctrl.update_provider.check_now();
+                    ctrl.state.say("checking GitHub for updates...", 3);
+                    ctrl.sync_region_and_render();
+                }
                 CMD_EXIT => {
                     let _ = unsafe { DestroyWindow(hwnd) };
                 }
@@ -1295,10 +1450,12 @@ unsafe extern "system" fn island_wnd_proc(
         }
         WM_SETCURSOR => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
         WM_CLOSE => {
+            cell.borrow().state.store.save();
             let _ = unsafe { DestroyWindow(hwnd) };
             LRESULT(0)
         }
         WM_DESTROY => {
+            cell.borrow().state.store.save();
             unsafe {
                 let _ = RemoveClipboardFormatListener(hwnd);
                 let _ = KillTimer(Some(hwnd), ANIM_TIMER_ID);

@@ -5,14 +5,17 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{FILETIME, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{ERROR_SUCCESS, FILETIME, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetCompositionTimingInfo, DWM_TIMING_INFO};
+use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
+use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::Performance::{
     PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
     PdhGetFormattedCounterValue, PdhOpenQueryW, PDH_FMT_COUNTERVALUE, PDH_FMT_COUNTERVALUE_ITEM_W,
     PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA,
 };
+use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::GetSystemTimes;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
@@ -25,15 +28,17 @@ pub enum MetricKind {
     Gpu = 2,
     Ram = 3,
     Disk = 4,
+    Net = 5,
 }
 
 impl MetricKind {
-    pub const ALL: [MetricKind; 5] = [
+    pub const ALL: [MetricKind; 6] = [
         MetricKind::Fps,
         MetricKind::Cpu,
         MetricKind::Gpu,
         MetricKind::Ram,
         MetricKind::Disk,
+        MetricKind::Net,
     ];
 
     pub fn short_label(self) -> &'static str {
@@ -43,6 +48,7 @@ impl MetricKind {
             MetricKind::Gpu => "GPU",
             MetricKind::Ram => "RAM",
             MetricKind::Disk => "Disk",
+            MetricKind::Net => "Net",
         }
     }
 }
@@ -59,6 +65,10 @@ pub struct MetricsSnapshot {
     pub ram_total_gb: f32,
     pub disk_pct: u8,
     pub disk_free_gb: u32,
+    pub net_down_kbps: f32,
+    pub net_up_kbps: f32,
+    pub battery_pct: Option<u8>,
+    pub ac_online: Option<bool>,
 }
 
 impl MetricsSnapshot {
@@ -70,6 +80,11 @@ impl MetricsSnapshot {
             MetricKind::Gpu => format!("GPU {}%", self.gpu_pct),
             MetricKind::Ram => format!("RAM {}%", self.ram_pct),
             MetricKind::Disk => format!("DSK {}%", self.disk_pct),
+            MetricKind::Net => format!(
+                "NET {} {}",
+                format_rate_compact("↓", self.net_down_kbps),
+                format_rate_compact("↑", self.net_up_kbps)
+            ),
         }
     }
 
@@ -105,7 +120,24 @@ impl MetricsSnapshot {
                 format!("{} GB free", self.disk_free_gb),
                 self.disk_pct as f32 / 100.0,
             ),
+            MetricKind::Net => {
+                let peak = self.net_down_kbps.max(self.net_up_kbps);
+                let frac = (peak / 10_240.0).clamp(0.0, 1.0);
+                (
+                    format_rate_compact("↓", self.net_down_kbps),
+                    format!("{} • WiFi/Eth", format_rate_compact("↑", self.net_up_kbps)),
+                    frac,
+                )
+            }
         }
+    }
+}
+
+fn format_rate_compact(arrow: &str, kbps: f32) -> String {
+    if kbps >= 1024.0 {
+        format!("{arrow}{:.1}M", kbps / 1024.0)
+    } else {
+        format!("{arrow}{:.0}K", kbps.max(0.0))
     }
 }
 
@@ -325,6 +357,7 @@ fn run_metrics_worker(
     let mut pdh: Option<PdhSampler> = None;
     let mut prev_cpu = read_cpu_times();
     let mut prev_dwm = read_dwm_timing();
+    let mut prev_net = read_net_octets();
     let mut last_sample = Instant::now();
 
     loop {
@@ -364,6 +397,10 @@ fn run_metrics_worker(
         let (gpu_pct, disk_pct) = pdh.as_mut().map(|p| p.collect()).unwrap_or((0, 0));
         let (ram_pct, ram_used_gb, ram_total_gb) = read_ram();
         let disk_free_gb = read_disk_free_gb();
+        let cur_net = read_net_octets();
+        let (net_down_kbps, net_up_kbps) = compute_net_kbps(prev_net, cur_net, elapsed_s);
+        prev_net = cur_net;
+        let (battery_pct, ac_online) = read_power_status();
 
         let next = MetricsSnapshot {
             fps,
@@ -375,6 +412,10 @@ fn run_metrics_worker(
             ram_total_gb,
             disk_pct,
             disk_free_gb,
+            net_down_kbps,
+            net_up_kbps,
+            battery_pct,
+            ac_online,
         };
 
         if let Ok(mut guard) = shared_snap.lock() {
@@ -467,5 +508,57 @@ fn read_disk_free_gb() -> u32 {
         (free_avail / (1024 * 1024 * 1024)) as u32
     } else {
         0
+    }
+}
+
+fn read_net_octets() -> Option<(u64, u64)> {
+    unsafe {
+        let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+        if GetIfTable2(&mut table) != ERROR_SUCCESS || table.is_null() {
+            return None;
+        }
+        let num = (*table).NumEntries as usize;
+        let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), num);
+        let mut in_bytes = 0u64;
+        let mut out_bytes = 0u64;
+        for row in rows {
+            // Skip software loopback (IF_TYPE_SOFTWARE_LOOPBACK = 24) and inactive links.
+            if row.Type != 24 && row.OperStatus == IfOperStatusUp {
+                in_bytes = in_bytes.saturating_add(row.InOctets);
+                out_bytes = out_bytes.saturating_add(row.OutOctets);
+            }
+        }
+        FreeMibTable(table as *const _);
+        Some((in_bytes, out_bytes))
+    }
+}
+
+fn compute_net_kbps(prev: Option<(u64, u64)>, cur: Option<(u64, u64)>, elapsed_s: f64) -> (f32, f32) {
+    let (Some((pi, po)), Some((ci, co))) = (prev, cur) else {
+        return (0.0, 0.0);
+    };
+    let di = ci.saturating_sub(pi) as f64;
+    let do_ = co.saturating_sub(po) as f64;
+    let down = (di / 1024.0 / elapsed_s).max(0.0) as f32;
+    let up = (do_ / 1024.0 / elapsed_s).max(0.0) as f32;
+    (down, up)
+}
+
+fn read_power_status() -> (Option<u8>, Option<bool>) {
+    let mut ps = SYSTEM_POWER_STATUS::default();
+    if unsafe { GetSystemPowerStatus(&mut ps) }.is_ok() {
+        let ac = match ps.ACLineStatus {
+            1 => Some(true),
+            0 => Some(false),
+            _ => None,
+        };
+        let batt = if ps.BatteryFlag & 128 != 0 || ps.BatteryLifePercent == 255 {
+            None
+        } else {
+            Some(ps.BatteryLifePercent.min(100))
+        };
+        (batt, ac)
+    } else {
+        (None, None)
     }
 }

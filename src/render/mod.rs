@@ -42,11 +42,12 @@ use crate::pet::Mood;
 use crate::providers::lyrics::{LyricsData, LyricsState};
 use crate::providers::metrics::MetricKind;
 use crate::providers::screentime::format_duration_short;
+use crate::providers::updater::{local_tag_display, UpdateState};
 use crate::providers::weather::WeatherState;
-use crate::settings::CollapsedStyle;
+use crate::settings::{CollapsedStyle, PetSkin, ThemePreset};
 use crate::ui::{
-    AiSubView, DipRect, IslandLayout, IslandTab, CAL_QUICK_NOTES, CANVAS_HEIGHT_DIP,
-    CANVAS_WIDTH_DIP, TODO_PRESETS,
+    AiSubView, DipRect, DockSubView, FocusSubView, IslandLayout, IslandTab, ScreenTimeRange,
+    SystemSubView, CAL_QUICK_NOTES, CANVAS_HEIGHT_DIP, CANVAS_WIDTH_DIP, TODO_PRESETS,
 };
 
 /// Damped spring for smooth UI dimension and opacity transitions.
@@ -306,8 +307,14 @@ impl DCompRenderer {
                     radiusY: layout.radius,
                 };
 
-                // Deep obsidian glass body.
-                self.brush.SetColor(&rgba(0.047, 0.055, 0.082, 0.94));
+                // Pill glass background styled by selected ThemePreset.
+                let base_bg = match state.store.theme_preset {
+                    ThemePreset::Obsidian => rgba(0.047, 0.055, 0.082, 0.94),
+                    ThemePreset::Frosted => rgba(0.115, 0.135, 0.190, 0.88),
+                    ThemePreset::Neon => rgba(0.035, 0.045, 0.105, 0.95),
+                    ThemePreset::Rose => rgba(0.110, 0.055, 0.085, 0.94),
+                };
+                self.brush.SetColor(&base_bg);
                 self.d2d_ctx.FillRoundedRectangle(&pill_rounded, &self.brush);
 
                 // Audio-reactive dual-tone ambient light bloom inside the pill.
@@ -384,8 +391,13 @@ impl DCompRenderer {
                         None,
                     );
                 } else {
-                    self.brush
-                        .SetColor(&rgba(1.0, 1.0, 1.0, 0.12 + 0.10 * hover_boost));
+                    let rim_col = match state.store.theme_preset {
+                        ThemePreset::Neon => rgba(0.32, 0.86, 1.0, 0.36 + 0.16 * hover_boost),
+                        ThemePreset::Rose => rgba(0.98, 0.52, 0.74, 0.30 + 0.14 * hover_boost),
+                        ThemePreset::Frosted => rgba(0.85, 0.92, 1.0, 0.24 + 0.14 * hover_boost),
+                        ThemePreset::Obsidian => rgba(1.0, 1.0, 1.0, 0.12 + 0.10 * hover_boost),
+                    };
+                    self.brush.SetColor(&rim_col);
                     self.d2d_ctx.DrawRoundedRectangle(&rim_rounded, &self.brush, 1.0, None);
                 }
 
@@ -409,35 +421,112 @@ impl DCompRenderer {
                         self.draw_collapsed_strip(state, layout, ar, ag, ab, collapsed_alpha);
                     }
 
-                    // Draw pet eyes in collapsed mode, or inside Home / Focus expanded tabs.
+                    // Draw pet eyes in collapsed mode, or inside Home / Focus-Timer expanded tabs.
                     let show_pet = layout.expand_t < 0.35
-                        || matches!(state.active_tab, IslandTab::Home | IslandTab::Focus);
+                        || state.is_update_required()
+                        || state.active_tab == IslandTab::Home
+                        || (state.active_tab == IslandTab::Focus
+                            && state.focus_sub_view == FocusSubView::Timer);
                     if show_pet {
                         self.draw_pet_eyes(state, layout, &eye_frame, ar, ag, ab);
                     }
                 }
 
-                // Expanded mode header tabs and body content.
+                // Expanded mode header tabs and body content (locked when mandatory update is pending).
                 if layout.expand_t > 0.35 {
                     let ui_alpha = ((layout.expand_t - 0.35) / 0.65).clamp(0.0, 1.0);
-                    self.draw_expanded_header(state, layout, ar, ag, ab, ui_alpha);
-                    match state.active_tab {
+                    if state.is_update_required() {
+                        self.draw_update_gate(state, layout, ui_alpha);
+                    } else {
+                        self.draw_expanded_header(state, layout, ar, ag, ab, ui_alpha);
+                        match state.active_tab {
                         IslandTab::Home => {
                             self.draw_home_tab(state, layout, eye_frame.mood, ar, ag, ab, ui_alpha)
                         }
-                        IslandTab::Stats => self.draw_stats_tab(state, layout, ar, ag, ab, ui_alpha),
-                        IslandTab::Weather => {
-                            self.draw_weather_tab(state, layout, ar, ag, ab, ui_alpha)
+                        IslandTab::System => {
+                            let labels = [
+                                SystemSubView::Stats.label(),
+                                SystemSubView::Weather.label(),
+                                SystemSubView::Notif.label(),
+                            ];
+                            self.draw_sub_tabs(
+                                layout,
+                                &labels,
+                                state.sys_sub_view as usize,
+                                ar,
+                                ag,
+                                ab,
+                                ui_alpha,
+                            );
+                            match state.sys_sub_view {
+                                SystemSubView::Stats => {
+                                    self.draw_stats_tab(state, layout, ar, ag, ab, ui_alpha)
+                                }
+                                SystemSubView::Weather => {
+                                    self.draw_weather_tab(state, layout, ar, ag, ab, ui_alpha)
+                                }
+                                SystemSubView::Notif => {
+                                    self.draw_notif_tab(state, layout, ar, ag, ab, ui_alpha)
+                                }
+                            }
+                        }
+                        IslandTab::Focus => {
+                            let labels = [
+                                FocusSubView::Timer.label(),
+                                FocusSubView::Todo.label(),
+                                FocusSubView::Calendar.label(),
+                            ];
+                            self.draw_sub_tabs(
+                                layout,
+                                &labels,
+                                state.focus_sub_view as usize,
+                                ar,
+                                ag,
+                                ab,
+                                ui_alpha,
+                            );
+                            match state.focus_sub_view {
+                                FocusSubView::Timer => {
+                                    self.draw_focus_tab(state, layout, ar, ag, ab, ui_alpha)
+                                }
+                                FocusSubView::Todo => {
+                                    self.draw_todo_tab(state, layout, ar, ag, ab, ui_alpha)
+                                }
+                                FocusSubView::Calendar => {
+                                    self.draw_calendar_tab(state, layout, ar, ag, ab, ui_alpha)
+                                }
+                            }
                         }
                         IslandTab::Ai => self.draw_ai_tab(state, layout, ar, ag, ab, ui_alpha),
-                        IslandTab::Notif => self.draw_notif_tab(state, layout, ar, ag, ab, ui_alpha),
-                        IslandTab::Clip => self.draw_clip_tab(state, layout, ar, ag, ab, ui_alpha),
-                        IslandTab::Focus => self.draw_focus_tab(state, layout, ar, ag, ab, ui_alpha),
-                        IslandTab::Todo => self.draw_todo_tab(state, layout, ar, ag, ab, ui_alpha),
-                        IslandTab::Calendar => {
-                            self.draw_calendar_tab(state, layout, ar, ag, ab, ui_alpha)
+                        IslandTab::Dock => {
+                            let labels = [
+                                DockSubView::Apps.label(),
+                                DockSubView::Shelf.label(),
+                                DockSubView::Clip.label(),
+                            ];
+                            self.draw_sub_tabs(
+                                layout,
+                                &labels,
+                                state.dock_sub_view as usize,
+                                ar,
+                                ag,
+                                ab,
+                                ui_alpha,
+                            );
+                            match state.dock_sub_view {
+                                DockSubView::Apps => {
+                                    self.draw_apps_tab(state, layout, ar, ag, ab, ui_alpha)
+                                }
+                                DockSubView::Shelf => {
+                                    self.draw_shelf_tab(state, layout, ar, ag, ab, ui_alpha)
+                                }
+                                DockSubView::Clip => {
+                                    self.draw_clip_tab(state, layout, ar, ag, ab, ui_alpha)
+                                }
+                            }
                         }
-                        IslandTab::Apps => self.draw_apps_tab(state, layout, ar, ag, ab, ui_alpha),
+                        IslandTab::Dev => self.draw_dev_tab(state, layout, ar, ag, ab, ui_alpha),
+                    }
                     }
                 }
             }
@@ -459,6 +548,31 @@ impl DCompRenderer {
         ab: f32,
         alpha: f32,
     ) {
+        // Draw privacy dots first (Mic orange, Cam green) at right edge if active.
+        unsafe {
+            let dot_y = (layout.pill.top + layout.pill.bottom) * 0.5;
+            let mut right_edge = layout.pill.right - 10.0;
+            if state.privacy.cam_active {
+                let cam_dot = D2D1_ELLIPSE {
+                    point: vec2(right_edge, dot_y),
+                    radiusX: 3.2,
+                    radiusY: 3.2,
+                };
+                self.brush.SetColor(&rgba(0.24, 0.88, 0.44, 0.98 * alpha));
+                self.d2d_ctx.FillEllipse(&cam_dot, &self.brush);
+                right_edge -= 9.0;
+            }
+            if state.privacy.mic_active {
+                let mic_dot = D2D1_ELLIPSE {
+                    point: vec2(right_edge, dot_y),
+                    radiusX: 3.2,
+                    radiusY: 3.2,
+                };
+                self.brush.SetColor(&rgba(1.0, 0.56, 0.14, 0.98 * alpha));
+                self.d2d_ctx.FillEllipse(&mic_dot, &self.brush);
+            }
+        }
+
         if let Some((toast, _)) = state.active_notif_toast.as_ref().filter(|_| state.has_active_notif_toast()) {
             let banner = format!("{}: {}", toast.app_name, toast.title);
             let rect = to_d2d_rect(layout.collapsed_media_rect);
@@ -482,20 +596,91 @@ impl DCompRenderer {
             }
             return;
         }
+        if state.has_volume_osd() {
+            let area = layout.collapsed_media_rect;
+            let label = if state.volume.muted {
+                "Muted".to_string()
+            } else {
+                format!("Vol {}%", state.volume.percent)
+            };
+            let label_r = D2D_RECT_F {
+                left: area.left,
+                top: area.top + 1.0,
+                right: area.left + 68.0,
+                bottom: area.bottom,
+            };
+            let bar_x0 = area.left + 72.0;
+            let bar_x1 = (area.right - 18.0).max(bar_x0 + 24.0);
+            let bar_y = (area.top + area.bottom) * 0.5;
+            let bar_bg = DipRect {
+                left: bar_x0,
+                top: bar_y - 3.0,
+                right: bar_x1,
+                bottom: bar_y + 3.0,
+            };
+            let frac = if state.volume.muted {
+                0.0
+            } else {
+                state.volume.percent as f32 / 100.0
+            };
+            unsafe {
+                self.draw_text_utf8(&label, &self.subtitle_format, &label_r, rgba(ar, ag, ab, 0.98 * alpha));
+                self.fill_round_rect(bar_bg, 3.0, rgba(1.0, 1.0, 1.0, 0.14 * alpha));
+                if frac > 0.01 {
+                    let bar_fg = DipRect {
+                        left: bar_x0,
+                        top: bar_y - 3.0,
+                        right: bar_x0 + (bar_x1 - bar_x0) * frac,
+                        bottom: bar_y + 3.0,
+                    };
+                    self.fill_round_rect(bar_fg, 3.0, rgba(ar, ag, ab, 0.96 * alpha));
+                }
+            }
+            return;
+        }
+        if let Some(speech) = state.active_speech() {
+            let mut rect = to_d2d_rect(layout.collapsed_media_rect);
+            rect.right = (rect.right - 18.0).max(rect.left + 20.0);
+            unsafe {
+                self.draw_text_utf8(
+                    speech,
+                    &self.subtitle_format,
+                    &rect,
+                    rgba(ar, ag, ab, 0.98 * alpha),
+                );
+            }
+            return;
+        }
+        if let Some(alert) = state.active_alert_text() {
+            let mut rect = to_d2d_rect(layout.collapsed_media_rect);
+            rect.right = (rect.right - 18.0).max(rect.left + 20.0);
+            let msg = format!("\u{26A0} {alert}");
+            unsafe {
+                self.draw_text_utf8(
+                    &msg,
+                    &self.subtitle_format,
+                    &rect,
+                    rgba(1.0, 0.48, 0.42, 0.98 * alpha),
+                );
+            }
+            return;
+        }
         if state.store.collapsed_style == CollapsedStyle::EyesOnly
             && !state.has_active_notif_toast()
         {
-            unsafe {
-                self.brush.SetColor(&rgba(ar, ag, ab, 0.85 * alpha));
-                let dot = D2D1_ELLIPSE {
-                    point: vec2(
-                        layout.pill.right - 13.0,
-                        (layout.pill.top + layout.pill.bottom) * 0.5,
-                    ),
-                    radiusX: 2.5,
-                    radiusY: 2.5,
-                };
-                self.d2d_ctx.FillEllipse(&dot, &self.brush);
+            if !state.privacy.mic_active && !state.privacy.cam_active {
+                unsafe {
+                    self.brush.SetColor(&rgba(ar, ag, ab, 0.85 * alpha));
+                    let dot = D2D1_ELLIPSE {
+                        point: vec2(
+                            layout.pill.right - 13.0,
+                            (layout.pill.top + layout.pill.bottom) * 0.5,
+                        ),
+                        radiusX: 2.5,
+                        radiusY: 2.5,
+                    };
+                    self.d2d_ctx.FillEllipse(&dot, &self.brush);
+                }
             }
             return;
         }
@@ -637,7 +822,7 @@ impl DCompRenderer {
                 };
                 self.draw_text_utf8(tab.label(), &self.center_small_format, &tr, text_col);
 
-                if tab == IslandTab::Notif && !state.notifications.items.is_empty() {
+                if tab == IslandTab::System && !state.notifications.items.is_empty() {
                     let dot = D2D1_ELLIPSE {
                         point: vec2(rect.right - 7.0, rect.top + 6.0),
                         radiusX: 2.5,
@@ -773,6 +958,119 @@ impl DCompRenderer {
         }
     }
 
+    unsafe fn draw_update_gate(&self, state: &AppState, layout: &IslandLayout, alpha: f32) {
+        let local_tag = local_tag_display();
+        let (remote_tag, status_line, primary_label, busy) = match &state.update {
+            UpdateState::Required(info) => (
+                info.tag.clone(),
+                "New GitHub update pushed. Update required to continue using Koko.".to_string(),
+                "Update & Restart",
+                false,
+            ),
+            UpdateState::Downloading { info, bytes_done } => (
+                info.tag.clone(),
+                format!(
+                    "Downloading update from GitHub ({} KB)...",
+                    bytes_done / 1024
+                ),
+                "Downloading...",
+                true,
+            ),
+            UpdateState::Installing(info) => (
+                info.tag.clone(),
+                "Verifying SHA-256 and installing update...".to_string(),
+                "Installing...",
+                true,
+            ),
+            UpdateState::ReadyToRestart => (
+                "Restarting".to_string(),
+                "Update installed! Launching newest Koko...".to_string(),
+                "Restarting...",
+                true,
+            ),
+            UpdateState::Failed {
+                info: Some(info),
+                message,
+            } => (
+                info.tag.clone(),
+                format!("Update failed: {message}. Retry required."),
+                "Retry Update",
+                false,
+            ),
+            _ => return,
+        };
+
+        let badge = DipRect {
+            left: layout.home_text_rect.left,
+            top: layout.pill.top + 14.0,
+            right: layout.home_text_rect.left + 128.0,
+            bottom: layout.pill.top + 32.0,
+        };
+        self.draw_pill_button(
+            badge,
+            "MANDATORY UPDATE",
+            rgba(0.98, 0.34, 0.34, 0.24 * alpha),
+            rgba(1.0, 0.74, 0.74, 0.98 * alpha),
+        );
+
+        let title_rect = D2D_RECT_F {
+            left: layout.home_text_rect.left,
+            top: layout.home_text_rect.top,
+            right: layout.home_text_rect.right,
+            bottom: layout.home_text_rect.top + 22.0,
+        };
+        let sub_rect = D2D_RECT_F {
+            left: layout.home_text_rect.left,
+            top: layout.home_text_rect.top + 24.0,
+            right: layout.home_text_rect.right,
+            bottom: layout.home_text_rect.top + 44.0,
+        };
+        let desc_rect = D2D_RECT_F {
+            left: layout.home_text_rect.left,
+            top: layout.home_text_rect.top + 48.0,
+            right: layout.home_text_rect.right,
+            bottom: layout.home_text_rect.top + 88.0,
+        };
+        unsafe {
+            self.draw_text_utf8(
+                &format!("Koko {remote_tag} Available"),
+                &self.title_format,
+                &title_rect,
+                rgba(0.98, 0.98, 1.0, alpha),
+            );
+            self.draw_text_utf8(
+                &format!("Installed {local_tag}  \u{2192}  Latest {remote_tag}"),
+                &self.subtitle_format,
+                &sub_rect,
+                rgba(0.99, 0.76, 0.42, 0.96 * alpha),
+            );
+            self.draw_text_utf8(
+                &status_line,
+                &self.small_format,
+                &desc_rect,
+                rgba(0.84, 0.88, 0.95, 0.92 * alpha),
+            );
+        }
+
+        let primary_bg = if busy {
+            rgba(0.45, 0.55, 0.70, 0.28 * alpha)
+        } else {
+            rgba(0.24, 0.76, 0.54, 0.42 * alpha)
+        };
+        self.draw_pill_button(
+            layout.update_primary_btn,
+            primary_label,
+            primary_bg,
+            rgba(0.98, 0.99, 1.0, alpha),
+        );
+        self.draw_pill_button(
+            layout.update_secondary_btn,
+            "Open GitHub Release",
+            rgba(1.0, 1.0, 1.0, 0.12 * alpha),
+            rgba(0.90, 0.94, 1.0, alpha),
+        );
+    }
+
     unsafe fn draw_home_tab(
         &self,
         state: &AppState,
@@ -797,14 +1095,136 @@ impl DCompRenderer {
         };
 
         unsafe {
-            if state.media.has_track() {
+            if state.is_onboarding() {
+                self.draw_text_utf8(
+                    "Hi! I'm Koko \u{2728}",
+                    &self.title_format,
+                    &title_rect,
+                    rgba(0.96, 0.97, 1.0, alpha),
+                );
+                self.draw_text_utf8(
+                    "What's your name? Let's get locked in",
+                    &self.subtitle_format,
+                    &subtitle_rect,
+                    rgba(ar, ag, ab, 0.94 * alpha),
+                );
+                self.draw_text_utf8(
+                    "Drop files onto me anytime, scroll to change volume.",
+                    &self.small_format,
+                    &D2D_RECT_F {
+                        left: layout.home_text_rect.left,
+                        top: layout.body.top + 46.0,
+                        right: layout.body.right,
+                        bottom: layout.body.top + 68.0,
+                    },
+                    rgba(0.75, 0.80, 0.90, 0.85 * alpha),
+                );
+                let focused = state.active_input == Some(InputTarget::UserName);
+                self.fill_round_rect(
+                    layout.name_input_rect,
+                    9.0,
+                    rgba(1.0, 1.0, 1.0, if focused { 0.14 } else { 0.08 } * alpha),
+                );
+                if focused {
+                    self.stroke_round_rect(
+                        layout.name_input_rect,
+                        9.0,
+                        rgba(ar, ag, ab, 0.85 * alpha),
+                        1.2,
+                    );
+                }
+                let shown = if state.name_draft.is_empty() && !focused {
+                    "Click here to type your name..."
+                } else {
+                    state.name_draft.as_str()
+                };
+                let display = if focused {
+                    format!("{shown}|")
+                } else {
+                    shown.to_string()
+                };
+                self.draw_text_utf8(
+                    &display,
+                    &self.subtitle_format,
+                    &D2D_RECT_F {
+                        left: layout.name_input_rect.left + 8.0,
+                        top: layout.name_input_rect.top + 5.0,
+                        right: layout.name_input_rect.right - 8.0,
+                        bottom: layout.name_input_rect.bottom,
+                    },
+                    rgba(0.96, 0.98, 1.0, if state.name_draft.is_empty() && !focused { 0.55 } else { 0.96 } * alpha),
+                );
+                self.draw_pill_button(
+                    layout.name_save_btn,
+                    "Save",
+                    rgba(ar, ag, ab, 0.30 * alpha),
+                    rgba(0.98, 0.99, 1.0, alpha),
+                );
+            } else if state.mini_game.active {
+                let score_hdr = format!(
+                    "Star Catcher  \u{2022}  Score {}  (Best {})  \u{2022}  {}s",
+                    state.mini_game.score,
+                    state.store.game_best,
+                    state.mini_game.remaining_s.ceil() as u32
+                );
+                self.draw_text_utf8(
+                    &score_hdr,
+                    &self.title_format,
+                    &title_rect,
+                    rgba(ar, ag, ab, 0.98 * alpha),
+                );
+                let arena = layout.game_arena;
+                self.fill_round_rect(arena, 10.0, rgba(1.0, 1.0, 1.0, 0.05 * alpha));
+                self.stroke_round_rect(arena, 10.0, rgba(ar, ag, ab, 0.32 * alpha), 1.0);
+                let aw = arena.right - arena.left;
+                let ah = arena.bottom - arena.top;
+
+                // Falling star target.
+                let sx = arena.left + 12.0 + (aw - 24.0) * state.mini_game.star_x;
+                let sy = arena.top + 8.0 + (ah - 22.0) * state.mini_game.star_y.clamp(0.0, 1.0);
+                let star_col = if state.mini_game.is_golden {
+                    rgba(1.0, 0.84, 0.25, alpha)
+                } else {
+                    rgba(ar, ag, ab, alpha)
+                };
+                self.brush.SetColor(&star_col);
+                let star = D2D1_ELLIPSE {
+                    point: vec2(sx, sy),
+                    radiusX: if state.mini_game.is_golden { 6.5 } else { 5.0 },
+                    radiusY: if state.mini_game.is_golden { 6.5 } else { 5.0 },
+                };
+                self.d2d_ctx.FillEllipse(&star, &self.brush);
+
+                // Mouse-steered catcher paddle.
+                let px = arena.left + aw * state.mini_game.paddle_x;
+                let paddle = DipRect {
+                    left: (px - 22.0).max(arena.left + 4.0),
+                    top: arena.bottom - 12.0,
+                    right: (px + 22.0).min(arena.right - 4.0),
+                    bottom: arena.bottom - 5.0,
+                };
+                self.fill_round_rect(paddle, 3.5, rgba(0.96, 0.98, 1.0, 0.95 * alpha));
+
+                self.draw_pill_button(
+                    layout.home_feed_btn,
+                    "Feed",
+                    rgba(0.99, 0.78, 0.36, 0.20 * alpha),
+                    rgba(0.98, 0.99, 1.0, alpha),
+                );
+                self.draw_pill_button(
+                    layout.home_game_btn,
+                    "Quit",
+                    rgba(0.99, 0.42, 0.42, 0.26 * alpha),
+                    rgba(0.98, 0.99, 1.0, alpha),
+                );
+            } else if state.media.has_track() {
                 self.draw_text_utf8(
                     &state.media.title,
                     &self.title_format,
                     &title_rect,
                     rgba(0.96, 0.97, 1.0, alpha),
                 );
-                let sub_text = if state.media.artist.is_empty() {
+                let base_artist = if state.media.artist.is_empty() {
                     if state.media.is_playing {
                         "Playing"
                     } else {
@@ -813,8 +1233,21 @@ impl DCompRenderer {
                 } else {
                     state.media.artist.as_str()
                 };
+                let sub_text = if state.media.duration_ms > 0 {
+                    let pos_s = (state.current_position_ms() / 1000).max(0);
+                    let dur_s = (state.media.duration_ms / 1000).max(0);
+                    format!(
+                        "{base_artist}  \u{2022}  {}:{:02}/{}:{:02}",
+                        pos_s / 60,
+                        pos_s % 60,
+                        dur_s / 60,
+                        dur_s % 60
+                    )
+                } else {
+                    base_artist.to_string()
+                };
                 self.draw_text_utf8(
-                    sub_text,
+                    &sub_text,
                     &self.subtitle_format,
                     &subtitle_rect,
                     rgba(0.74, 0.78, 0.86, 0.88 * alpha),
@@ -823,8 +1256,14 @@ impl DCompRenderer {
                 self.draw_media_controls(state, layout, ar, ag, ab, alpha);
                 self.draw_time_and_equalizer(state, layout, ar, ag, ab, alpha);
             } else {
+                let name_prefix = state
+                    .store
+                    .user_name
+                    .as_deref()
+                    .map(|n| format!("Hey {n}!"))
+                    .unwrap_or_else(|| "Koko".to_string());
                 let clock_str = format!(
-                    "Koko  \u{2022}  {:02}:{:02}  ({} {})",
+                    "{name_prefix}  \u{2022}  {:02}:{:02}  ({} {})",
                     state.now_local.hour,
                     state.now_local.minute,
                     month_name(state.now_local.month),
@@ -836,14 +1275,14 @@ impl DCompRenderer {
                     &title_rect,
                     rgba(0.96, 0.97, 1.0, alpha),
                 );
-                self.draw_text_utf8(
-                    mood.subtitle(),
-                    &self.subtitle_format,
-                    &subtitle_rect,
-                    rgba(0.74, 0.78, 0.86, 0.88 * alpha),
-                );
+                let (sub_str, sub_col) = if let Some(speech) = state.active_speech() {
+                    (speech, rgba(ar, ag, ab, 0.96 * alpha))
+                } else {
+                    (mood.subtitle(), rgba(0.74, 0.78, 0.86, 0.88 * alpha))
+                };
+                self.draw_text_utf8(sub_str, &self.subtitle_format, &subtitle_rect, sub_col);
 
-                // System vitals + weather + todo summary card.
+                // Compact vitals + privacy status card.
                 let open_tasks = state.store.todos.iter().filter(|t| !t.done).count();
                 let weather_part = match &state.weather {
                     WeatherState::Ready(w) => format!("{}°C {}", w.temp_c, w.condition),
@@ -853,67 +1292,119 @@ impl DCompRenderer {
                         None => "Desktop".to_string(),
                     },
                 };
+                let priv_tag = match (state.privacy.mic_active, state.privacy.cam_active) {
+                    (true, true) => "  \u{2022}  Mic+Cam",
+                    (true, false) => "  \u{2022}  Mic",
+                    (false, true) => "  \u{2022}  Cam",
+                    (false, false) => "",
+                };
                 let vitals_line = format!(
-                    "{weather_part}  \u{2022}  RAM {}%  \u{2022}  {} tasks",
-                    state.vitals.ram_pct, open_tasks
+                    "{weather_part}  \u{2022}  Energy {}%  \u{2022}  {} tasks{priv_tag}",
+                    state.store.pet_energy, open_tasks
                 );
                 let vitals_box = DipRect {
                     left: layout.home_text_rect.left,
-                    top: layout.body.top + 42.0,
+                    top: layout.body.top + 52.0,
                     right: layout.body.right,
-                    bottom: layout.body.top + 78.0,
+                    bottom: layout.body.top + 84.0,
                 };
-                self.fill_round_rect(vitals_box, 10.0, rgba(1.0, 1.0, 1.0, 0.05 * alpha));
+                self.fill_round_rect(vitals_box, 9.0, rgba(1.0, 1.0, 1.0, 0.05 * alpha));
                 let vrect = D2D_RECT_F {
                     left: vitals_box.left + 10.0,
-                    top: vitals_box.top + 10.0,
+                    top: vitals_box.top + 9.0,
                     right: vitals_box.right - 10.0,
                     bottom: vitals_box.bottom,
                 };
                 self.draw_text_utf8(
                     &vitals_line,
-                    &self.subtitle_format,
+                    &self.small_format,
                     &vrect,
                     rgba(0.84, 0.88, 0.95, 0.88 * alpha),
                 );
 
-                // Collapsed style switcher: Standard / Eyes Only / Thin Bar.
-                let style_labels = ["Standard", "Eyes Only", "Thin Bar"];
-                let styles = [
-                    CollapsedStyle::Standard,
-                    CollapsedStyle::EyesOnly,
-                    CollapsedStyle::ThinBar,
-                ];
-                for (i, rect) in layout.home_style_btns.iter().enumerate() {
-                    let active = state.store.collapsed_style == styles[i];
-                    self.draw_pill_button(
-                        *rect,
-                        style_labels[i],
-                        if active {
-                            rgba(ar, ag, ab, 0.24 * alpha)
-                        } else {
-                            rgba(1.0, 1.0, 1.0, 0.07 * alpha)
-                        },
-                        rgba(0.95, 0.98, 1.0, alpha),
-                    );
-                }
+                // Clean single 5-chip customization bar: Mode, Skin, Theme, Talk, SFX.
+                let mode_lbl = match state.store.collapsed_style {
+                    CollapsedStyle::Standard => "Std",
+                    CollapsedStyle::EyesOnly => "Eyes",
+                    CollapsedStyle::ThinBar => "Thin",
+                };
+                self.draw_pill_button(
+                    layout.home_style_btn,
+                    mode_lbl,
+                    rgba(ar, ag, ab, 0.22 * alpha),
+                    rgba(0.95, 0.98, 1.0, alpha),
+                );
+                self.draw_pill_button(
+                    layout.home_skin_btn,
+                    state.store.pet_skin.label(),
+                    rgba(1.0, 1.0, 1.0, 0.08 * alpha),
+                    rgba(0.94, 0.97, 1.0, alpha),
+                );
+                self.draw_pill_button(
+                    layout.home_theme_btn,
+                    state.store.theme_preset.label(),
+                    rgba(1.0, 1.0, 1.0, 0.08 * alpha),
+                    rgba(0.94, 0.97, 1.0, alpha),
+                );
+                let talk_lbl = if state.store.koko_talk_enabled {
+                    "Talk:ON"
+                } else {
+                    "Talk:OFF"
+                };
+                self.draw_pill_button(
+                    layout.home_talk_btn,
+                    talk_lbl,
+                    if state.store.koko_talk_enabled {
+                        rgba(ar, ag, ab, 0.22 * alpha)
+                    } else {
+                        rgba(1.0, 1.0, 1.0, 0.07 * alpha)
+                    },
+                    rgba(0.94, 0.97, 1.0, alpha),
+                );
+                let sound_lbl = if state.store.sound_fx_enabled {
+                    "SFX:ON"
+                } else {
+                    "SFX:OFF"
+                };
+                self.draw_pill_button(
+                    layout.home_sound_btn,
+                    sound_lbl,
+                    if state.store.sound_fx_enabled {
+                        rgba(0.43, 0.91, 0.72, 0.22 * alpha)
+                    } else {
+                        rgba(1.0, 1.0, 1.0, 0.07 * alpha)
+                    },
+                    rgba(0.94, 0.97, 1.0, alpha),
+                );
 
-                // Quick shortcut buttons.
+                // Quick shortcut buttons: Focus | Breathe | Feed | Play.
                 self.draw_pill_button(
                     layout.home_focus_btn,
                     if state.focus.running {
-                        "Focus Running"
+                        "Focusing"
                     } else {
-                        "Start Focus"
+                        "Focus"
                     },
                     rgba(ar, ag, ab, 0.22 * alpha),
                     rgba(0.96, 0.98, 1.0, alpha),
                 );
                 self.draw_pill_button(
                     layout.home_breathe_btn,
-                    "Breathe 1m",
+                    "Breathe",
                     rgba(1.0, 1.0, 1.0, 0.08 * alpha),
                     rgba(0.90, 0.94, 1.0, 0.92 * alpha),
+                );
+                self.draw_pill_button(
+                    layout.home_feed_btn,
+                    "Feed",
+                    rgba(0.99, 0.78, 0.36, 0.20 * alpha),
+                    rgba(0.98, 0.96, 0.90, alpha),
+                );
+                self.draw_pill_button(
+                    layout.home_game_btn,
+                    "Play",
+                    rgba(0.43, 0.91, 0.72, 0.20 * alpha),
+                    rgba(0.94, 0.99, 0.96, alpha),
                 );
             }
         }
@@ -947,11 +1438,25 @@ impl DCompRenderer {
                 );
             }
             self.draw_pill_button(
+                layout.stat_alerts_toggle,
+                if state.store.alerts_enabled {
+                    "Alerts: ON"
+                } else {
+                    "Alerts: OFF"
+                },
+                if state.store.alerts_enabled {
+                    rgba(0.99, 0.72, 0.36, 0.24 * alpha)
+                } else {
+                    rgba(1.0, 1.0, 1.0, 0.07 * alpha)
+                },
+                rgba(0.96, 0.98, 1.0, alpha),
+            );
+            self.draw_pill_button(
                 layout.stat_pill_toggle,
                 if state.store.stats_in_pill {
-                    "Pill HUD: ON"
+                    "Pill: ON"
                 } else {
-                    "Pill HUD: OFF"
+                    "Pill: OFF"
                 },
                 if state.store.stats_in_pill {
                     rgba(0.43, 0.91, 0.72, 0.24 * alpha)
@@ -965,7 +1470,7 @@ impl DCompRenderer {
             if enabled.is_empty() {
                 let empty_rect = to_d2d_rect(layout.stat_cards_area);
                 self.draw_text_utf8(
-                    "Enable any metric above (FPS, CPU, GPU, RAM, Disk) to monitor live.",
+                    "Enable any metric above (FPS, CPU, GPU, RAM, Disk, Net) to monitor live.",
                     &self.subtitle_format,
                     &empty_rect,
                     rgba(0.72, 0.77, 0.86, 0.82 * alpha),
@@ -1091,10 +1596,10 @@ impl DCompRenderer {
             );
 
             let hero = DipRect {
-                left: layout.body.left,
-                top: layout.body.top + 30.0,
-                right: layout.body.right,
-                bottom: layout.body.top + 76.0,
+                left: layout.sub_body.left,
+                top: layout.sub_body.top + 28.0,
+                right: layout.sub_body.right,
+                bottom: layout.sub_body.top + 74.0,
             };
             self.fill_round_rect(hero, 10.0, rgba(1.0, 1.0, 1.0, 0.055 * alpha));
 
@@ -1323,11 +1828,35 @@ impl DCompRenderer {
                     );
                 }
 
-                let rows = state.ai_usage_rows();
+                let (streak_days, today_ai_mins, pace_pct) = state.ai_pace_summary();
                 let area = layout.ai_rows_area;
-                let row_h = 31.0;
-                for (i, row) in rows.iter().take(4).enumerate() {
-                    let y0 = area.top + (i as f32) * (row_h + 4.0);
+                let pace_box = DipRect {
+                    left: area.left,
+                    top: area.top,
+                    right: area.right,
+                    bottom: area.top + 20.0,
+                };
+                self.fill_round_rect(pace_box, 6.0, rgba(ar, ag, ab, 0.12 * alpha));
+                let pace_text = format!(
+                    "AI Streak: {}d  \u{2022}  Today: {}m  \u{2022}  Pace: {}% of budget",
+                    streak_days, today_ai_mins, pace_pct
+                );
+                self.draw_text_utf8(
+                    &pace_text,
+                    &self.small_format,
+                    &D2D_RECT_F {
+                        left: pace_box.left + 8.0,
+                        top: pace_box.top + 3.0,
+                        right: pace_box.right - 8.0,
+                        bottom: pace_box.bottom,
+                    },
+                    rgba(0.95, 0.98, 1.0, 0.95 * alpha),
+                );
+
+                let rows = state.ai_usage_rows();
+                let row_h = 34.0;
+                for (i, row) in rows.iter().take(3).enumerate() {
+                    let y0 = area.top + 25.0 + (i as f32) * (row_h + 4.0);
                     let card = DipRect {
                         left: area.left,
                         top: y0,
@@ -1410,31 +1939,33 @@ impl DCompRenderer {
                     }
                 }
             } else {
-                let total_secs = state.total_screen_time_secs().max(1);
-                let total_str = format!("Today: {}", format_duration_short(state.total_screen_time_secs()));
-                self.draw_text_utf8(
-                    &total_str,
-                    &self.small_format,
-                    &D2D_RECT_F {
-                        left: layout.body.right - 116.0,
-                        top: layout.body.top + 4.0,
-                        right: layout.body.right,
-                        bottom: layout.body.top + 22.0,
-                    },
-                    rgba(ar, ag, ab, 0.95 * alpha),
-                );
+                for (i, range) in ScreenTimeRange::ALL.iter().enumerate() {
+                    let active = state.screen_range == *range;
+                    self.draw_pill_button(
+                        layout.screen_ranges[i],
+                        range.short_label(),
+                        if active {
+                            rgba(0.43, 0.91, 0.72, 0.25 * alpha)
+                        } else {
+                            rgba(1.0, 1.0, 1.0, 0.07 * alpha)
+                        },
+                        rgba(0.95, 0.98, 1.0, alpha),
+                    );
+                }
 
-                let rows = state.top_screen_time_rows();
+                let rows = state.screen_time_rows(state.screen_range);
+                let total_raw: u32 = rows.iter().map(|r| r.secs).sum();
+                let total_secs = total_raw.max(1);
                 let area = layout.ai_rows_area;
                 if rows.is_empty() {
                     self.draw_text_utf8(
-                        "Tracking foreground app screen time...",
+                        "No screen time recorded for this range yet.",
                         &self.subtitle_format,
                         &to_d2d_rect(area),
                         rgba(0.72, 0.77, 0.86, 0.82 * alpha),
                     );
                 } else {
-                    let row_h = 31.0;
+                    let row_h = 28.0;
                     for (i, entry) in rows.iter().take(4).enumerate() {
                         let y0 = area.top + (i as f32) * (row_h + 4.0);
                         let card = DipRect {
@@ -1455,9 +1986,9 @@ impl DCompRenderer {
                             &self.small_format,
                             &D2D_RECT_F {
                                 left: card.left + 10.0,
-                                top: card.top + 4.0,
-                                right: card.right - 84.0,
-                                bottom: card.top + 19.0,
+                                top: card.top + 3.0,
+                                right: card.right - 96.0,
+                                bottom: card.top + 17.0,
                             },
                             rgba(0.96, 0.98, 1.0, 0.96 * alpha),
                         );
@@ -1467,19 +1998,19 @@ impl DCompRenderer {
                             &format!("{} ({pct}%)", format_duration_short(entry.secs)),
                             &self.small_format,
                             &D2D_RECT_F {
-                                left: card.right - 82.0,
-                                top: card.top + 4.0,
+                                left: card.right - 94.0,
+                                top: card.top + 3.0,
                                 right: card.right - 8.0,
-                                bottom: card.top + 19.0,
+                                bottom: card.top + 17.0,
                             },
                             rgba(0.76, 0.82, 0.90, 0.90 * alpha),
                         );
 
                         let bar_bg = DipRect {
                             left: card.left + 10.0,
-                            top: card.bottom - 8.0,
+                            top: card.bottom - 7.0,
                             right: card.right - 10.0,
-                            bottom: card.bottom - 4.0,
+                            bottom: card.bottom - 3.5,
                         };
                         self.fill_round_rect(bar_bg, 2.0, rgba(1.0, 1.0, 1.0, 0.10 * alpha));
                         let frac = (entry.secs as f32 / total_secs as f32).clamp(0.02, 1.0);
@@ -1497,6 +2028,23 @@ impl DCompRenderer {
                         self.fill_round_rect(bar_fg, 2.0, col);
                     }
                 }
+
+                let summary = format!(
+                    "Total ({}): {}",
+                    state.screen_range.title(),
+                    format_duration_short(total_raw)
+                );
+                self.draw_text_utf8(
+                    &summary,
+                    &self.small_format,
+                    &D2D_RECT_F {
+                        left: area.left + 2.0,
+                        top: layout.body.bottom - 14.0,
+                        right: layout.body.right,
+                        bottom: layout.body.bottom,
+                    },
+                    rgba(ar, ag, ab, 0.90 * alpha),
+                );
             }
         }
     }
@@ -1537,10 +2085,10 @@ impl DCompRenderer {
                     "Enable Windows Notification access for apps to mirror alerts here.",
                     &self.subtitle_format,
                     &D2D_RECT_F {
-                        left: layout.body.left + 4.0,
-                        top: layout.body.top + 42.0,
-                        right: layout.body.right,
-                        bottom: layout.body.bottom,
+                        left: layout.sub_body.left + 4.0,
+                        top: layout.sub_body.top + 38.0,
+                        right: layout.sub_body.right,
+                        bottom: layout.sub_body.bottom,
                     },
                     rgba(0.75, 0.80, 0.88, 0.85 * alpha),
                 );
@@ -1552,10 +2100,10 @@ impl DCompRenderer {
                     "All caught up! No active Windows notifications.",
                     &self.subtitle_format,
                     &D2D_RECT_F {
-                        left: layout.body.left + 4.0,
-                        top: layout.body.top + 42.0,
-                        right: layout.body.right,
-                        bottom: layout.body.bottom,
+                        left: layout.sub_body.left + 4.0,
+                        top: layout.sub_body.top + 38.0,
+                        right: layout.sub_body.right,
+                        bottom: layout.sub_body.bottom,
                     },
                     rgba(0.72, 0.77, 0.86, 0.82 * alpha),
                 );
@@ -1636,9 +2184,9 @@ impl DCompRenderer {
                     &self.small_format,
                     &D2D_RECT_F {
                         left: layout.clip_capture_toggle.right + 10.0,
-                        top: layout.body.top + 4.0,
+                        top: layout.sub_body.top + 4.0,
                         right: layout.clip_clear_all.left - 8.0,
-                        bottom: layout.body.top + 22.0,
+                        bottom: layout.sub_body.top + 22.0,
                     },
                     rgba(0.43, 0.91, 0.72, alpha),
                 );
@@ -1655,10 +2203,10 @@ impl DCompRenderer {
                     "Copy any text (Ctrl+C) and tap an item here to re-copy it.",
                     &self.subtitle_format,
                     &D2D_RECT_F {
-                        left: layout.body.left + 4.0,
-                        top: layout.body.top + 42.0,
-                        right: layout.body.right,
-                        bottom: layout.body.bottom,
+                        left: layout.sub_body.left + 4.0,
+                        top: layout.sub_body.top + 38.0,
+                        right: layout.sub_body.right,
+                        bottom: layout.sub_body.bottom,
                     },
                     rgba(0.72, 0.77, 0.86, 0.82 * alpha),
                 );
@@ -1732,7 +2280,7 @@ impl DCompRenderer {
         alpha: f32,
     ) {
         let x0 = layout.home_text_rect.left;
-        let top = layout.body.top;
+        let top = layout.sub_body.top;
         unsafe {
             if state.breathe.active {
                 let (phase_label, scale) = state.breathe.phase_label_and_scale();
@@ -1778,14 +2326,24 @@ impl DCompRenderer {
 
                 let status_label = if state.focus.running {
                     "Focusing"
+                } else if state.store.focus_streak_days > 0 {
+                    "Streak"
                 } else {
                     "Ready"
                 };
+                let status_text = if !state.focus.running && state.store.focus_streak_days > 0 {
+                    format!(
+                        "{}d streak ({})",
+                        state.store.focus_streak_days, state.store.focus_sessions_today
+                    )
+                } else {
+                    status_label.to_string()
+                };
                 self.draw_text_utf8(
-                    status_label,
+                    &status_text,
                     &self.subtitle_format,
                     &D2D_RECT_F {
-                        left: layout.body.right - 84.0,
+                        left: layout.body.right - 110.0,
                         top: top + 10.0,
                         right: layout.body.right,
                         bottom: top + 30.0,
@@ -1955,10 +2513,10 @@ impl DCompRenderer {
                     "No tasks yet. Type above or tap a quick preset!",
                     &self.subtitle_format,
                     &D2D_RECT_F {
-                        left: layout.body.left + 4.0,
-                        top: layout.body.top + 74.0,
-                        right: layout.body.right,
-                        bottom: layout.body.top + 96.0,
+                        left: layout.sub_body.left + 4.0,
+                        top: layout.sub_body.top + 64.0,
+                        right: layout.sub_body.right,
+                        bottom: layout.sub_body.top + 88.0,
                     },
                     rgba(0.68, 0.74, 0.84, 0.78 * alpha),
                 );
@@ -2099,9 +2657,9 @@ impl DCompRenderer {
                     &self.center_small_format,
                     &D2D_RECT_F {
                         left: x0,
-                        top: layout.body.top + 22.0,
+                        top: layout.sub_body.top + 21.0,
                         right: x0 + cw,
-                        bottom: layout.body.top + 37.0,
+                        bottom: layout.sub_body.top + 35.0,
                     },
                     rgba(0.62, 0.68, 0.78, 0.80 * alpha),
                 );
@@ -2169,9 +2727,9 @@ impl DCompRenderer {
                 &self.title_format,
                 &D2D_RECT_F {
                     left: right_x,
-                    top: layout.body.top,
-                    right: layout.body.right,
-                    bottom: layout.body.top + 22.0,
+                    top: layout.sub_body.top,
+                    right: layout.sub_body.right,
+                    bottom: layout.sub_body.top + 22.0,
                 },
                 rgba(0.96, 0.98, 1.0, alpha),
             );
@@ -2183,15 +2741,15 @@ impl DCompRenderer {
                     &self.small_format,
                     &D2D_RECT_F {
                         left: right_x,
-                        top: layout.body.top + 34.0,
-                        right: layout.body.right,
-                        bottom: layout.body.top + 56.0,
+                        top: layout.sub_body.top + 32.0,
+                        right: layout.sub_body.right,
+                        bottom: layout.sub_body.top + 54.0,
                     },
                     rgba(0.68, 0.74, 0.84, 0.75 * alpha),
                 );
             } else {
                 for (row, (_, ev)) in events.iter().take(2).enumerate() {
-                    let y0 = layout.body.top + 34.0 + (row as f32) * 20.0;
+                    let y0 = layout.sub_body.top + 32.0 + (row as f32) * 19.0;
                     let row_rect = DipRect {
                         left: right_x,
                         top: y0,
@@ -2397,6 +2955,293 @@ impl DCompRenderer {
         }
     }
 
+    unsafe fn draw_shelf_tab(
+        &self,
+        state: &AppState,
+        layout: &IslandLayout,
+        ar: f32,
+        ag: f32,
+        ab: f32,
+        alpha: f32,
+    ) {
+        unsafe {
+            self.draw_text_utf8(
+                "Drop files onto Koko to pin locally on this PC",
+                &self.small_format,
+                &D2D_RECT_F {
+                    left: layout.sub_body.left,
+                    top: layout.sub_body.top + 4.0,
+                    right: layout.shelf_clear_all.left - 8.0,
+                    bottom: layout.sub_body.top + 22.0,
+                },
+                rgba(0.76, 0.82, 0.92, 0.85 * alpha),
+            );
+            self.draw_pill_button(
+                layout.shelf_clear_all,
+                "Clear",
+                rgba(1.0, 1.0, 1.0, 0.08 * alpha),
+                rgba(0.92, 0.95, 1.0, alpha),
+            );
+
+            if state.shelf_files.is_empty() {
+                let empty = DipRect {
+                    left: layout.sub_body.left,
+                    top: layout.sub_body.top + 32.0,
+                    right: layout.sub_body.right,
+                    bottom: layout.sub_body.bottom - 8.0,
+                };
+                self.fill_round_rect(empty, 12.0, rgba(1.0, 1.0, 1.0, 0.04 * alpha));
+                self.stroke_round_rect(empty, 12.0, rgba(ar, ag, ab, 0.30 * alpha), 1.0);
+                self.draw_text_utf8(
+                    "Drag & drop files, images, or folders onto Koko\nStays open here while grabbing files  \u{2022}  Click ^ to minimize",
+                    &self.center_small_format,
+                    &D2D_RECT_F {
+                        left: empty.left + 12.0,
+                        top: empty.top + 42.0,
+                        right: empty.right - 12.0,
+                        bottom: empty.bottom,
+                    },
+                    rgba(0.76, 0.81, 0.90, 0.82 * alpha),
+                );
+                return;
+            }
+
+            let start = state.shelf_page * 4;
+            for row in 0..4 {
+                let Some(item) = state.shelf_files.get(start + row) else {
+                    break;
+                };
+                let rr = layout.shelf_rows[row];
+                self.fill_round_rect(rr, 7.0, rgba(1.0, 1.0, 1.0, 0.06 * alpha));
+                self.draw_text_utf8(
+                    &item.name,
+                    &self.subtitle_format,
+                    &D2D_RECT_F {
+                        left: rr.left + 10.0,
+                        top: rr.top + 5.0,
+                        right: rr.right - 8.0,
+                        bottom: rr.bottom,
+                    },
+                    rgba(0.95, 0.97, 1.0, alpha),
+                );
+                self.draw_pill_button(
+                    layout.shelf_copies[row],
+                    "Copy",
+                    rgba(ar, ag, ab, 0.18 * alpha),
+                    rgba(0.95, 0.98, 1.0, alpha),
+                );
+                self.draw_pill_button(
+                    layout.shelf_removes[row],
+                    "\u{00D7}",
+                    rgba(1.0, 1.0, 1.0, 0.08 * alpha),
+                    rgba(0.85, 0.88, 0.94, 0.88 * alpha),
+                );
+            }
+
+            self.draw_pill_button(
+                layout.shelf_prev_page,
+                "Prev",
+                rgba(1.0, 1.0, 1.0, 0.07 * alpha),
+                rgba(0.88, 0.92, 0.98, 0.88 * alpha),
+            );
+            self.draw_pill_button(
+                layout.shelf_next_page,
+                "Next",
+                rgba(1.0, 1.0, 1.0, 0.07 * alpha),
+                rgba(0.88, 0.92, 0.98, 0.88 * alpha),
+            );
+            let page_lbl = format!(
+                "Page {}/{} ({} files)",
+                state.shelf_page + 1,
+                state.shelf_total_pages(),
+                state.shelf_files.len()
+            );
+            self.draw_text_utf8(
+                &page_lbl,
+                &self.small_format,
+                &D2D_RECT_F {
+                    left: layout.shelf_next_page.right + 10.0,
+                    top: layout.shelf_prev_page.top + 2.0,
+                    right: layout.body.right,
+                    bottom: layout.body.bottom,
+                },
+                rgba(0.70, 0.76, 0.86, 0.82 * alpha),
+            );
+        }
+    }
+
+    unsafe fn draw_dev_tab(
+        &self,
+        state: &AppState,
+        layout: &IslandLayout,
+        ar: f32,
+        ag: f32,
+        ab: f32,
+        alpha: f32,
+    ) {
+        unsafe {
+            let focused = state.active_input == Some(InputTarget::DevRepo);
+            self.fill_round_rect(
+                layout.dev_repo_input,
+                8.0,
+                rgba(1.0, 1.0, 1.0, if focused { 0.14 } else { 0.08 } * alpha),
+            );
+            if focused {
+                self.stroke_round_rect(layout.dev_repo_input, 8.0, rgba(ar, ag, ab, 0.85 * alpha), 1.1);
+            }
+            let raw_path = if state.dev_repo_draft.is_empty() && !focused {
+                state
+                    .dev
+                    .git
+                    .as_ref()
+                    .map(|g| g.repo_root.as_str())
+                    .unwrap_or("Repo path or drop folder onto Koko...")
+            } else {
+                state.dev_repo_draft.as_str()
+            };
+            let path_display = if focused {
+                format!("{raw_path}|")
+            } else {
+                raw_path.to_string()
+            };
+            self.draw_text_utf8(
+                &path_display,
+                &self.small_format,
+                &D2D_RECT_F {
+                    left: layout.dev_repo_input.left + 8.0,
+                    top: layout.dev_repo_input.top + 4.0,
+                    right: layout.dev_repo_input.right - 6.0,
+                    bottom: layout.dev_repo_input.bottom,
+                },
+                rgba(0.94, 0.97, 1.0, 0.88 * alpha),
+            );
+            self.draw_pill_button(
+                layout.dev_repo_apply,
+                "Watch",
+                rgba(ar, ag, ab, 0.24 * alpha),
+                rgba(0.96, 0.98, 1.0, alpha),
+            );
+            self.draw_pill_button(
+                layout.dev_refresh,
+                "Scan",
+                rgba(1.0, 1.0, 1.0, 0.08 * alpha),
+                rgba(0.94, 0.97, 1.0, alpha),
+            );
+
+            // Git + Build status card.
+            let git_card = DipRect {
+                left: layout.body.left,
+                top: layout.body.top + 28.0,
+                right: layout.body.right,
+                bottom: layout.body.top + 74.0,
+            };
+            self.fill_round_rect(git_card, 9.0, rgba(1.0, 1.0, 1.0, 0.055 * alpha));
+            let git_title = match &state.dev.git {
+                Some(g) => format!("Git: {}  ({branch})", g.repo_name, branch = g.branch),
+                None => "Git: No .git repo found at path".to_string(),
+            };
+            let git_sub = match (&state.dev.git, &state.dev.active_build) {
+                (_, Some(tool)) => format!("Build running: {tool}..."),
+                (Some(g), None) if g.dirty_count == 0 => "Clean working tree  \u{2022}  Idle".to_string(),
+                (Some(g), None) => format!("{} uncommitted change(s)", g.dirty_count),
+                (None, None) => "Drop a repo folder onto Koko or enter path above".to_string(),
+            };
+            self.draw_text_utf8(
+                &git_title,
+                &self.subtitle_format,
+                &D2D_RECT_F {
+                    left: git_card.left + 10.0,
+                    top: git_card.top + 6.0,
+                    right: git_card.right - 10.0,
+                    bottom: git_card.top + 24.0,
+                },
+                rgba(0.97, 0.99, 1.0, alpha),
+            );
+            self.draw_text_utf8(
+                &git_sub,
+                &self.small_format,
+                &D2D_RECT_F {
+                    left: git_card.left + 10.0,
+                    top: git_card.top + 24.0,
+                    right: git_card.right - 10.0,
+                    bottom: git_card.bottom,
+                },
+                if state.dev.active_build.is_some() {
+                    rgba(0.99, 0.78, 0.36, 0.96 * alpha)
+                } else {
+                    rgba(ar, ag, ab, 0.90 * alpha)
+                },
+            );
+
+            // Localhost Dev Server Radar.
+            self.draw_text_utf8(
+                "Localhost Dev Radar (click to open in browser):",
+                &self.small_format,
+                &D2D_RECT_F {
+                    left: layout.body.left,
+                    top: layout.body.top + 80.0,
+                    right: layout.body.right,
+                    bottom: layout.body.top + 96.0,
+                },
+                rgba(0.75, 0.80, 0.90, 0.85 * alpha),
+            );
+            if state.dev.ports.is_empty() {
+                self.draw_text_utf8(
+                    "No listening dev ports found (1024-9999).",
+                    &self.small_format,
+                    &D2D_RECT_F {
+                        left: layout.body.left,
+                        top: layout.body.top + 104.0,
+                        right: layout.body.right,
+                        bottom: layout.body.bottom,
+                    },
+                    rgba(0.68, 0.74, 0.84, 0.75 * alpha),
+                );
+            } else {
+                for (i, port_info) in state.dev.ports.iter().take(6).enumerate() {
+                    let lbl = format!(":{} {}", port_info.port, port_info.process);
+                    self.draw_pill_button(
+                        layout.dev_ports[i],
+                        &lbl,
+                        rgba(ar, ag, ab, 0.18 * alpha),
+                        rgba(0.96, 0.98, 1.0, alpha),
+                    );
+                }
+            }
+        }
+    }
+
+    unsafe fn draw_sub_tabs(
+        &self,
+        layout: &IslandLayout,
+        labels: &[&str; 3],
+        active_idx: usize,
+        ar: f32,
+        ag: f32,
+        ab: f32,
+        alpha: f32,
+    ) {
+        unsafe {
+            for (i, rect) in layout.sub_tabs.iter().enumerate() {
+                let active = i == active_idx;
+                self.draw_pill_button(
+                    *rect,
+                    labels[i],
+                    if active {
+                        rgba(ar, ag, ab, 0.22 * alpha)
+                    } else {
+                        rgba(1.0, 1.0, 1.0, 0.05 * alpha)
+                    },
+                    if active {
+                        rgba(0.98, 0.99, 1.0, alpha)
+                    } else {
+                        rgba(0.75, 0.80, 0.88, 0.84 * alpha)
+                    },
+                );
+            }
+        }
+    }
+
     unsafe fn draw_pet_eyes(
         &self,
         state: &AppState,
@@ -2426,6 +3271,115 @@ impl DCompRenderer {
                 };
                 self.d2d_ctx.FillEllipse(&halo, &self.brush);
             }
+        }
+
+        // Pet Skin accents behind/around eyes.
+        unsafe {
+            match state.store.pet_skin {
+                PetSkin::Cat => {
+                    self.brush.SetColor(&rgba(ar, ag, ab, 0.90));
+                    let s = layout.pet_scale;
+                    for dir in [-1.0f32, 1.0] {
+                        let ex = base_x + dir * 13.0 * s;
+                        let ey = base_y - 9.0 * s;
+                        let _ = self.d2d_ctx.DrawLine(
+                            vec2(ex - dir * 3.5 * s, ey + 2.0 * s),
+                            vec2(ex + dir * 1.5 * s, ey - 5.5 * s),
+                            &self.brush,
+                            1.8 * s,
+                            &self.round_stroke,
+                        );
+                        let _ = self.d2d_ctx.DrawLine(
+                            vec2(ex + dir * 1.5 * s, ey - 5.5 * s),
+                            vec2(ex + dir * 4.5 * s, ey + 2.5 * s),
+                            &self.brush,
+                            1.8 * s,
+                            &self.round_stroke,
+                        );
+                    }
+                }
+                PetSkin::Cyber => {
+                    let s = layout.pet_scale;
+                    let visor = DipRect {
+                        left: base_x - 19.5 * s,
+                        top: base_y - 7.8 * s,
+                        right: base_x + 19.5 * s,
+                        bottom: base_y + 7.8 * s,
+                    };
+                    self.fill_round_rect(visor, 5.0 * s, rgba(0.05, 0.85, 1.0, 0.14));
+                    self.stroke_round_rect(visor, 5.0 * s, rgba(0.25, 0.95, 1.0, 0.72), 1.2 * s);
+                }
+                PetSkin::Ghost => {
+                    let s = layout.pet_scale;
+                    self.brush.SetColor(&rgba(0.88, 0.94, 1.0, 0.22));
+                    let aura = D2D1_ELLIPSE {
+                        point: vec2(base_x, base_y - 1.0 * s),
+                        radiusX: 19.0 * s,
+                        radiusY: 12.0 * s,
+                    };
+                    self.d2d_ctx.DrawEllipse(&aura, &self.brush, 1.5 * s, None);
+                }
+                PetSkin::Classic => {}
+            }
+        }
+
+        // Classic Roblox Man-Face / Anime Roblox Eye override when playing huss audio/video.
+        if eye.roblox_eyes {
+            let s = layout.pet_scale;
+            let eyes = [base_x + eye.left_center_x, base_x + eye.right_center_x];
+            unsafe {
+                for cx in eyes {
+                    let open = eye.left_openness.clamp(0.18, 1.15);
+                    let w = 4.6 * s;
+                    let h = 6.2 * s * open;
+                    let ex = cx + eye.pupil_offset_x;
+                    let ey = base_y + eye.pupil_offset_y;
+                    let capsule = DipRect {
+                        left: ex - w,
+                        top: ey - h,
+                        right: ex + w,
+                        bottom: ey + h,
+                    };
+                    self.fill_round_rect(capsule, 3.2 * s, rgba(0.05, 0.06, 0.09, 0.98));
+                    self.stroke_round_rect(capsule, 3.2 * s, rgba(0.95, 0.98, 1.0, 0.92), 1.4 * s);
+                    // Signature glossy white Roblox highlight square at top-left.
+                    if open > 0.45 {
+                        let spec = DipRect {
+                            left: ex - w * 0.55,
+                            top: ey - h * 0.62,
+                            right: ex - w * 0.05,
+                            bottom: ey - h * 0.14,
+                        };
+                        self.fill_round_rect(spec, 0.9 * s, rgba(1.0, 1.0, 1.0, 0.98));
+                    }
+                    // Iconic confident Roblox brow.
+                    self.brush.SetColor(&rgba(0.95, 0.98, 1.0, 0.92));
+                    let _ = self.d2d_ctx.DrawLine(
+                        vec2(cx - w * 1.05, base_y - h - 2.6 * s),
+                        vec2(cx + w * 1.05, base_y - h - 1.4 * s),
+                        &self.brush,
+                        1.7 * s,
+                        &self.round_stroke,
+                    );
+                }
+                // Classic Roblox smirk below the eyes.
+                self.brush.SetColor(&rgba(0.95, 0.98, 1.0, 0.90));
+                let _ = self.d2d_ctx.DrawLine(
+                    vec2(base_x - 4.5 * s, base_y + 9.2 * s),
+                    vec2(base_x + 3.2 * s, base_y + 9.4 * s),
+                    &self.brush,
+                    1.5 * s,
+                    &self.round_stroke,
+                );
+                let _ = self.d2d_ctx.DrawLine(
+                    vec2(base_x + 3.2 * s, base_y + 9.4 * s),
+                    vec2(base_x + 6.0 * s, base_y + 7.6 * s),
+                    &self.brush,
+                    1.5 * s,
+                    &self.round_stroke,
+                );
+            }
+            return;
         }
 
         let eyes = [
@@ -2645,8 +3599,38 @@ impl DCompRenderer {
         ab: f32,
         alpha: f32,
     ) {
+        let mute_label = if state.volume.muted {
+            "Muted".to_string()
+        } else {
+            format!("Vol {}%", state.volume.percent)
+        };
+        let out_name = state
+            .audio_devices
+            .iter()
+            .find(|d| d.is_default)
+            .map(|d| d.name.as_str())
+            .unwrap_or("Sound Out");
+
         let eq_y = (layout.play_pause_hit.top + layout.play_pause_hit.bottom) * 0.5;
         unsafe {
+            self.draw_pill_button(
+                layout.media_mute_hit,
+                &mute_label,
+                if state.volume.muted {
+                    rgba(0.99, 0.42, 0.42, 0.24 * alpha)
+                } else {
+                    rgba(1.0, 1.0, 1.0, 0.08 * alpha)
+                },
+                rgba(0.94, 0.97, 1.0, alpha),
+            );
+            let mut out_btn = layout.audio_out_hit;
+            out_btn.right = (out_btn.right - 22.0).max(out_btn.left + 32.0);
+            self.draw_pill_button(
+                out_btn,
+                out_name,
+                rgba(1.0, 1.0, 1.0, 0.08 * alpha),
+                rgba(0.86, 0.92, 1.0, 0.92 * alpha),
+            );
             self.draw_equalizer(
                 layout.body.right - 14.0,
                 eq_y,
@@ -2657,32 +3641,6 @@ impl DCompRenderer {
                 ab,
                 alpha,
             );
-        }
-
-        if state.media.duration_ms > 0 {
-            let pos_s = (state.current_position_ms() / 1000).max(0);
-            let dur_s = (state.media.duration_ms / 1000).max(0);
-            let time_text = format!(
-                "{}:{:02} / {}:{:02}",
-                pos_s / 60,
-                pos_s % 60,
-                dur_s / 60,
-                dur_s % 60
-            );
-            let time_rect = D2D_RECT_F {
-                left: layout.next_hit.right + 10.0,
-                top: layout.play_pause_hit.top + 6.0,
-                right: layout.body.right - 22.0,
-                bottom: layout.play_pause_hit.bottom,
-            };
-            unsafe {
-                self.draw_text_utf8(
-                    &time_text,
-                    &self.small_format,
-                    &time_rect,
-                    rgba(0.72, 0.76, 0.84, 0.76 * alpha),
-                );
-            }
         }
     }
 

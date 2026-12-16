@@ -92,47 +92,148 @@ pub enum CollapsedStyle {
     ThinBar,
 }
 
+/// Daily bucketed screen time entry (`YYYY-MM-DD`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DailyScreenEntry {
+    pub date: String,
+    pub name: String,
+    pub secs: u32,
+    pub is_ai: bool,
+}
+
+/// Selectable visual skin for Koko.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PetSkin {
+    Classic,
+    Cat,
+    Cyber,
+    Ghost,
+}
+
+impl PetSkin {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Classic => "Classic",
+            Self::Cat => "Cat",
+            Self::Cyber => "Cyber",
+            Self::Ghost => "Ghost",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Classic => Self::Cat,
+            Self::Cat => Self::Cyber,
+            Self::Cyber => Self::Ghost,
+            Self::Ghost => Self::Classic,
+        }
+    }
+}
+
+/// Selectable color theme preset for the Dynamic Island pill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemePreset {
+    Obsidian,
+    Frosted,
+    Neon,
+    Rose,
+}
+
+impl ThemePreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Obsidian => "Obsidian",
+            Self::Frosted => "Frosted",
+            Self::Neon => "Neon",
+            Self::Rose => "Rose",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Obsidian => Self::Frosted,
+            Self::Frosted => Self::Neon,
+            Self::Neon => Self::Rose,
+            Self::Rose => Self::Obsidian,
+        }
+    }
+}
+
 /// Persistent user state stored in `%LOCALAPPDATA%\Koko\state.txt`.
 #[derive(Debug, Clone)]
 pub struct KokoStore {
     pub window_pos: Option<(i32, i32)>,
+    pub user_name: Option<String>,
     pub is_locked: bool,
     pub collapsed_style: CollapsedStyle,
+    pub pet_skin: PetSkin,
+    pub theme_preset: ThemePreset,
     pub ambient_light_enabled: bool,
+    pub koko_talk_enabled: bool,
+    pub sound_fx_enabled: bool,
+    pub voice_tts_enabled: bool,
+    pub pet_energy: u8,
+    pub game_best: u32,
+    pub watched_repo: String,
+    pub ai_streak_days: u32,
+    pub last_ai_date: String,
     pub recent_capture_enabled: bool,
     pub focus_minutes: u32,
-    pub metrics_enabled: [bool; 5],
+    pub focus_streak_days: u32,
+    pub last_focus_date: String,
+    pub focus_sessions_today: u32,
+    pub metrics_enabled: [bool; 6],
     pub stats_in_pill: bool,
+    pub alerts_enabled: bool,
     pub weather_enabled: bool,
     pub weather_in_pill: bool,
     pub weather_city: String,
     pub ai_budget_minutes: u32,
     pub notif_popup_enabled: bool,
-    pub screen_date: String,
-    pub screen_time: Vec<ScreenTimeEntry>,
+    pub clipboard_capture_enabled: bool,
+    pub screen_daily: Vec<DailyScreenEntry>,
+    pub screen_older: Vec<ScreenTimeEntry>,
     pub todos: Vec<TodoItem>,
     pub cal_events: Vec<CalEvent>,
     pub fav_apps: Vec<AppShortcut>,
+    pub shelf_paths: Vec<String>,
+    pub recent_apps: Vec<AppShortcut>,
 }
 
 impl Default for KokoStore {
     fn default() -> Self {
         Self {
             window_pos: None,
+            user_name: None,
             is_locked: false,
             collapsed_style: CollapsedStyle::Standard,
+            pet_skin: PetSkin::Classic,
+            theme_preset: ThemePreset::Obsidian,
             ambient_light_enabled: true,
+            koko_talk_enabled: true,
+            sound_fx_enabled: true,
+            voice_tts_enabled: true,
+            pet_energy: 85,
+            game_best: 0,
+            watched_repo: String::new(),
+            ai_streak_days: 0,
+            last_ai_date: String::new(),
             recent_capture_enabled: false,
             focus_minutes: 25,
-            metrics_enabled: [true, true, true, true, true],
+            focus_streak_days: 0,
+            last_focus_date: String::new(),
+            focus_sessions_today: 0,
+            metrics_enabled: [true, true, true, true, true, true],
             stats_in_pill: true,
+            alerts_enabled: true,
             weather_enabled: true,
             weather_in_pill: false,
             weather_city: String::new(),
             ai_budget_minutes: 120,
             notif_popup_enabled: true,
-            screen_date: String::new(),
-            screen_time: Vec::new(),
+            clipboard_capture_enabled: true,
+            screen_daily: Vec::new(),
+            screen_older: Vec::new(),
             todos: vec![
                 TodoItem {
                     done: false,
@@ -145,6 +246,8 @@ impl Default for KokoStore {
             ],
             cal_events: Vec::new(),
             fav_apps: default_fav_apps(),
+            shelf_paths: Vec::new(),
+            recent_apps: Vec::new(),
         }
     }
 }
@@ -158,27 +261,51 @@ impl KokoStore {
         let Ok(raw) = fs::read_to_string(path) else {
             return Self::default();
         };
+        Self::from_storage_str(&raw)
+    }
 
+    /// Parses persisted state from a serialized `state.txt` string.
+    pub fn from_storage_str(raw: &str) -> Self {
         let mut store = Self {
             window_pos: None,
+            user_name: None,
             is_locked: false,
             collapsed_style: CollapsedStyle::Standard,
+            pet_skin: PetSkin::Classic,
+            theme_preset: ThemePreset::Obsidian,
             ambient_light_enabled: true,
+            koko_talk_enabled: true,
+            sound_fx_enabled: true,
+            voice_tts_enabled: true,
+            pet_energy: 85,
+            game_best: 0,
+            watched_repo: String::new(),
+            ai_streak_days: 0,
+            last_ai_date: String::new(),
             recent_capture_enabled: false,
             focus_minutes: 25,
-            metrics_enabled: [true, true, true, true, true],
+            focus_streak_days: 0,
+            last_focus_date: String::new(),
+            focus_sessions_today: 0,
+            metrics_enabled: [true, true, true, true, true, true],
             stats_in_pill: true,
+            alerts_enabled: true,
             weather_enabled: true,
             weather_in_pill: false,
             weather_city: String::new(),
             ai_budget_minutes: 120,
             notif_popup_enabled: true,
-            screen_date: String::new(),
-            screen_time: Vec::new(),
+            clipboard_capture_enabled: true,
+            screen_daily: Vec::new(),
+            screen_older: Vec::new(),
             todos: Vec::new(),
             cal_events: Vec::new(),
             fav_apps: Vec::new(),
+            shelf_paths: Vec::new(),
+            recent_apps: Vec::new(),
         };
+        let mut legacy_date = String::new();
+        let mut legacy_entries: Vec<ScreenTimeEntry> = Vec::new();
 
         for line in raw.lines() {
             let parts: Vec<&str> = line.split('\t').collect();
@@ -187,6 +314,54 @@ impl KokoStore {
                     if let (Ok(x), Ok(y)) = (parts[1].parse::<i32>(), parts[2].parse::<i32>()) {
                         store.window_pos = Some((x, y));
                     }
+                }
+                Some("USER_NAME") if parts.len() >= 2 => {
+                    let name = unescape_field(parts[1]);
+                    if !name.is_empty() {
+                        store.user_name = Some(name);
+                    }
+                }
+                Some("SKIN") if parts.len() >= 2 => {
+                    store.pet_skin = match parts[1] {
+                        "cat" => PetSkin::Cat,
+                        "cyber" => PetSkin::Cyber,
+                        "ghost" => PetSkin::Ghost,
+                        _ => PetSkin::Classic,
+                    };
+                }
+                Some("THEME") if parts.len() >= 2 => {
+                    store.theme_preset = match parts[1] {
+                        "frosted" => ThemePreset::Frosted,
+                        "neon" => ThemePreset::Neon,
+                        "rose" => ThemePreset::Rose,
+                        _ => ThemePreset::Obsidian,
+                    };
+                }
+                Some("KOKO_TALK") if parts.len() >= 2 => {
+                    store.koko_talk_enabled = parts[1] == "1";
+                }
+                Some("SOUND_FX") if parts.len() >= 3 => {
+                    store.sound_fx_enabled = parts[1] == "1";
+                    store.voice_tts_enabled = parts[2] == "1";
+                }
+                Some("PET_CARE") if parts.len() >= 3 => {
+                    store.pet_energy = parts[1].parse::<u8>().unwrap_or(85).min(100);
+                    store.game_best = parts[2].parse::<u32>().unwrap_or(0);
+                }
+                Some("WATCH_REPO") if parts.len() >= 2 => {
+                    store.watched_repo = unescape_field(parts[1]);
+                }
+                Some("AI_STREAK") if parts.len() >= 3 => {
+                    store.ai_streak_days = parts[1].parse::<u32>().unwrap_or(0);
+                    store.last_ai_date = unescape_field(parts[2]);
+                }
+                Some("FOCUS_STREAK") if parts.len() >= 4 => {
+                    store.focus_streak_days = parts[1].parse::<u32>().unwrap_or(0);
+                    store.last_focus_date = unescape_field(parts[2]);
+                    store.focus_sessions_today = parts[3].parse::<u32>().unwrap_or(0);
+                }
+                Some("ALERTS") if parts.len() >= 2 => {
+                    store.alerts_enabled = parts[1] == "1";
                 }
                 Some("LOCK") if parts.len() >= 2 => {
                     store.is_locked = parts[1] == "1";
@@ -210,7 +385,8 @@ impl KokoStore {
                     }
                 }
                 Some("METRICS") if parts.len() >= 6 => {
-                    for i in 0..5 {
+                    let count = parts.len().saturating_sub(1).min(6);
+                    for i in 0..count {
                         store.metrics_enabled[i] = parts[i + 1] == "1";
                     }
                 }
@@ -231,14 +407,38 @@ impl KokoStore {
                     store.notif_popup_enabled = parts[1] == "1";
                 }
                 Some("SCR_DATE") if parts.len() >= 2 => {
-                    store.screen_date = unescape_field(parts[1]);
+                    legacy_date = unescape_field(parts[1]);
                 }
                 Some("SCR") if parts.len() >= 4 => {
                     let name = unescape_field(parts[1]);
                     if let Ok(secs) = parts[2].parse::<u32>() {
                         let is_ai = parts[3] == "1";
                         if !name.is_empty() && secs > 0 {
-                            store.screen_time.push(ScreenTimeEntry { name, secs, is_ai });
+                            legacy_entries.push(ScreenTimeEntry { name, secs, is_ai });
+                        }
+                    }
+                }
+                Some("SCRD") if parts.len() >= 5 => {
+                    let date = unescape_field(parts[1]);
+                    let name = unescape_field(parts[2]);
+                    if let Ok(secs) = parts[3].parse::<u32>() {
+                        let is_ai = parts[4] == "1";
+                        if !date.is_empty() && !name.is_empty() && secs > 0 {
+                            store.screen_daily.push(DailyScreenEntry {
+                                date,
+                                name,
+                                secs,
+                                is_ai,
+                            });
+                        }
+                    }
+                }
+                Some("SCR_OLD") if parts.len() >= 4 => {
+                    let name = unescape_field(parts[1]);
+                    if let Ok(secs) = parts[2].parse::<u32>() {
+                        let is_ai = parts[3] == "1";
+                        if !name.is_empty() && secs > 0 {
+                            store.screen_older.push(ScreenTimeEntry { name, secs, is_ai });
                         }
                     }
                 }
@@ -273,28 +473,77 @@ impl KokoStore {
                         store.fav_apps.push(AppShortcut { name, path });
                     }
                 }
+                Some("CLIP_CAP") if parts.len() >= 2 => {
+                    store.clipboard_capture_enabled = parts[1] == "1";
+                }
+                Some("SHELF") if parts.len() >= 2 => {
+                    let path = unescape_field(parts[1]);
+                    if !path.is_empty() && store.shelf_paths.len() < 16 {
+                        store.shelf_paths.push(path);
+                    }
+                }
+                Some("RECENT_APP") if parts.len() >= 3 => {
+                    let name = unescape_field(parts[1]);
+                    let path = unescape_field(parts[2]);
+                    if !name.is_empty() && !path.is_empty() && store.recent_apps.len() < 8 {
+                        store.recent_apps.push(AppShortcut { name, path });
+                    }
+                }
                 _ => {}
             }
         }
 
+        if !legacy_date.is_empty() && !legacy_entries.is_empty() {
+            for entry in legacy_entries {
+                store.screen_daily.push(DailyScreenEntry {
+                    date: legacy_date.clone(),
+                    name: entry.name,
+                    secs: entry.secs,
+                    is_ai: entry.is_ai,
+                });
+            }
+        }
         if store.fav_apps.is_empty() {
             store.fav_apps = default_fav_apps();
         }
         store
     }
 
-    /// Saves persisted state atomically to `%LOCALAPPDATA%\Koko\state.txt`.
-    pub fn save(&self) {
-        let Some(path) = koko_data_path("state.txt") else {
-            return;
-        };
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
+    /// Rolls daily entries older than 35 days into `screen_older` so file size stays bounded.
+    pub fn compact_screen_history(&mut self, today_days: i32) {
+        let mut kept = Vec::with_capacity(self.screen_daily.len());
+        for entry in self.screen_daily.drain(..) {
+            let keep = parse_ymd_days(&entry.date)
+                .map(|d| today_days - d <= 35)
+                .unwrap_or(true);
+            if keep {
+                kept.push(entry);
+            } else if let Some(existing) = self
+                .screen_older
+                .iter_mut()
+                .find(|e| e.name.eq_ignore_ascii_case(&entry.name))
+            {
+                existing.secs = existing.secs.saturating_add(entry.secs);
+                existing.is_ai |= entry.is_ai;
+            } else {
+                self.screen_older.push(ScreenTimeEntry {
+                    name: entry.name,
+                    secs: entry.secs,
+                    is_ai: entry.is_ai,
+                });
+            }
         }
+        self.screen_daily = kept;
+    }
 
+    /// Serializes store fields into tab-delimited `state.txt` lines.
+    pub fn to_storage_string(&self) -> String {
         let mut out = String::new();
         if let Some((x, y)) = self.window_pos {
             out.push_str(&format!("POS\t{x}\t{y}\n"));
+        }
+        if let Some(name) = &self.user_name {
+            out.push_str(&format!("USER_NAME\t{}\n", escape_field(name)));
         }
         out.push_str(&format!("LOCK\t{}\n", b01(self.is_locked)));
         out.push_str(&format!(
@@ -305,21 +554,62 @@ impl KokoStore {
                 CollapsedStyle::ThinBar => "thin",
             }
         ));
+        out.push_str(&format!(
+            "SKIN\t{}\n",
+            match self.pet_skin {
+                PetSkin::Classic => "classic",
+                PetSkin::Cat => "cat",
+                PetSkin::Cyber => "cyber",
+                PetSkin::Ghost => "ghost",
+            }
+        ));
+        out.push_str(&format!(
+            "THEME\t{}\n",
+            match self.theme_preset {
+                ThemePreset::Obsidian => "obsidian",
+                ThemePreset::Frosted => "frosted",
+                ThemePreset::Neon => "neon",
+                ThemePreset::Rose => "rose",
+            }
+        ));
         out.push_str(&format!("AMBIENT\t{}\n", b01(self.ambient_light_enabled)));
+        out.push_str(&format!("KOKO_TALK\t{}\n", b01(self.koko_talk_enabled)));
+        out.push_str(&format!(
+            "SOUND_FX\t{}\t{}\n",
+            b01(self.sound_fx_enabled),
+            b01(self.voice_tts_enabled)
+        ));
+        out.push_str(&format!("PET_CARE\t{}\t{}\n", self.pet_energy, self.game_best));
+        if !self.watched_repo.is_empty() {
+            out.push_str(&format!("WATCH_REPO\t{}\n", escape_field(&self.watched_repo)));
+        }
+        out.push_str(&format!(
+            "AI_STREAK\t{}\t{}\n",
+            self.ai_streak_days,
+            escape_field(&self.last_ai_date)
+        ));
         out.push_str(&format!(
             "RECENT_OPT_IN\t{}\n",
             if self.recent_capture_enabled { "1" } else { "0" }
         ));
         out.push_str(&format!("FOCUS_MIN\t{}\n", self.focus_minutes));
         out.push_str(&format!(
-            "METRICS\t{}\t{}\t{}\t{}\t{}\n",
+            "FOCUS_STREAK\t{}\t{}\t{}\n",
+            self.focus_streak_days,
+            escape_field(&self.last_focus_date),
+            self.focus_sessions_today
+        ));
+        out.push_str(&format!(
+            "METRICS\t{}\t{}\t{}\t{}\t{}\t{}\n",
             b01(self.metrics_enabled[0]),
             b01(self.metrics_enabled[1]),
             b01(self.metrics_enabled[2]),
             b01(self.metrics_enabled[3]),
             b01(self.metrics_enabled[4]),
+            b01(self.metrics_enabled[5]),
         ));
         out.push_str(&format!("STATS_PILL\t{}\n", b01(self.stats_in_pill)));
+        out.push_str(&format!("ALERTS\t{}\n", b01(self.alerts_enabled)));
         out.push_str(&format!(
             "WEATHER\t{}\t{}\t{}\n",
             b01(self.weather_enabled),
@@ -328,12 +618,18 @@ impl KokoStore {
         ));
         out.push_str(&format!("AI_BUDGET\t{}\n", self.ai_budget_minutes));
         out.push_str(&format!("NOTIF_POPUP\t{}\n", b01(self.notif_popup_enabled)));
-        if !self.screen_date.is_empty() {
-            out.push_str(&format!("SCR_DATE\t{}\n", escape_field(&self.screen_date)));
-        }
-        for s in &self.screen_time {
+        for s in &self.screen_daily {
             out.push_str(&format!(
-                "SCR\t{}\t{}\t{}\n",
+                "SCRD\t{}\t{}\t{}\t{}\n",
+                escape_field(&s.date),
+                escape_field(&s.name),
+                s.secs,
+                b01(s.is_ai)
+            ));
+        }
+        for s in &self.screen_older {
+            out.push_str(&format!(
+                "SCR_OLD\t{}\t{}\t{}\n",
                 escape_field(&s.name),
                 s.secs,
                 b01(s.is_ai)
@@ -363,13 +659,74 @@ impl KokoStore {
                 escape_field(&app.path)
             ));
         }
+        out.push_str(&format!(
+            "CLIP_CAP\t{}\n",
+            b01(self.clipboard_capture_enabled)
+        ));
+        for path in &self.shelf_paths {
+            out.push_str(&format!("SHELF\t{}\n", escape_field(path)));
+        }
+        if self.recent_capture_enabled {
+            for app in &self.recent_apps {
+                out.push_str(&format!(
+                    "RECENT_APP\t{}\t{}\n",
+                    escape_field(&app.name),
+                    escape_field(&app.path)
+                ));
+            }
+        }
+        out
+    }
 
-        let _ = fs::write(path, out);
+    /// Saves persisted state atomically to `%LOCALAPPDATA%\Koko\state.txt` on the local PC.
+    pub fn save(&self) {
+        if cfg!(test) {
+            return;
+        }
+        let Some(path) = koko_data_path("state.txt") else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let out = self.to_storage_string();
+        let tmp_path = path.with_extension("txt.tmp");
+        if fs::write(&tmp_path, &out).is_ok() {
+            if fs::rename(&tmp_path, &path).is_err() {
+                let _ = fs::write(&path, out);
+                let _ = fs::remove_file(&tmp_path);
+            }
+        } else {
+            let _ = fs::write(path, out);
+        }
     }
 }
 
 fn b01(val: bool) -> &'static str {
     if val { "1" } else { "0" }
+}
+
+/// Converts `(year, month, day)` to days since `1970-01-01` (Howard Hinnant's civil algorithm).
+pub fn ymd_to_days(year: i32, month: u8, day: u8) -> i32 {
+    let y = year - i32::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = i32::from(month);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i32::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Parses `"YYYY-MM-DD"` into days since `1970-01-01`.
+pub fn parse_ymd_days(date: &str) -> Option<i32> {
+    let mut parts = date.split('-');
+    let y: i32 = parts.next()?.parse().ok()?;
+    let m: u8 = parts.next()?.parse().ok()?;
+    let d: u8 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    Some(ymd_to_days(y, m, d))
 }
 
 fn default_fav_apps() -> Vec<AppShortcut> {
@@ -447,5 +804,25 @@ mod tests {
         assert!(!esc.contains('\t'));
         assert!(!esc.contains('\n'));
         assert_eq!(unescape_field(&esc), "Buy milk\t& eggs\n\\check");
+    }
+
+    #[test]
+    fn roundtrips_store_serialization() {
+        let mut store = KokoStore::default();
+        store.user_name = Some("Ankit".to_string());
+        store.clipboard_capture_enabled = false;
+        store.recent_capture_enabled = true;
+        store.shelf_paths = vec!["C:\\Docs\\notes.txt".to_string()];
+        store.recent_apps = vec![AppShortcut {
+            name: "Code".to_string(),
+            path: "C:\\Tools\\Code.exe".to_string(),
+        }];
+        let serialized = store.to_storage_string();
+        let parsed = KokoStore::from_storage_str(&serialized);
+        assert_eq!(parsed.user_name.as_deref(), Some("Ankit"));
+        assert!(!parsed.clipboard_capture_enabled);
+        assert!(parsed.recent_capture_enabled);
+        assert_eq!(parsed.shelf_paths, store.shelf_paths);
+        assert_eq!(parsed.recent_apps, store.recent_apps);
     }
 }

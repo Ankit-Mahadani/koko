@@ -1,4 +1,4 @@
-//! Island layout views, 10-tab geometry, dynamic stats sizing, and hit-testing.
+//! Island layout views, 6-tab single-row bar + sub-views, dynamic stats sizing, and hit-testing.
 
 /// Display mode of the Dynamic Island pill.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -7,56 +7,152 @@ pub enum IslandMode {
     Expanded,
 }
 
-/// Active tab inside the expanded Dynamic Island.
+/// Top-level tab inside the expanded Dynamic Island (single clean row of 6 tabs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IslandTab {
     Home = 0,
-    Stats = 1,
-    Weather = 2,
+    System = 1,
+    Focus = 2,
     Ai = 3,
-    Notif = 4,
-    Clip = 5,
-    Focus = 6,
-    Todo = 7,
-    Calendar = 8,
-    Apps = 9,
+    Dock = 4,
+    Dev = 5,
 }
 
 impl IslandTab {
-    pub const ALL: [IslandTab; 10] = [
+    pub const ALL: [IslandTab; 6] = [
         IslandTab::Home,
-        IslandTab::Stats,
-        IslandTab::Weather,
-        IslandTab::Ai,
-        IslandTab::Notif,
-        IslandTab::Clip,
+        IslandTab::System,
         IslandTab::Focus,
-        IslandTab::Todo,
-        IslandTab::Calendar,
-        IslandTab::Apps,
+        IslandTab::Ai,
+        IslandTab::Dock,
+        IslandTab::Dev,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
             IslandTab::Home => "Home",
-            IslandTab::Stats => "Stats",
-            IslandTab::Weather => "Weather",
-            IslandTab::Ai => "AI",
-            IslandTab::Notif => "Notif",
-            IslandTab::Clip => "Clip",
+            IslandTab::System => "System",
             IslandTab::Focus => "Focus",
-            IslandTab::Todo => "To-Do",
-            IslandTab::Calendar => "Cal",
-            IslandTab::Apps => "Apps",
+            IslandTab::Ai => "AI",
+            IslandTab::Dock => "Dock",
+            IslandTab::Dev => "Dev",
         }
     }
 }
 
-/// Sub-view inside the AI & Screen Time tab.
+/// Sub-view inside `System` tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemSubView {
+    Stats = 0,
+    Weather = 1,
+    Notif = 2,
+}
+
+impl SystemSubView {
+    pub const ALL: [SystemSubView; 3] = [
+        SystemSubView::Stats,
+        SystemSubView::Weather,
+        SystemSubView::Notif,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SystemSubView::Stats => "Stats",
+            SystemSubView::Weather => "Weather",
+            SystemSubView::Notif => "Notif",
+        }
+    }
+}
+
+/// Sub-view inside `Focus` tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusSubView {
+    Timer = 0,
+    Todo = 1,
+    Calendar = 2,
+}
+
+impl FocusSubView {
+    pub const ALL: [FocusSubView; 3] = [
+        FocusSubView::Timer,
+        FocusSubView::Todo,
+        FocusSubView::Calendar,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FocusSubView::Timer => "Timer",
+            FocusSubView::Todo => "To-Do",
+            FocusSubView::Calendar => "Calendar",
+        }
+    }
+}
+
+/// Sub-view inside the `AI` tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AiSubView {
     AiUsage,
     ScreenTime,
+}
+
+/// Sub-view inside `Dock` tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DockSubView {
+    Apps = 0,
+    Shelf = 1,
+    Clip = 2,
+}
+
+impl DockSubView {
+    pub const ALL: [DockSubView; 3] = [
+        DockSubView::Apps,
+        DockSubView::Shelf,
+        DockSubView::Clip,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DockSubView::Apps => "Apps",
+            DockSubView::Shelf => "File Shelf",
+            DockSubView::Clip => "Clipboard",
+        }
+    }
+}
+
+/// Time window filter for Screen Time breakdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenTimeRange {
+    Today,
+    Week,
+    Month,
+    Overall,
+}
+
+impl ScreenTimeRange {
+    pub const ALL: [ScreenTimeRange; 4] = [
+        ScreenTimeRange::Today,
+        ScreenTimeRange::Week,
+        ScreenTimeRange::Month,
+        ScreenTimeRange::Overall,
+    ];
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            ScreenTimeRange::Today => "Today",
+            ScreenTimeRange::Week => "1W",
+            ScreenTimeRange::Month => "1M",
+            ScreenTimeRange::Overall => "All",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            ScreenTimeRange::Today => "Today",
+            ScreenTimeRange::Week => "Last 7 Days",
+            ScreenTimeRange::Month => "Last 30 Days",
+            ScreenTimeRange::Overall => "Overall",
+        }
+    }
 }
 
 /// Interactive region under a cursor coordinate in DIPs.
@@ -70,13 +166,25 @@ pub enum HitZone {
     ReorientButton,
     CollapseButton,
     Tab(IslandTab),
+    SubTab(usize),
     MediaPrev,
     MediaPlayPause,
     MediaNext,
-    HomeStyle(usize),
+    MediaMute,
+    AudioOutputCycle,
+    NameInput,
+    NameSave,
+    HomeStyleCycle,
+    HomeSkinCycle,
+    HomeThemeCycle,
+    HomeTalkToggle,
+    HomeSoundToggle,
     HomeStartFocus,
     HomeBreathe,
+    HomeFeed,
+    HomeGameToggle,
     StatToggle(usize),
+    StatAlertsToggle,
     StatPillToggle,
     WeatherToggle,
     WeatherPillToggle,
@@ -85,6 +193,7 @@ pub enum HitZone {
     WeatherCityApply,
     AiViewToggle(AiSubView),
     AiBudget(usize),
+    ScreenRange(ScreenTimeRange),
     NotifPopupToggle,
     NotifClearAll,
     NotifDismiss(usize),
@@ -118,6 +227,18 @@ pub enum HitZone {
     AppPinLast,
     AppLaunch(usize),
     AppToggleFav(usize),
+    ShelfClearAll,
+    ShelfOpen(usize),
+    ShelfCopy(usize),
+    ShelfRemove(usize),
+    ShelfPrevPage,
+    ShelfNextPage,
+    DevRepoInput,
+    DevRepoApply,
+    DevRefresh,
+    DevOpenPort(usize),
+    UpdateNow,
+    UpdateOpenGitHub,
 }
 
 /// Simple DIP rectangle.
@@ -170,15 +291,16 @@ pub const EXPANDED_RADIUS_DIP: f32 = 26.0;
 pub const TODO_PRESETS: [&str; 4] = ["Deep work", "Hydrate", "Review PR", "Stretch"];
 pub const CAL_QUICK_NOTES: [&str; 3] = ["Meeting", "Deadline", "Break"];
 
-/// Computes collapsed pill width dynamically from the number of enabled metrics (`0..=5`).
+/// Computes collapsed pill width dynamically from the number of enabled metrics (`0..=6`).
 pub fn collapsed_metrics_width(enabled_count: usize) -> f32 {
     match enabled_count {
         0 => COLLAPSED_W_DIP,
-        1 => 152.0,
-        2 => 204.0,
-        3 => 260.0,
-        4 => 316.0,
-        _ => 372.0,
+        1 => 156.0,
+        2 => 208.0,
+        3 => 264.0,
+        4 => 320.0,
+        5 => 376.0,
+        _ => 436.0,
     }
 }
 
@@ -196,8 +318,10 @@ pub struct IslandLayout {
     pub lock_hit: DipRect,
     pub reorient_hit: DipRect,
     pub collapse_hit: DipRect,
-    pub tabs: [DipRect; 10],
+    pub tabs: [DipRect; 6],
+    pub sub_tabs: [DipRect; 3],
     pub body: DipRect,
+    pub sub_body: DipRect,
     pub collapsed_media_rect: DipRect,
     // Home tab
     pub home_text_rect: DipRect,
@@ -205,11 +329,25 @@ pub struct IslandLayout {
     pub prev_hit: DipRect,
     pub play_pause_hit: DipRect,
     pub next_hit: DipRect,
-    pub home_style_btns: [DipRect; 3],
+    pub media_mute_hit: DipRect,
+    pub audio_out_hit: DipRect,
+    pub name_input_rect: DipRect,
+    pub name_save_btn: DipRect,
+    pub update_primary_btn: DipRect,
+    pub update_secondary_btn: DipRect,
+    pub home_style_btn: DipRect,
+    pub home_skin_btn: DipRect,
+    pub home_theme_btn: DipRect,
+    pub home_talk_btn: DipRect,
+    pub home_sound_btn: DipRect,
     pub home_focus_btn: DipRect,
     pub home_breathe_btn: DipRect,
+    pub home_feed_btn: DipRect,
+    pub home_game_btn: DipRect,
+    pub game_arena: DipRect,
     // Stats tab
-    pub stat_toggles: [DipRect; 5],
+    pub stat_toggles: [DipRect; 6],
+    pub stat_alerts_toggle: DipRect,
     pub stat_pill_toggle: DipRect,
     pub stat_cards_area: DipRect,
     // Weather tab
@@ -222,6 +360,7 @@ pub struct IslandLayout {
     pub ai_view_ai: DipRect,
     pub ai_view_screen: DipRect,
     pub ai_budgets: [DipRect; 3],
+    pub screen_ranges: [DipRect; 4],
     pub ai_rows_area: DipRect,
     // Notif tab
     pub notif_popup_toggle: DipRect,
@@ -264,6 +403,18 @@ pub struct IslandLayout {
     pub app_pin_last: DipRect,
     pub app_tiles: [DipRect; 6],
     pub app_fav_btns: [DipRect; 6],
+    // Shelf tab
+    pub shelf_clear_all: DipRect,
+    pub shelf_rows: [DipRect; 4],
+    pub shelf_copies: [DipRect; 4],
+    pub shelf_removes: [DipRect; 4],
+    pub shelf_prev_page: DipRect,
+    pub shelf_next_page: DipRect,
+    // Dev tab
+    pub dev_repo_input: DipRect,
+    pub dev_repo_apply: DipRect,
+    pub dev_refresh: DipRect,
+    pub dev_ports: [DipRect; 6],
 }
 
 impl IslandLayout {
@@ -332,27 +483,42 @@ impl IslandLayout {
             right: 0.0,
             bottom: 0.0,
         };
-        let mut tabs = [dummy_rect; 10];
-        let tab_w = 63.0;
-        let tab_gap = 4.0;
+        let mut tabs = [dummy_rect; 6];
+        let tab_w = 52.0;
+        let tab_gap = 3.5;
         for (i, slot) in tabs.iter_mut().enumerate() {
-            let row = (i / 5) as f32;
-            let col = (i % 5) as f32;
-            let x0 = pill.left + 14.0 + col * (tab_w + tab_gap);
-            let y0 = pill.top + 10.0 + row * 24.0;
+            let x0 = pill.left + 14.0 + (i as f32) * (tab_w + tab_gap);
+            let y0 = pill.top + 10.0;
             *slot = DipRect {
                 left: x0,
                 top: y0,
                 right: x0 + tab_w,
-                bottom: y0 + 20.0,
+                bottom: y0 + 21.0,
             };
         }
 
         let body = DipRect {
             left: pill.left + 16.0,
-            top: pill.top + 64.0,
+            top: pill.top + 38.0,
             right: pill.right - 16.0,
             bottom: pill.bottom - 12.0,
+        };
+        let mut sub_tabs = [dummy_rect; 3];
+        let sub_w = (body.right - body.left - 12.0) / 3.0;
+        for (i, slot) in sub_tabs.iter_mut().enumerate() {
+            let x0 = body.left + (i as f32) * (sub_w + 6.0);
+            *slot = DipRect {
+                left: x0,
+                top: body.top,
+                right: x0 + sub_w,
+                bottom: body.top + 20.0,
+            };
+        }
+        let sub_body = DipRect {
+            left: body.left,
+            top: body.top + 26.0,
+            right: body.right,
+            bottom: body.bottom,
         };
 
         let collapsed_media_rect = DipRect {
@@ -365,15 +531,15 @@ impl IslandLayout {
         // Home tab
         let home_text_rect = DipRect {
             left: pill.left + 94.0,
-            top: body.top + 2.0,
+            top: body.top + 6.0,
             right: body.right,
             bottom: body.bottom,
         };
         let lyrics_rect = DipRect {
             left: home_text_rect.left,
-            top: body.top + 44.0,
+            top: body.top + 52.0,
             right: body.right,
-            bottom: body.top + 98.0,
+            bottom: body.bottom - 42.0,
         };
         let controls_top = body.bottom - 34.0;
         let controls_bottom = body.bottom - 6.0;
@@ -384,99 +550,181 @@ impl IslandLayout {
             bottom: controls_bottom,
         };
         let play_pause_hit = DipRect {
-            left: prev_hit.right + 8.0,
+            left: prev_hit.right + 6.0,
             top: controls_top,
-            right: prev_hit.right + 46.0,
+            right: prev_hit.right + 42.0,
             bottom: controls_bottom,
         };
         let next_hit = DipRect {
-            left: play_pause_hit.right + 8.0,
+            left: play_pause_hit.right + 6.0,
             top: controls_top,
-            right: play_pause_hit.right + 40.0,
+            right: play_pause_hit.right + 38.0,
             bottom: controls_bottom,
         };
-        let mut home_style_btns = [dummy_rect; 3];
-        let style_w = (body.right - home_text_rect.left - 10.0) / 3.0;
-        for (i, slot) in home_style_btns.iter_mut().enumerate() {
-            let x0 = home_text_rect.left + (i as f32) * (style_w + 5.0);
-            *slot = DipRect {
-                left: x0,
-                top: body.bottom - 62.0,
-                right: x0 + style_w,
-                bottom: body.bottom - 42.0,
-            };
-        }
+        let media_mute_hit = DipRect {
+            left: next_hit.right + 8.0,
+            top: controls_top,
+            right: next_hit.right + 72.0,
+            bottom: controls_bottom,
+        };
+        let audio_out_hit = DipRect {
+            left: media_mute_hit.right + 6.0,
+            top: controls_top,
+            right: body.right,
+            bottom: controls_bottom,
+        };
+        let name_input_rect = DipRect {
+            left: home_text_rect.left,
+            top: body.bottom - 66.0,
+            right: body.right - 68.0,
+            bottom: body.bottom - 40.0,
+        };
+        let name_save_btn = DipRect {
+            left: body.right - 62.0,
+            top: body.bottom - 66.0,
+            right: body.right,
+            bottom: body.bottom - 40.0,
+        };
+        let update_primary_btn = DipRect {
+            left: home_text_rect.left,
+            top: body.bottom - 46.0,
+            right: home_text_rect.left + 158.0,
+            bottom: body.bottom - 14.0,
+        };
+        let update_secondary_btn = DipRect {
+            left: update_primary_btn.right + 10.0,
+            top: body.bottom - 46.0,
+            right: body.right,
+            bottom: body.bottom - 14.0,
+        };
+        // Clean 5-chip customization bar above 4-chip action bar.
+        let chip5_w = (body.right - home_text_rect.left - 16.0) / 5.0;
+        let home_style_btn = DipRect {
+            left: home_text_rect.left,
+            top: body.bottom - 64.0,
+            right: home_text_rect.left + chip5_w,
+            bottom: body.bottom - 43.0,
+        };
+        let home_skin_btn = DipRect {
+            left: home_style_btn.right + 4.0,
+            top: body.bottom - 64.0,
+            right: home_style_btn.right + 4.0 + chip5_w,
+            bottom: body.bottom - 43.0,
+        };
+        let home_theme_btn = DipRect {
+            left: home_skin_btn.right + 4.0,
+            top: body.bottom - 64.0,
+            right: home_skin_btn.right + 4.0 + chip5_w,
+            bottom: body.bottom - 43.0,
+        };
+        let home_talk_btn = DipRect {
+            left: home_theme_btn.right + 4.0,
+            top: body.bottom - 64.0,
+            right: home_theme_btn.right + 4.0 + chip5_w,
+            bottom: body.bottom - 43.0,
+        };
+        let home_sound_btn = DipRect {
+            left: home_talk_btn.right + 4.0,
+            top: body.bottom - 64.0,
+            right: body.right,
+            bottom: body.bottom - 43.0,
+        };
+        let row3_w = (body.right - home_text_rect.left - 18.0) / 4.0;
         let home_focus_btn = DipRect {
             left: home_text_rect.left,
             top: body.bottom - 34.0,
-            right: home_text_rect.left + 124.0,
+            right: home_text_rect.left + row3_w,
             bottom: body.bottom - 6.0,
         };
         let home_breathe_btn = DipRect {
-            left: home_focus_btn.right + 8.0,
+            left: home_focus_btn.right + 6.0,
             top: body.bottom - 34.0,
-            right: home_focus_btn.right + 114.0,
+            right: home_focus_btn.right + 6.0 + row3_w,
             bottom: body.bottom - 6.0,
         };
-
-        // Stats tab
-        let mut stat_toggles = [dummy_rect; 5];
-        let chip_w = 52.0;
-        for (i, slot) in stat_toggles.iter_mut().enumerate() {
-            let x0 = body.left + (i as f32) * (chip_w + 5.0);
-            *slot = DipRect {
-                left: x0,
-                top: body.top,
-                right: x0 + chip_w,
-                bottom: body.top + 22.0,
-            };
-        }
-        let stat_pill_toggle = DipRect {
-            left: body.right - 92.0,
-            top: body.top,
-            right: body.right,
-            bottom: body.top + 22.0,
+        let home_feed_btn = DipRect {
+            left: home_breathe_btn.right + 6.0,
+            top: body.bottom - 34.0,
+            right: home_breathe_btn.right + 6.0 + row3_w,
+            bottom: body.bottom - 6.0,
         };
-        let stat_cards_area = DipRect {
-            left: body.left,
+        let home_game_btn = DipRect {
+            left: home_feed_btn.right + 6.0,
+            top: body.bottom - 34.0,
+            right: body.right,
+            bottom: body.bottom - 6.0,
+        };
+        let game_arena = DipRect {
+            left: home_text_rect.left,
             top: body.top + 30.0,
             right: body.right,
-            bottom: body.bottom,
+            bottom: body.bottom - 40.0,
         };
 
-        // Weather tab
+        // Stats (under System)
+        let mut stat_toggles = [dummy_rect; 6];
+        let chip_w = 43.0;
+        for (i, slot) in stat_toggles.iter_mut().enumerate() {
+            let x0 = sub_body.left + (i as f32) * (chip_w + 3.0);
+            *slot = DipRect {
+                left: x0,
+                top: sub_body.top,
+                right: x0 + chip_w,
+                bottom: sub_body.top + 22.0,
+            };
+        }
+        let stat_alerts_toggle = DipRect {
+            left: sub_body.left + 279.0,
+            top: sub_body.top,
+            right: sub_body.left + 344.0,
+            bottom: sub_body.top + 22.0,
+        };
+        let stat_pill_toggle = DipRect {
+            left: sub_body.right - 74.0,
+            top: sub_body.top,
+            right: sub_body.right,
+            bottom: sub_body.top + 22.0,
+        };
+        let stat_cards_area = DipRect {
+            left: sub_body.left,
+            top: sub_body.top + 28.0,
+            right: sub_body.right,
+            bottom: sub_body.bottom,
+        };
+
+        // Weather (under System)
         let weather_toggle = DipRect {
-            left: body.left,
-            top: body.top,
-            right: body.left + 84.0,
-            bottom: body.top + 22.0,
+            left: sub_body.left,
+            top: sub_body.top,
+            right: sub_body.left + 84.0,
+            bottom: sub_body.top + 22.0,
         };
         let weather_pill_toggle = DipRect {
             left: weather_toggle.right + 6.0,
-            top: body.top,
+            top: sub_body.top,
             right: weather_toggle.right + 96.0,
-            bottom: body.top + 22.0,
+            bottom: sub_body.top + 22.0,
         };
         let weather_refresh = DipRect {
-            left: body.right - 68.0,
-            top: body.top,
-            right: body.right,
-            bottom: body.top + 22.0,
+            left: sub_body.right - 68.0,
+            top: sub_body.top,
+            right: sub_body.right,
+            bottom: sub_body.top + 22.0,
         };
         let weather_city_input = DipRect {
-            left: body.left,
-            top: body.bottom - 26.0,
-            right: body.right - 68.0,
-            bottom: body.bottom,
+            left: sub_body.left,
+            top: sub_body.bottom - 26.0,
+            right: sub_body.right - 68.0,
+            bottom: sub_body.bottom,
         };
         let weather_city_apply = DipRect {
-            left: body.right - 62.0,
-            top: body.bottom - 26.0,
-            right: body.right,
-            bottom: body.bottom,
+            left: sub_body.right - 62.0,
+            top: sub_body.bottom - 26.0,
+            right: sub_body.right,
+            bottom: sub_body.bottom,
         };
 
-        // AI & Screen Time tab
+        // AI & Screen Time tab (uses full `body` top!)
         let ai_view_ai = DipRect {
             left: body.left,
             top: body.top,
@@ -499,6 +747,19 @@ impl IslandLayout {
                 bottom: body.top + 22.0,
             };
         }
+        let mut screen_ranges = [dummy_rect; 4];
+        const RANGE_W: [f32; 4] = [48.0, 34.0, 34.0, 34.0];
+        let mut rx = body.right - 162.0;
+        for (i, slot) in screen_ranges.iter_mut().enumerate() {
+            let w = RANGE_W[i];
+            *slot = DipRect {
+                left: rx,
+                top: body.top,
+                right: rx + w,
+                bottom: body.top + 22.0,
+            };
+            rx += w + 4.0;
+        }
         let ai_rows_area = DipRect {
             left: body.left,
             top: body.top + 28.0,
@@ -506,258 +767,258 @@ impl IslandLayout {
             bottom: body.bottom,
         };
 
-        // Notif tab
+        // Notif (under System)
         let notif_popup_toggle = DipRect {
-            left: body.left,
-            top: body.top,
-            right: body.left + 124.0,
-            bottom: body.top + 22.0,
+            left: sub_body.left,
+            top: sub_body.top,
+            right: sub_body.left + 124.0,
+            bottom: sub_body.top + 22.0,
         };
         let notif_clear_all = DipRect {
-            left: body.right - 76.0,
-            top: body.top,
-            right: body.right,
-            bottom: body.top + 22.0,
+            left: sub_body.right - 76.0,
+            top: sub_body.top,
+            right: sub_body.right,
+            bottom: sub_body.top + 22.0,
         };
         let mut notif_rows = [dummy_rect; 4];
         let mut notif_dismisses = [dummy_rect; 4];
         for i in 0..4 {
-            let y0 = body.top + 28.0 + (i as f32) * 35.0;
+            let y0 = sub_body.top + 28.0 + (i as f32) * 32.0;
             notif_rows[i] = DipRect {
-                left: body.left,
+                left: sub_body.left,
                 top: y0,
-                right: body.right,
-                bottom: y0 + 31.0,
+                right: sub_body.right,
+                bottom: y0 + 28.0,
             };
             notif_dismisses[i] = DipRect {
-                left: body.right - 24.0,
-                top: y0 + 4.0,
-                right: body.right - 4.0,
-                bottom: y0 + 27.0,
+                left: sub_body.right - 24.0,
+                top: y0 + 3.0,
+                right: sub_body.right - 4.0,
+                bottom: y0 + 25.0,
             };
         }
 
-        // Clip tab
+        // Clip (under Dock)
         let clip_capture_toggle = DipRect {
-            left: body.left,
-            top: body.top,
-            right: body.left + 114.0,
-            bottom: body.top + 22.0,
+            left: sub_body.left,
+            top: sub_body.top,
+            right: sub_body.left + 114.0,
+            bottom: sub_body.top + 22.0,
         };
         let clip_clear_all = DipRect {
-            left: body.right - 68.0,
-            top: body.top,
-            right: body.right,
-            bottom: body.top + 22.0,
+            left: sub_body.right - 68.0,
+            top: sub_body.top,
+            right: sub_body.right,
+            bottom: sub_body.top + 22.0,
         };
         let mut clip_rows = [dummy_rect; 4];
         for i in 0..4 {
-            let y0 = body.top + 28.0 + (i as f32) * 29.0;
+            let y0 = sub_body.top + 26.0 + (i as f32) * 28.0;
             clip_rows[i] = DipRect {
-                left: body.left,
+                left: sub_body.left,
                 top: y0,
-                right: body.right,
-                bottom: y0 + 26.0,
+                right: sub_body.right,
+                bottom: y0 + 25.0,
             };
         }
         let clip_prev_page = DipRect {
-            left: body.left,
-            top: body.bottom - 18.0,
-            right: body.left + 44.0,
-            bottom: body.bottom,
+            left: sub_body.left,
+            top: sub_body.bottom - 18.0,
+            right: sub_body.left + 44.0,
+            bottom: sub_body.bottom,
         };
         let clip_next_page = DipRect {
-            left: body.left + 48.0,
-            top: body.bottom - 18.0,
-            right: body.left + 92.0,
-            bottom: body.bottom,
+            left: sub_body.left + 48.0,
+            top: sub_body.bottom - 18.0,
+            right: sub_body.left + 92.0,
+            bottom: sub_body.bottom,
         };
 
-        // Focus tab
+        // Focus Timer (under Focus)
         let mut focus_presets = [dummy_rect; 3];
         for (i, slot) in focus_presets.iter_mut().enumerate() {
             let x0 = home_text_rect.left + (i as f32) * 52.0;
             *slot = DipRect {
                 left: x0,
-                top: body.top + 58.0,
+                top: sub_body.top + 56.0,
                 right: x0 + 46.0,
-                bottom: body.top + 80.0,
+                bottom: sub_body.top + 78.0,
             };
         }
         let focus_minus = DipRect {
             left: home_text_rect.left + 162.0,
-            top: body.top + 58.0,
+            top: sub_body.top + 56.0,
             right: home_text_rect.left + 190.0,
-            bottom: body.top + 80.0,
+            bottom: sub_body.top + 78.0,
         };
         let focus_plus = DipRect {
             left: focus_minus.right + 6.0,
-            top: body.top + 58.0,
+            top: sub_body.top + 56.0,
             right: focus_minus.right + 34.0,
-            bottom: body.top + 80.0,
+            bottom: sub_body.top + 78.0,
         };
         let focus_toggle = DipRect {
             left: home_text_rect.left,
-            top: body.bottom - 34.0,
+            top: sub_body.bottom - 32.0,
             right: home_text_rect.left + 92.0,
-            bottom: body.bottom - 6.0,
+            bottom: sub_body.bottom - 4.0,
         };
         let focus_reset = DipRect {
             left: focus_toggle.right + 8.0,
-            top: body.bottom - 34.0,
+            top: sub_body.bottom - 32.0,
             right: focus_toggle.right + 76.0,
-            bottom: body.bottom - 6.0,
+            bottom: sub_body.bottom - 4.0,
         };
         let breathe_toggle = DipRect {
             left: focus_reset.right + 8.0,
-            top: body.bottom - 34.0,
-            right: body.right,
-            bottom: body.bottom - 6.0,
+            top: sub_body.bottom - 32.0,
+            right: sub_body.right,
+            bottom: sub_body.bottom - 4.0,
         };
 
-        // To-Do tab
+        // To-Do (under Focus)
         let todo_input = DipRect {
-            left: body.left,
-            top: body.top,
-            right: body.right - 56.0,
-            bottom: body.top + 26.0,
+            left: sub_body.left,
+            top: sub_body.top,
+            right: sub_body.right - 56.0,
+            bottom: sub_body.top + 24.0,
         };
         let todo_add_btn = DipRect {
-            left: body.right - 50.0,
-            top: body.top,
-            right: body.right,
-            bottom: body.top + 26.0,
+            left: sub_body.right - 50.0,
+            top: sub_body.top,
+            right: sub_body.right,
+            bottom: sub_body.top + 24.0,
         };
         let mut todo_presets = [dummy_rect; 4];
-        let preset_w = (body.right - body.left - 18.0) / 4.0;
+        let preset_w = (sub_body.right - sub_body.left - 18.0) / 4.0;
         for (i, slot) in todo_presets.iter_mut().enumerate() {
-            let x0 = body.left + (i as f32) * (preset_w + 6.0);
+            let x0 = sub_body.left + (i as f32) * (preset_w + 6.0);
             *slot = DipRect {
                 left: x0,
-                top: body.top + 32.0,
+                top: sub_body.top + 29.0,
                 right: x0 + preset_w,
-                bottom: body.top + 52.0,
+                bottom: sub_body.top + 48.0,
             };
         }
         let mut todo_rows = [dummy_rect; 4];
         let mut todo_checks = [dummy_rect; 4];
         let mut todo_deletes = [dummy_rect; 4];
         for i in 0..4 {
-            let y0 = body.top + 58.0 + (i as f32) * 22.0;
+            let y0 = sub_body.top + 54.0 + (i as f32) * 21.0;
             todo_rows[i] = DipRect {
-                left: body.left,
+                left: sub_body.left,
                 top: y0,
-                right: body.right,
-                bottom: y0 + 20.0,
+                right: sub_body.right,
+                bottom: y0 + 19.0,
             };
             todo_checks[i] = DipRect {
-                left: body.left,
+                left: sub_body.left,
                 top: y0,
-                right: body.right - 24.0,
-                bottom: y0 + 20.0,
+                right: sub_body.right - 24.0,
+                bottom: y0 + 19.0,
             };
             todo_deletes[i] = DipRect {
-                left: body.right - 22.0,
+                left: sub_body.right - 22.0,
                 top: y0,
-                right: body.right,
-                bottom: y0 + 20.0,
+                right: sub_body.right,
+                bottom: y0 + 19.0,
             };
         }
         let todo_prev_page = DipRect {
-            left: body.left,
-            top: body.bottom - 18.0,
-            right: body.left + 44.0,
-            bottom: body.bottom,
+            left: sub_body.left,
+            top: sub_body.bottom - 18.0,
+            right: sub_body.left + 44.0,
+            bottom: sub_body.bottom,
         };
         let todo_next_page = DipRect {
-            left: body.left + 48.0,
-            top: body.bottom - 18.0,
-            right: body.left + 92.0,
-            bottom: body.bottom,
+            left: sub_body.left + 48.0,
+            top: sub_body.bottom - 18.0,
+            right: sub_body.left + 92.0,
+            bottom: sub_body.bottom,
         };
         let todo_clear_done = DipRect {
-            left: body.right - 84.0,
-            top: body.bottom - 18.0,
-            right: body.right,
-            bottom: body.bottom,
+            left: sub_body.right - 84.0,
+            top: sub_body.bottom - 18.0,
+            right: sub_body.right,
+            bottom: sub_body.bottom,
         };
 
-        // Calendar tab
+        // Calendar (under Focus)
         let cal_prev_month = DipRect {
-            left: body.left,
-            top: body.top,
-            right: body.left + 22.0,
-            bottom: body.top + 20.0,
+            left: sub_body.left,
+            top: sub_body.top,
+            right: sub_body.left + 22.0,
+            bottom: sub_body.top + 20.0,
         };
         let cal_next_month = DipRect {
-            left: body.left + 162.0,
-            top: body.top,
-            right: body.left + 184.0,
-            bottom: body.top + 20.0,
+            left: sub_body.left + 162.0,
+            top: sub_body.top,
+            right: sub_body.left + 184.0,
+            bottom: sub_body.top + 20.0,
         };
         let cal_grid = DipRect {
-            left: body.left,
-            top: body.top + 38.0,
-            right: body.left + 186.0,
-            bottom: body.bottom,
+            left: sub_body.left,
+            top: sub_body.top + 36.0,
+            right: sub_body.left + 186.0,
+            bottom: sub_body.bottom,
         };
-        let cal_right_x = body.left + 198.0;
+        let cal_right_x = sub_body.left + 198.0;
         let cal_note_input = DipRect {
             left: cal_right_x,
-            top: body.bottom - 48.0,
-            right: body.right - 44.0,
-            bottom: body.bottom - 24.0,
+            top: sub_body.bottom - 46.0,
+            right: sub_body.right - 44.0,
+            bottom: sub_body.bottom - 23.0,
         };
         let cal_note_add = DipRect {
-            left: body.right - 40.0,
-            top: body.bottom - 48.0,
-            right: body.right,
-            bottom: body.bottom - 24.0,
+            left: sub_body.right - 40.0,
+            top: sub_body.bottom - 46.0,
+            right: sub_body.right,
+            bottom: sub_body.bottom - 23.0,
         };
         let mut cal_note_deletes = [dummy_rect; 2];
         for (i, slot) in cal_note_deletes.iter_mut().enumerate() {
-            let y0 = body.top + 34.0 + (i as f32) * 20.0;
+            let y0 = sub_body.top + 32.0 + (i as f32) * 19.0;
             *slot = DipRect {
-                left: body.right - 20.0,
+                left: sub_body.right - 20.0,
                 top: y0,
-                right: body.right,
-                bottom: y0 + 18.0,
+                right: sub_body.right,
+                bottom: y0 + 17.0,
             };
         }
         let mut cal_quick_notes = [dummy_rect; 3];
-        let qn_w = (body.right - cal_right_x - 8.0) / 3.0;
+        let qn_w = (sub_body.right - cal_right_x - 8.0) / 3.0;
         for (i, slot) in cal_quick_notes.iter_mut().enumerate() {
             let x0 = cal_right_x + (i as f32) * (qn_w + 4.0);
             *slot = DipRect {
                 left: x0,
-                top: body.bottom - 18.0,
+                top: sub_body.bottom - 18.0,
                 right: x0 + qn_w,
-                bottom: body.bottom,
+                bottom: sub_body.bottom,
             };
         }
 
-        // Apps tab
+        // Apps (under Dock)
         let app_toggle_recent = DipRect {
-            left: body.left,
-            top: body.top,
-            right: body.left + 148.0,
-            bottom: body.top + 22.0,
+            left: sub_body.left,
+            top: sub_body.top,
+            right: sub_body.left + 148.0,
+            bottom: sub_body.top + 22.0,
         };
         let app_pin_last = DipRect {
-            left: body.right - 110.0,
-            top: body.top,
-            right: body.right,
-            bottom: body.top + 22.0,
+            left: sub_body.right - 110.0,
+            top: sub_body.top,
+            right: sub_body.right,
+            bottom: sub_body.top + 22.0,
         };
         let mut app_tiles = [dummy_rect; 6];
         let mut app_fav_btns = [dummy_rect; 6];
-        let tile_w = (body.right - body.left - 8.0) / 2.0;
-        let tile_h = 40.0;
+        let tile_w = (sub_body.right - sub_body.left - 8.0) / 2.0;
+        let tile_h = 37.0;
         for i in 0..6 {
             let col = (i % 2) as f32;
             let row = (i / 2) as f32;
-            let x0 = body.left + col * (tile_w + 8.0);
-            let y0 = body.top + 30.0 + row * (tile_h + 6.0);
+            let x0 = sub_body.left + col * (tile_w + 8.0);
+            let y0 = sub_body.top + 27.0 + row * (tile_h + 5.0);
             app_tiles[i] = DipRect {
                 left: x0,
                 top: y0,
@@ -769,6 +1030,85 @@ impl IslandLayout {
                 top: y0,
                 right: x0 + tile_w,
                 bottom: y0 + tile_h,
+            };
+        }
+
+        // Shelf (under Dock)
+        let shelf_clear_all = DipRect {
+            left: sub_body.right - 68.0,
+            top: sub_body.top,
+            right: sub_body.right,
+            bottom: sub_body.top + 22.0,
+        };
+        let mut shelf_rows = [dummy_rect; 4];
+        let mut shelf_copies = [dummy_rect; 4];
+        let mut shelf_removes = [dummy_rect; 4];
+        for i in 0..4 {
+            let y0 = sub_body.top + 26.0 + (i as f32) * 28.0;
+            shelf_rows[i] = DipRect {
+                left: sub_body.left,
+                top: y0,
+                right: sub_body.right - 66.0,
+                bottom: y0 + 25.0,
+            };
+            shelf_copies[i] = DipRect {
+                left: sub_body.right - 62.0,
+                top: y0,
+                right: sub_body.right - 26.0,
+                bottom: y0 + 25.0,
+            };
+            shelf_removes[i] = DipRect {
+                left: sub_body.right - 22.0,
+                top: y0,
+                right: sub_body.right,
+                bottom: y0 + 25.0,
+            };
+        }
+        let shelf_prev_page = DipRect {
+            left: sub_body.left,
+            top: sub_body.bottom - 18.0,
+            right: sub_body.left + 44.0,
+            bottom: sub_body.bottom,
+        };
+        let shelf_next_page = DipRect {
+            left: sub_body.left + 48.0,
+            top: sub_body.bottom - 18.0,
+            right: sub_body.left + 92.0,
+            bottom: sub_body.bottom,
+        };
+
+        // Dev tab (uses full `body` top!)
+        let dev_repo_input = DipRect {
+            left: body.left,
+            top: body.top,
+            right: body.right - 122.0,
+            bottom: body.top + 22.0,
+        };
+        let dev_repo_apply = DipRect {
+            left: body.right - 116.0,
+            top: body.top,
+            right: body.right - 66.0,
+            bottom: body.top + 22.0,
+        };
+        let dev_refresh = DipRect {
+            left: body.right - 60.0,
+            top: body.top,
+            right: body.right,
+            bottom: body.top + 22.0,
+        };
+        let mut dev_ports = [dummy_rect; 6];
+        let port_w = (body.right - body.left - 12.0) / 3.0;
+        let port_h = 30.0;
+        for i in 0..6 {
+            let col = (i % 3) as f32;
+            let row = (i / 3) as f32;
+            let x0 = body.left + col * (port_w + 6.0);
+            let y0 = body.top + 106.0 + row * (port_h + 6.0);
+            dev_ports[i] = DipRect {
+                left: x0,
+                top: y0,
+                right: x0 + port_w,
+                bottom: y0 + port_h,
             };
         }
 
@@ -785,17 +1125,33 @@ impl IslandLayout {
             reorient_hit,
             collapse_hit,
             tabs,
+            sub_tabs,
             body,
+            sub_body,
             collapsed_media_rect,
             home_text_rect,
             lyrics_rect,
             prev_hit,
             play_pause_hit,
             next_hit,
-            home_style_btns,
+            media_mute_hit,
+            audio_out_hit,
+            name_input_rect,
+            name_save_btn,
+            update_primary_btn,
+            update_secondary_btn,
+            home_style_btn,
+            home_skin_btn,
+            home_theme_btn,
+            home_talk_btn,
+            home_sound_btn,
             home_focus_btn,
             home_breathe_btn,
+            home_feed_btn,
+            home_game_btn,
+            game_arena,
             stat_toggles,
+            stat_alerts_toggle,
             stat_pill_toggle,
             stat_cards_area,
             weather_toggle,
@@ -806,6 +1162,7 @@ impl IslandLayout {
             ai_view_ai,
             ai_view_screen,
             ai_budgets,
+            screen_ranges,
             ai_rows_area,
             notif_popup_toggle,
             notif_clear_all,
@@ -842,6 +1199,16 @@ impl IslandLayout {
             app_pin_last,
             app_tiles,
             app_fav_btns,
+            shelf_clear_all,
+            shelf_rows,
+            shelf_copies,
+            shelf_removes,
+            shelf_prev_page,
+            shelf_next_page,
+            dev_repo_input,
+            dev_repo_apply,
+            dev_refresh,
+            dev_ports,
         }
     }
 
@@ -868,6 +1235,18 @@ impl IslandLayout {
                 let col = (slot % 2) as f32;
                 let row = (slot / 2) as f32;
                 let cw = (total_w - gap) * 0.5;
+                let x0 = area.left + col * (cw + gap);
+                let y0 = area.top + row * (row_h + gap);
+                DipRect {
+                    left: x0,
+                    top: y0,
+                    right: x0 + cw,
+                    bottom: y0 + row_h,
+                }
+            } else if total >= 6 {
+                let col = (slot % 3) as f32;
+                let row = (slot / 3) as f32;
+                let cw = (total_w - gap * 2.0) / 3.0;
                 let x0 = area.left + col * (cw + gap);
                 let y0 = area.top + row * (row_h + gap);
                 DipRect {
@@ -914,17 +1293,34 @@ impl IslandLayout {
         }
     }
 
-    /// Hit-tests a canvas DIP coordinate against the active mode and tab.
+    /// Hit-tests a canvas DIP coordinate against the active mode, tab, and sub-view.
+    #[allow(clippy::too_many_arguments)]
     pub fn hit_test(
         &self,
         mode: IslandMode,
         tab: IslandTab,
+        sys_sub_view: SystemSubView,
+        focus_sub_view: FocusSubView,
+        ai_sub_view: AiSubView,
+        dock_sub_view: DockSubView,
         has_media: bool,
+        onboarding: bool,
+        update_required: bool,
+        mini_game_active: bool,
         x: f32,
         y: f32,
     ) -> HitZone {
         if !self.pill.contains(x, y) {
             return HitZone::None;
+        }
+        if update_required {
+            if self.update_primary_btn.contains(x, y) {
+                return HitZone::UpdateNow;
+            }
+            if self.update_secondary_btn.contains(x, y) {
+                return HitZone::UpdateOpenGitHub;
+            }
+            return HitZone::Island;
         }
         if mode == IslandMode::Collapsed {
             return HitZone::Island;
@@ -947,10 +1343,31 @@ impl IslandLayout {
                 return HitZone::Tab(IslandTab::ALL[idx]);
             }
         }
+        if matches!(tab, IslandTab::System | IslandTab::Focus | IslandTab::Dock) {
+            for (idx, rect) in self.sub_tabs.iter().enumerate() {
+                if rect.contains(x, y) {
+                    return HitZone::SubTab(idx);
+                }
+            }
+        }
 
         match tab {
             IslandTab::Home => {
-                if has_media {
+                if onboarding {
+                    if self.name_input_rect.contains(x, y) {
+                        return HitZone::NameInput;
+                    }
+                    if self.name_save_btn.contains(x, y) {
+                        return HitZone::NameSave;
+                    }
+                } else if mini_game_active {
+                    if self.home_game_btn.contains(x, y) {
+                        return HitZone::HomeGameToggle;
+                    }
+                    if self.home_feed_btn.contains(x, y) {
+                        return HitZone::HomeFeed;
+                    }
+                } else if has_media {
                     if self.prev_hit.contains(x, y) {
                         return HitZone::MediaPrev;
                     }
@@ -960,11 +1377,27 @@ impl IslandLayout {
                     if self.next_hit.contains(x, y) {
                         return HitZone::MediaNext;
                     }
+                    if self.media_mute_hit.contains(x, y) {
+                        return HitZone::MediaMute;
+                    }
+                    if self.audio_out_hit.contains(x, y) {
+                        return HitZone::AudioOutputCycle;
+                    }
                 } else {
-                    for (i, r) in self.home_style_btns.iter().enumerate() {
-                        if r.contains(x, y) {
-                            return HitZone::HomeStyle(i);
-                        }
+                    if self.home_style_btn.contains(x, y) {
+                        return HitZone::HomeStyleCycle;
+                    }
+                    if self.home_skin_btn.contains(x, y) {
+                        return HitZone::HomeSkinCycle;
+                    }
+                    if self.home_theme_btn.contains(x, y) {
+                        return HitZone::HomeThemeCycle;
+                    }
+                    if self.home_talk_btn.contains(x, y) {
+                        return HitZone::HomeTalkToggle;
+                    }
+                    if self.home_sound_btn.contains(x, y) {
+                        return HitZone::HomeSoundToggle;
                     }
                     if self.home_focus_btn.contains(x, y) {
                         return HitZone::HomeStartFocus;
@@ -972,38 +1405,150 @@ impl IslandLayout {
                     if self.home_breathe_btn.contains(x, y) {
                         return HitZone::HomeBreathe;
                     }
+                    if self.home_feed_btn.contains(x, y) {
+                        return HitZone::HomeFeed;
+                    }
+                    if self.home_game_btn.contains(x, y) {
+                        return HitZone::HomeGameToggle;
+                    }
                 }
                 if self.pet_hit.contains(x, y) {
                     return HitZone::Pet;
                 }
             }
-            IslandTab::Stats => {
-                for (i, r) in self.stat_toggles.iter().enumerate() {
-                    if r.contains(x, y) {
-                        return HitZone::StatToggle(i);
+            IslandTab::System => match sys_sub_view {
+                SystemSubView::Stats => {
+                    for (i, r) in self.stat_toggles.iter().enumerate() {
+                        if r.contains(x, y) {
+                            return HitZone::StatToggle(i);
+                        }
+                    }
+                    if self.stat_alerts_toggle.contains(x, y) {
+                        return HitZone::StatAlertsToggle;
+                    }
+                    if self.stat_pill_toggle.contains(x, y) {
+                        return HitZone::StatPillToggle;
                     }
                 }
-                if self.stat_pill_toggle.contains(x, y) {
-                    return HitZone::StatPillToggle;
+                SystemSubView::Weather => {
+                    if self.weather_toggle.contains(x, y) {
+                        return HitZone::WeatherToggle;
+                    }
+                    if self.weather_pill_toggle.contains(x, y) {
+                        return HitZone::WeatherPillToggle;
+                    }
+                    if self.weather_refresh.contains(x, y) {
+                        return HitZone::WeatherRefresh;
+                    }
+                    if self.weather_city_input.contains(x, y) {
+                        return HitZone::WeatherCityInput;
+                    }
+                    if self.weather_city_apply.contains(x, y) {
+                        return HitZone::WeatherCityApply;
+                    }
                 }
-            }
-            IslandTab::Weather => {
-                if self.weather_toggle.contains(x, y) {
-                    return HitZone::WeatherToggle;
+                SystemSubView::Notif => {
+                    if self.notif_popup_toggle.contains(x, y) {
+                        return HitZone::NotifPopupToggle;
+                    }
+                    if self.notif_clear_all.contains(x, y) {
+                        return HitZone::NotifClearAll;
+                    }
+                    for (i, r) in self.notif_dismisses.iter().enumerate() {
+                        if r.contains(x, y) {
+                            return HitZone::NotifDismiss(i);
+                        }
+                    }
                 }
-                if self.weather_pill_toggle.contains(x, y) {
-                    return HitZone::WeatherPillToggle;
+            },
+            IslandTab::Focus => match focus_sub_view {
+                FocusSubView::Timer => {
+                    for (i, r) in self.focus_presets.iter().enumerate() {
+                        if r.contains(x, y) {
+                            return HitZone::FocusPreset(i);
+                        }
+                    }
+                    if self.focus_minus.contains(x, y) {
+                        return HitZone::FocusMinus;
+                    }
+                    if self.focus_plus.contains(x, y) {
+                        return HitZone::FocusPlus;
+                    }
+                    if self.focus_toggle.contains(x, y) {
+                        return HitZone::FocusToggle;
+                    }
+                    if self.focus_reset.contains(x, y) {
+                        return HitZone::FocusReset;
+                    }
+                    if self.breathe_toggle.contains(x, y) {
+                        return HitZone::BreatheToggle;
+                    }
+                    if self.pet_hit.contains(x, y) {
+                        return HitZone::Pet;
+                    }
                 }
-                if self.weather_refresh.contains(x, y) {
-                    return HitZone::WeatherRefresh;
+                FocusSubView::Todo => {
+                    if self.todo_input.contains(x, y) {
+                        return HitZone::TodoInput;
+                    }
+                    if self.todo_add_btn.contains(x, y) {
+                        return HitZone::TodoAddBtn;
+                    }
+                    for (i, r) in self.todo_presets.iter().enumerate() {
+                        if r.contains(x, y) {
+                            return HitZone::TodoPreset(i);
+                        }
+                    }
+                    for i in 0..4 {
+                        if self.todo_deletes[i].contains(x, y) {
+                            return HitZone::TodoDelete(i);
+                        }
+                        if self.todo_checks[i].contains(x, y) {
+                            return HitZone::TodoToggle(i);
+                        }
+                    }
+                    if self.todo_prev_page.contains(x, y) {
+                        return HitZone::TodoPrevPage;
+                    }
+                    if self.todo_next_page.contains(x, y) {
+                        return HitZone::TodoNextPage;
+                    }
+                    if self.todo_clear_done.contains(x, y) {
+                        return HitZone::TodoClearDone;
+                    }
                 }
-                if self.weather_city_input.contains(x, y) {
-                    return HitZone::WeatherCityInput;
+                FocusSubView::Calendar => {
+                    if self.cal_prev_month.contains(x, y) {
+                        return HitZone::CalPrevMonth;
+                    }
+                    if self.cal_next_month.contains(x, y) {
+                        return HitZone::CalNextMonth;
+                    }
+                    if self.cal_grid.contains(x, y) {
+                        for idx in 0..42 {
+                            if self.cal_cell(idx).contains(x, y) {
+                                return HitZone::CalDayCell(idx);
+                            }
+                        }
+                    }
+                    if self.cal_note_input.contains(x, y) {
+                        return HitZone::CalNoteInput;
+                    }
+                    if self.cal_note_add.contains(x, y) {
+                        return HitZone::CalNoteAddBtn;
+                    }
+                    for (i, r) in self.cal_note_deletes.iter().enumerate() {
+                        if r.contains(x, y) {
+                            return HitZone::CalNoteDelete(i);
+                        }
+                    }
+                    for (i, r) in self.cal_quick_notes.iter().enumerate() {
+                        if r.contains(x, y) {
+                            return HitZone::CalQuickNote(i);
+                        }
+                    }
                 }
-                if self.weather_city_apply.contains(x, y) {
-                    return HitZone::WeatherCityApply;
-                }
-            }
+            },
             IslandTab::Ai => {
                 if self.ai_view_ai.contains(x, y) {
                     return HitZone::AiViewToggle(AiSubView::AiUsage);
@@ -1011,143 +1556,95 @@ impl IslandLayout {
                 if self.ai_view_screen.contains(x, y) {
                     return HitZone::AiViewToggle(AiSubView::ScreenTime);
                 }
-                for (i, r) in self.ai_budgets.iter().enumerate() {
-                    if r.contains(x, y) {
-                        return HitZone::AiBudget(i);
+                match ai_sub_view {
+                    AiSubView::AiUsage => {
+                        for (i, r) in self.ai_budgets.iter().enumerate() {
+                            if r.contains(x, y) {
+                                return HitZone::AiBudget(i);
+                            }
+                        }
                     }
-                }
-            }
-            IslandTab::Notif => {
-                if self.notif_popup_toggle.contains(x, y) {
-                    return HitZone::NotifPopupToggle;
-                }
-                if self.notif_clear_all.contains(x, y) {
-                    return HitZone::NotifClearAll;
-                }
-                for (i, r) in self.notif_dismisses.iter().enumerate() {
-                    if r.contains(x, y) {
-                        return HitZone::NotifDismiss(i);
-                    }
-                }
-            }
-            IslandTab::Clip => {
-                if self.clip_capture_toggle.contains(x, y) {
-                    return HitZone::ClipCaptureToggle;
-                }
-                if self.clip_clear_all.contains(x, y) {
-                    return HitZone::ClipClearAll;
-                }
-                for (i, r) in self.clip_rows.iter().enumerate() {
-                    if r.contains(x, y) {
-                        return HitZone::ClipCopy(i);
-                    }
-                }
-                if self.clip_prev_page.contains(x, y) {
-                    return HitZone::ClipPrevPage;
-                }
-                if self.clip_next_page.contains(x, y) {
-                    return HitZone::ClipNextPage;
-                }
-            }
-            IslandTab::Focus => {
-                for (i, r) in self.focus_presets.iter().enumerate() {
-                    if r.contains(x, y) {
-                        return HitZone::FocusPreset(i);
-                    }
-                }
-                if self.focus_minus.contains(x, y) {
-                    return HitZone::FocusMinus;
-                }
-                if self.focus_plus.contains(x, y) {
-                    return HitZone::FocusPlus;
-                }
-                if self.focus_toggle.contains(x, y) {
-                    return HitZone::FocusToggle;
-                }
-                if self.focus_reset.contains(x, y) {
-                    return HitZone::FocusReset;
-                }
-                if self.breathe_toggle.contains(x, y) {
-                    return HitZone::BreatheToggle;
-                }
-                if self.pet_hit.contains(x, y) {
-                    return HitZone::Pet;
-                }
-            }
-            IslandTab::Todo => {
-                if self.todo_input.contains(x, y) {
-                    return HitZone::TodoInput;
-                }
-                if self.todo_add_btn.contains(x, y) {
-                    return HitZone::TodoAddBtn;
-                }
-                for (i, r) in self.todo_presets.iter().enumerate() {
-                    if r.contains(x, y) {
-                        return HitZone::TodoPreset(i);
-                    }
-                }
-                for i in 0..4 {
-                    if self.todo_deletes[i].contains(x, y) {
-                        return HitZone::TodoDelete(i);
-                    }
-                    if self.todo_checks[i].contains(x, y) {
-                        return HitZone::TodoToggle(i);
-                    }
-                }
-                if self.todo_prev_page.contains(x, y) {
-                    return HitZone::TodoPrevPage;
-                }
-                if self.todo_next_page.contains(x, y) {
-                    return HitZone::TodoNextPage;
-                }
-                if self.todo_clear_done.contains(x, y) {
-                    return HitZone::TodoClearDone;
-                }
-            }
-            IslandTab::Calendar => {
-                if self.cal_prev_month.contains(x, y) {
-                    return HitZone::CalPrevMonth;
-                }
-                if self.cal_next_month.contains(x, y) {
-                    return HitZone::CalNextMonth;
-                }
-                if self.cal_grid.contains(x, y) {
-                    for idx in 0..42 {
-                        if self.cal_cell(idx).contains(x, y) {
-                            return HitZone::CalDayCell(idx);
+                    AiSubView::ScreenTime => {
+                        for (i, r) in self.screen_ranges.iter().enumerate() {
+                            if r.contains(x, y) {
+                                return HitZone::ScreenRange(ScreenTimeRange::ALL[i]);
+                            }
                         }
                     }
                 }
-                if self.cal_note_input.contains(x, y) {
-                    return HitZone::CalNoteInput;
-                }
-                if self.cal_note_add.contains(x, y) {
-                    return HitZone::CalNoteAddBtn;
-                }
-                for (i, r) in self.cal_note_deletes.iter().enumerate() {
-                    if r.contains(x, y) {
-                        return HitZone::CalNoteDelete(i);
-                    }
-                }
-                for (i, r) in self.cal_quick_notes.iter().enumerate() {
-                    if r.contains(x, y) {
-                        return HitZone::CalQuickNote(i);
-                    }
-                }
             }
-            IslandTab::Apps => {
-                if self.app_toggle_recent.contains(x, y) {
-                    return HitZone::AppToggleRecent;
-                }
-                if self.app_pin_last.contains(x, y) {
-                    return HitZone::AppPinLast;
-                }
-                for i in 0..6 {
-                    if self.app_fav_btns[i].contains(x, y) {
-                        return HitZone::AppToggleFav(i);
+            IslandTab::Dock => match dock_sub_view {
+                DockSubView::Apps => {
+                    if self.app_toggle_recent.contains(x, y) {
+                        return HitZone::AppToggleRecent;
                     }
-                    if self.app_tiles[i].contains(x, y) {
-                        return HitZone::AppLaunch(i);
+                    if self.app_pin_last.contains(x, y) {
+                        return HitZone::AppPinLast;
+                    }
+                    for i in 0..6 {
+                        if self.app_fav_btns[i].contains(x, y) {
+                            return HitZone::AppToggleFav(i);
+                        }
+                        if self.app_tiles[i].contains(x, y) {
+                            return HitZone::AppLaunch(i);
+                        }
+                    }
+                }
+                DockSubView::Shelf => {
+                    if self.shelf_clear_all.contains(x, y) {
+                        return HitZone::ShelfClearAll;
+                    }
+                    for i in 0..4 {
+                        if self.shelf_removes[i].contains(x, y) {
+                            return HitZone::ShelfRemove(i);
+                        }
+                        if self.shelf_copies[i].contains(x, y) {
+                            return HitZone::ShelfCopy(i);
+                        }
+                        if self.shelf_rows[i].contains(x, y) {
+                            return HitZone::ShelfOpen(i);
+                        }
+                    }
+                    if self.shelf_prev_page.contains(x, y) {
+                        return HitZone::ShelfPrevPage;
+                    }
+                    if self.shelf_next_page.contains(x, y) {
+                        return HitZone::ShelfNextPage;
+                    }
+                }
+                DockSubView::Clip => {
+                    if self.clip_capture_toggle.contains(x, y) {
+                        return HitZone::ClipCaptureToggle;
+                    }
+                    if self.clip_clear_all.contains(x, y) {
+                        return HitZone::ClipClearAll;
+                    }
+                    for (i, r) in self.clip_rows.iter().enumerate() {
+                        if r.contains(x, y) {
+                            return HitZone::ClipCopy(i);
+                        }
+                    }
+                    if self.clip_prev_page.contains(x, y) {
+                        return HitZone::ClipPrevPage;
+                    }
+                    if self.clip_next_page.contains(x, y) {
+                        return HitZone::ClipNextPage;
+                    }
+                }
+            },
+            IslandTab::Dev => {
+                if self.dev_repo_input.contains(x, y) {
+                    return HitZone::DevRepoInput;
+                }
+                if self.dev_repo_apply.contains(x, y) {
+                    return HitZone::DevRepoApply;
+                }
+                if self.dev_refresh.contains(x, y) {
+                    return HitZone::DevRefresh;
+                }
+                for (i, r) in self.dev_ports.iter().enumerate() {
+                    if r.contains(x, y) {
+                        return HitZone::DevOpenPort(i);
                     }
                 }
             }

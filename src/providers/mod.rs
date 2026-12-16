@@ -2,11 +2,15 @@
 
 pub mod audio;
 pub mod clipboard;
+pub mod dev;
 pub mod lyrics;
 pub mod metrics;
 pub mod net;
 pub mod notifications;
+pub mod privacy;
 pub mod screentime;
+pub mod updater;
+pub mod voice;
 pub mod weather;
 
 use std::sync::{mpsc, Arc, Mutex};

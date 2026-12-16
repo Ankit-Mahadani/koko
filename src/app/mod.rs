@@ -3,34 +3,47 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-use crate::pet::{Mood, PetState};
-use crate::providers::audio::AudioLevelSnapshot;
+use crate::pet::{Mood, PetState, SpeechContext};
+use crate::providers::audio::{
+    adjust_system_volume, list_output_devices, toggle_system_mute, AudioLevelSnapshot,
+    AudioOutputDevice, MasterVolumeSnapshot,
+};
+use crate::providers::dev::DevSnapshot;
 use crate::providers::lyrics::{
     active_lines_at, classify_song_sentiment, LyricsData, LyricsState, SongSentiment,
 };
 use crate::providers::metrics::{MetricKind, MetricsSnapshot};
 use crate::providers::notifications::{NotificationSnapshot, ToastItem};
+use crate::providers::privacy::PrivacySnapshot;
 use crate::providers::screentime::{classify_ai_app, pretty_exe_label};
+use crate::providers::updater::{UpdateState, RELEASES_PAGE_URL};
+use crate::providers::voice::SituationalSfx;
 use crate::providers::weather::WeatherState;
 use crate::providers::{MediaCommand, MediaSnapshot};
 use crate::render::Spring;
 use crate::settings::{
-    AppShortcut, CalEvent, CollapsedStyle, KokoStore, RingLogger, ScreenTimeEntry, TodoItem,
+    parse_ymd_days, ymd_to_days, AppShortcut, CalEvent, CollapsedStyle, DailyScreenEntry,
+    KokoStore, RingLogger, ScreenTimeEntry, TodoItem,
 };
 use crate::ui::{
-    collapsed_metrics_width, AiSubView, HitZone, IslandLayout, IslandMode, IslandTab,
-    CAL_QUICK_NOTES, COLLAPSED_EYES_H_DIP, COLLAPSED_EYES_RADIUS_DIP, COLLAPSED_EYES_W_DIP,
-    COLLAPSED_FOCUS_H_DIP, COLLAPSED_FOCUS_RADIUS_DIP, COLLAPSED_FOCUS_W_DIP, COLLAPSED_H_DIP,
-    COLLAPSED_MEDIA_H_DIP, COLLAPSED_MEDIA_RADIUS_DIP, COLLAPSED_MEDIA_W_DIP,
-    COLLAPSED_NOTIF_W_DIP, COLLAPSED_RADIUS_DIP, COLLAPSED_W_DIP, COLLAPSED_WEATHER_W_DIP,
-    EXPANDED_H_DIP, EXPANDED_RADIUS_DIP, EXPANDED_W_DIP, THIN_BAR_H_DIP, THIN_BAR_RADIUS_DIP,
-    THIN_BAR_W_DIP, TODO_PRESETS,
+    collapsed_metrics_width, AiSubView, DockSubView, FocusSubView, HitZone, IslandLayout,
+    IslandMode, IslandTab, ScreenTimeRange, SystemSubView, CAL_QUICK_NOTES,
+    COLLAPSED_EYES_H_DIP, COLLAPSED_EYES_RADIUS_DIP, COLLAPSED_EYES_W_DIP, COLLAPSED_FOCUS_H_DIP,
+    COLLAPSED_FOCUS_RADIUS_DIP, COLLAPSED_FOCUS_W_DIP, COLLAPSED_H_DIP, COLLAPSED_MEDIA_H_DIP,
+    COLLAPSED_MEDIA_RADIUS_DIP, COLLAPSED_MEDIA_W_DIP, COLLAPSED_NOTIF_W_DIP,
+    COLLAPSED_RADIUS_DIP, COLLAPSED_W_DIP, COLLAPSED_WEATHER_W_DIP, EXPANDED_H_DIP,
+    EXPANDED_RADIUS_DIP, EXPANDED_W_DIP, THIN_BAR_H_DIP, THIN_BAR_RADIUS_DIP, THIN_BAR_W_DIP,
+    TODO_PRESETS,
 };
 
 const BORED_IDLE_MS: u32 = 18_000;
 const SLEEP_IDLE_MS: u32 = 60_000;
 const FOCUS_PRESETS_MIN: [u32; 3] = [15, 25, 45];
 const AI_BUDGET_PRESETS_MIN: [u32; 3] = [60, 120, 240];
+const MEME_SFX_COOLDOWN: Duration = Duration::from_secs(600);
+const REGULAR_SFX_COOLDOWN: Duration = Duration::from_secs(150);
+const MIN_ANY_SFX_GAP: Duration = Duration::from_secs(20);
+const MAX_AUDIO_DURATION: Duration = Duration::from_secs(5);
 
 /// Active inline text input target inside the expanded island.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +51,17 @@ pub enum InputTarget {
     Todo,
     CalendarNote,
     WeatherCity,
+    UserName,
+    DevRepo,
+}
+
+/// Queued audio cue played by `platform/mod.rs` via `VoiceSpeaker`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AudioCue {
+    HusSfx,
+    OnboardingMusic,
+    Situational(SituationalSfx),
+    Speak(String),
 }
 
 /// Side-effect requested by UI interactions for the platform layer to execute.
@@ -50,10 +74,14 @@ pub enum UiAction {
     FocusCompleted,
     ConfigureWeather { enabled: bool, city: String },
     RefreshWeather,
+    RefreshDev,
     DismissNotification(u32),
     ClearNotifications,
     CopyClipboard(String),
     ReorientPosition,
+    OpenSoundSettings,
+    InstallUpdate,
+    OpenUrl(String),
 }
 
 /// Snapshot of local date/time from Windows `GetLocalTime`.
@@ -97,6 +125,90 @@ pub struct SystemVitals {
 pub struct ClipEntry {
     pub text: String,
     pub time_label: String,
+}
+
+/// Single dropped file item stored in memory for the drag-and-drop shelf.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShelfItem {
+    pub name: String,
+    pub path: String,
+}
+
+/// 20-second mouse-steered Star Catcher mini-game inside Koko's Home card.
+#[derive(Debug, Clone)]
+pub struct StarCatchGame {
+    pub active: bool,
+    pub remaining_s: f32,
+    pub score: u32,
+    pub paddle_x: f32,
+    pub star_x: f32,
+    pub star_y: f32,
+    pub star_speed: f32,
+    pub is_golden: bool,
+    prng: u32,
+}
+
+impl Default for StarCatchGame {
+    fn default() -> Self {
+        Self {
+            active: false,
+            remaining_s: 20.0,
+            score: 0,
+            paddle_x: 0.5,
+            star_x: 0.5,
+            star_y: 0.1,
+            star_speed: 0.55,
+            is_golden: false,
+            prng: 0xC0FF_EE42,
+        }
+    }
+}
+
+impl StarCatchGame {
+    pub fn start(&mut self) {
+        self.active = true;
+        self.remaining_s = 20.0;
+        self.score = 0;
+        self.paddle_x = 0.5;
+        self.spawn_star();
+    }
+
+    pub fn stop(&mut self) {
+        self.active = false;
+    }
+
+    pub fn step(&mut self, dt: f32) -> Option<u32> {
+        if !self.active {
+            return None;
+        }
+        self.remaining_s = (self.remaining_s - dt).max(0.0);
+        self.star_y += self.star_speed * dt;
+        if self.star_y >= 0.80 && self.star_y <= 0.96 && (self.star_x - self.paddle_x).abs() <= 0.16
+        {
+            self.score = self.score.saturating_add(if self.is_golden { 3 } else { 1 });
+            self.spawn_star();
+        } else if self.star_y > 1.04 {
+            self.spawn_star();
+        }
+        if self.remaining_s <= 0.0 {
+            self.active = false;
+            return Some(self.score);
+        }
+        None
+    }
+
+    fn spawn_star(&mut self) {
+        let mut x = self.prng;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.prng = x;
+        let u = (x as f32) / (u32::MAX as f32);
+        self.star_x = 0.12 + u * 0.76;
+        self.star_y = 0.04;
+        self.star_speed = 0.48 + (u * 0.35);
+        self.is_golden = (x % 5) == 0;
+    }
 }
 
 /// Display row for an AI model app in the `AI` tab.
@@ -246,7 +358,11 @@ pub struct AppTileEntry {
 pub struct AppState {
     pub mode: IslandMode,
     pub active_tab: IslandTab,
+    pub sys_sub_view: SystemSubView,
+    pub focus_sub_view: FocusSubView,
     pub ai_sub_view: AiSubView,
+    pub dock_sub_view: DockSubView,
+    pub screen_range: ScreenTimeRange,
     pub is_visible: bool,
     pub is_hovered: bool,
     pub thin_peek_active: bool,
@@ -276,12 +392,36 @@ pub struct AppState {
     pub cal_view_month: u8,
     pub cal_selected_day: u8,
     pub store: KokoStore,
+    pub privacy: PrivacySnapshot,
+    pub volume: MasterVolumeSnapshot,
+    pub volume_osd_until: Option<Instant>,
+    pub audio_devices: Vec<AudioOutputDevice>,
+    pub dev: DevSnapshot,
+    pub update: UpdateState,
+    pub mini_game: StarCatchGame,
+    treat_idx: usize,
+    prev_build: Option<String>,
+    build_started_at: Option<Instant>,
+    pending_audio_cue: Option<AudioCue>,
+    pending_stop_sfx: bool,
+    sfx_stop_at: Option<Instant>,
+    last_meme_sfx_at: Option<Instant>,
+    last_regular_sfx_at: Option<Instant>,
+    last_any_sfx_at: Option<Instant>,
+    pub speech_bubble: Option<(String, Instant)>,
+    pub active_alert: Option<(String, Instant)>,
+    next_talk_at: Instant,
+    last_alert_at: Option<Instant>,
+    pub shelf_files: Vec<ShelfItem>,
+    pub shelf_page: usize,
     pub recent_apps: Vec<AppShortcut>,
     pub todo_page: usize,
     pub active_input: Option<InputTarget>,
     pub todo_draft: String,
     pub cal_note_draft: String,
     pub weather_city_draft: String,
+    pub name_draft: String,
+    pub dev_repo_draft: String,
     pub width: Spring,
     pub height: Spring,
     pub radius: Spring,
@@ -298,19 +438,49 @@ impl AppState {
     /// Initializes application state and loads persisted store.
     pub fn new(log_enabled: bool, local_now: LocalDateTime) -> Self {
         let mut store = KokoStore::load();
-        let today = local_now.date_key();
-        if store.screen_date != today {
-            store.screen_date = today;
-            store.screen_time.clear();
-        }
+        store.compact_screen_history(ymd_to_days(local_now.year, local_now.month, local_now.day));
         let focus = FocusTimer::new(store.focus_minutes);
         let weather_city_draft = store.weather_city.clone();
+        let dev_repo_draft = store.watched_repo.clone();
         let weather_enabled = store.weather_enabled;
+        let onboarding = store.user_name.is_none();
         let now = Instant::now();
+        let sound_fx = store.sound_fx_enabled;
+        let onboarding_music = if onboarding && sound_fx {
+            Some(AudioCue::OnboardingMusic)
+        } else {
+            None
+        };
+        let clipboard_capture_enabled = store.clipboard_capture_enabled;
+        let shelf_files: Vec<ShelfItem> = store
+            .shelf_paths
+            .iter()
+            .map(|p| ShelfItem {
+                name: std::path::Path::new(p)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("File")
+                    .to_string(),
+                path: p.clone(),
+            })
+            .collect();
+        let recent_apps = if store.recent_capture_enabled {
+            store.recent_apps.clone()
+        } else {
+            Vec::new()
+        };
         let mut state = Self {
-            mode: IslandMode::Collapsed,
+            mode: if onboarding {
+                IslandMode::Expanded
+            } else {
+                IslandMode::Collapsed
+            },
             active_tab: IslandTab::Home,
+            sys_sub_view: SystemSubView::Stats,
+            focus_sub_view: FocusSubView::Timer,
             ai_sub_view: AiSubView::AiUsage,
+            dock_sub_view: DockSubView::Apps,
+            screen_range: ScreenTimeRange::Today,
             is_visible: true,
             is_hovered: false,
             thin_peek_active: false,
@@ -329,7 +499,7 @@ impl AppState {
             },
             notifications: NotificationSnapshot::default(),
             active_notif_toast: None,
-            clipboard_capture_enabled: true,
+            clipboard_capture_enabled,
             clipboard_items: Vec::new(),
             clip_page: 0,
             clip_copied_flash_until: None,
@@ -344,12 +514,36 @@ impl AppState {
             cal_view_month: local_now.month,
             cal_selected_day: local_now.day,
             store,
-            recent_apps: Vec::new(),
+            privacy: PrivacySnapshot::default(),
+            volume: MasterVolumeSnapshot::default(),
+            volume_osd_until: None,
+            audio_devices: Vec::new(),
+            dev: DevSnapshot::default(),
+            update: UpdateState::Idle,
+            mini_game: StarCatchGame::default(),
+            treat_idx: 0,
+            prev_build: None,
+            build_started_at: None,
+            pending_audio_cue: onboarding_music.clone(),
+            pending_stop_sfx: false,
+            sfx_stop_at: onboarding_music.map(|_| now + MAX_AUDIO_DURATION),
+            last_meme_sfx_at: None,
+            last_regular_sfx_at: None,
+            last_any_sfx_at: None,
+            speech_bubble: None,
+            active_alert: None,
+            next_talk_at: now + Duration::from_secs(28),
+            last_alert_at: None,
+            shelf_files,
+            shelf_page: 0,
+            recent_apps,
             todo_page: 0,
             active_input: None,
             todo_draft: String::new(),
             cal_note_draft: String::new(),
             weather_city_draft,
+            name_draft: String::new(),
+            dev_repo_draft,
             width: Spring::new(COLLAPSED_W_DIP, 280.0, 26.0),
             height: Spring::new(COLLAPSED_H_DIP, 280.0, 26.0),
             radius: Spring::new(COLLAPSED_RADIUS_DIP, 280.0, 26.0),
@@ -385,12 +579,191 @@ impl AppState {
             .is_some_and(|(_, until)| Instant::now() < *until)
     }
 
+    /// Returns active speech bubble text if it hasn't expired yet.
+    pub fn active_speech(&self) -> Option<&str> {
+        self.speech_bubble
+            .as_ref()
+            .filter(|(_, until)| Instant::now() < *until)
+            .map(|(txt, _)| txt.as_str())
+    }
+
+    /// Returns true while the scroll-wheel volume OSD overlay is active.
+    pub fn has_volume_osd(&self) -> bool {
+        self.volume_osd_until
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    /// Returns active high-usage / low-battery alert message if still fresh.
+    pub fn active_alert_text(&self) -> Option<&str> {
+        self.active_alert
+            .as_ref()
+            .filter(|(_, until)| Instant::now() < *until)
+            .map(|(txt, _)| txt.as_str())
+    }
+
+    /// Queues a low-volume situational SFX with tier cooldown (10m meme / 2.5m regular) and 5s cap.
+    pub fn trigger_situational_sfx(&mut self, sfx: SituationalSfx) -> bool {
+        if !self.store.sound_fx_enabled
+            || self.is_onboarding()
+            || self.media.is_playing
+            || self.pet.mood == Mood::Sleepy
+            || self.pending_audio_cue.is_some()
+        {
+            return false;
+        }
+        let now = Instant::now();
+        if self
+            .last_any_sfx_at
+            .is_some_and(|t| now.duration_since(t) < MIN_ANY_SFX_GAP)
+        {
+            return false;
+        }
+        let tier_ok = if sfx.is_regular() {
+            self.last_regular_sfx_at
+                .is_none_or(|t| now.duration_since(t) >= REGULAR_SFX_COOLDOWN)
+        } else {
+            self.last_meme_sfx_at
+                .is_none_or(|t| now.duration_since(t) >= MEME_SFX_COOLDOWN)
+        };
+        if !tier_ok {
+            return false;
+        }
+        if sfx.is_regular() {
+            self.last_regular_sfx_at = Some(now);
+        } else {
+            self.last_meme_sfx_at = Some(now);
+        }
+        self.last_any_sfx_at = Some(now);
+        self.pending_audio_cue = Some(AudioCue::Situational(sfx));
+        self.sfx_stop_at = Some(now + MAX_AUDIO_DURATION);
+        true
+    }
+
+    /// Displays a short speech bubble line for `secs` seconds and queues matching voice/SFX audio.
+    pub fn say(&mut self, text: impl Into<String>, secs: u64) {
+        let msg = text.into();
+        if self.store.sound_fx_enabled {
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("hus") {
+                self.pending_audio_cue = Some(AudioCue::HusSfx);
+                self.sfx_stop_at = Some(Instant::now() + MAX_AUDIO_DURATION);
+            } else if self.store.voice_tts_enabled && self.pending_audio_cue.is_none() {
+                self.pending_audio_cue = Some(AudioCue::Speak(msg.clone()));
+            }
+        }
+        self.speech_bubble = Some((msg, Instant::now() + Duration::from_secs(secs)));
+        self.sync_targets();
+        self.reset_clock();
+    }
+
+    /// Generates and displays a fresh, non-repeating contextual Gen-Z line based on live state.
+    pub fn say_contextual(&mut self, secs: u64) {
+        let ctx = SpeechContext {
+            user_name: self.store.user_name.as_deref(),
+            idle_secs: self.user_idle_ms / 1000,
+            hour: self.now_local.hour,
+            media_playing: self.media.is_playing,
+            media_title: if self.media.title.is_empty() {
+                None
+            } else {
+                Some(self.media.title.as_str())
+            },
+            cpu_pct: self.metrics.cpu_pct,
+            ram_pct: self.metrics.ram_pct,
+            battery_pct: self.metrics.battery_pct,
+            ac_online: self.metrics.ac_online,
+            pet_energy: self.store.pet_energy,
+            ai_active: self.running_ai_apps.iter().next().map(|s| s.as_str()),
+            is_building: self.dev.active_build.is_some(),
+            git_dirty: self.dev.git.as_ref().map(|g| g.dirty_count).unwrap_or(0),
+        };
+        let line = self.pet.pick_contextual_line(&ctx);
+        self.say(line, secs);
+    }
+
+    /// Drains any pending audio cue (`HusSfx`, `OnboardingMusic`, or `Speak`) for playback.
+    pub fn take_audio_cue(&mut self) -> Option<AudioCue> {
+        self.pending_audio_cue.take()
+    }
+
+    /// Returns true once when active `PlaySoundW` SFX/music should be stopped immediately.
+    pub fn take_stop_sfx(&mut self) -> bool {
+        let stop = self.pending_stop_sfx;
+        self.pending_stop_sfx = false;
+        stop
+    }
+
+    /// Feeds Koko a treat (Coffee / Ramen / Matcha), boosting energy and happiness.
+    pub fn feed_koko(&mut self) {
+        const TREATS: [(&str, &str); 3] = [
+            ("Coffee", "iced coffee hitting frfr, locked in"),
+            ("Ramen", "ramen is bussin af, big vibe"),
+            ("Matcha", "matcha energy W, zero cap"),
+        ];
+        let (_, msg) = TREATS[self.treat_idx % TREATS.len()];
+        self.treat_idx = self.treat_idx.wrapping_add(1);
+        self.store.pet_energy = self.store.pet_energy.saturating_add(25).min(100);
+        self.store.save();
+        self.pet.on_pet();
+        self.trigger_situational_sfx(SituationalSfx::SaxChill);
+        self.say(msg, 4);
+    }
+
+    /// Returns `(ai_streak_days, today_ai_mins, budget_pct)` for the AI & Session Pace summary.
+    pub fn ai_pace_summary(&self) -> (u32, u32, u8) {
+        let today_ai_secs: u32 = self
+            .screen_time_rows(ScreenTimeRange::Today)
+            .into_iter()
+            .filter(|e| e.is_ai)
+            .map(|e| e.secs)
+            .sum();
+        let mins = today_ai_secs / 60;
+        let budget = self.store.ai_budget_minutes.max(30);
+        let pct = ((mins * 100) / budget).min(100) as u8;
+        (self.store.ai_streak_days, mins, pct)
+    }
+
+    /// Returns true if the island should stay open when clicking outside (e.g., dragging files to Shelf or mandatory update).
+    pub fn keeps_open_on_outside_click(&self) -> bool {
+        self.is_update_required()
+            || (self.active_tab == IslandTab::Dock && self.dock_sub_view == DockSubView::Shelf)
+    }
+
+    /// Returns true when a newer GitHub release is available and blocks normal use until updated.
+    pub fn is_update_required(&self) -> bool {
+        self.update.is_blocking()
+    }
+
+    /// Applies an updater state snapshot; returns true when the new binary is ready for restart.
+    pub fn set_update_state(&mut self, next: UpdateState) -> bool {
+        let ready = matches!(next, UpdateState::ReadyToRestart);
+        self.update = next;
+        if self.is_update_required() {
+            self.is_visible = true;
+            self.mode = IslandMode::Expanded;
+            self.active_input = None;
+            self.sync_targets();
+        }
+        self.sync_contextual_mood();
+        self.reset_clock();
+        ready
+    }
+
+    /// Returns true when waiting for the user's name on first launch.
+    pub fn is_onboarding(&self) -> bool {
+        self.store.user_name.is_none()
+    }
+
     /// Returns true if the island is currently collapsed into the ultra-thin top bar.
     pub fn is_thin_resting(&self) -> bool {
         self.mode == IslandMode::Collapsed
             && self.store.collapsed_style == CollapsedStyle::ThinBar
             && !self.thin_peek_active
             && !self.has_active_notif_toast()
+            && self.active_speech().is_none()
+            && !self.has_volume_osd()
+            && !self.privacy.mic_active
+            && !self.privacy.cam_active
     }
 
     /// Returns true if the collapsed pill currently displays text/stats beside Koko's eyes.
@@ -401,10 +774,16 @@ impl AppState {
         if self.mode == IslandMode::Collapsed
             && self.store.collapsed_style == CollapsedStyle::EyesOnly
             && !self.has_active_notif_toast()
+            && self.active_speech().is_none()
+            && !self.has_volume_osd()
+            && self.active_alert_text().is_none()
         {
             return false;
         }
         self.has_active_notif_toast()
+            || self.has_volume_osd()
+            || self.active_speech().is_some()
+            || self.active_alert_text().is_some()
             || self.media.has_track()
             || self.focus.running
             || (self.store.stats_in_pill && self.store.metrics_enabled.iter().any(|&b| b))
@@ -418,7 +797,9 @@ impl AppState {
             && any_enabled
             && (self.store.stats_in_pill
                 || (self.mode == IslandMode::Expanded
-                    && matches!(self.active_tab, IslandTab::Stats | IslandTab::Home)))
+                    && (self.active_tab == IslandTab::Home
+                        || (self.active_tab == IslandTab::System
+                            && self.sys_sub_view == SystemSubView::Stats))))
     }
 
     /// Returns true when the Core Audio peak meter should sample system audio.
@@ -466,21 +847,62 @@ impl AppState {
         }
     }
 
-    /// Total active screen time tracked today in seconds.
-    pub fn total_screen_time_secs(&self) -> u32 {
-        self.store.screen_time.iter().map(|s| s.secs).sum()
-    }
+    /// Aggregates screen time rows across `Today`, `Week` (7d), `Month` (30d), or `Overall`.
+    pub fn screen_time_rows(&self, range: ScreenTimeRange) -> Vec<ScreenTimeEntry> {
+        let today_days = ymd_to_days(self.now_local.year, self.now_local.month, self.now_local.day);
+        let mut totals: Vec<ScreenTimeEntry> = Vec::new();
 
-    /// Returns top apps sorted descending by today's screen time.
-    pub fn top_screen_time_rows(&self) -> Vec<&ScreenTimeEntry> {
-        let mut rows: Vec<&ScreenTimeEntry> = self.store.screen_time.iter().collect();
-        rows.sort_by(|a, b| b.secs.cmp(&a.secs));
-        rows
+        let add_into = |acc: &mut Vec<ScreenTimeEntry>, name: &str, secs: u32, is_ai: bool| {
+            if let Some(existing) = acc.iter_mut().find(|e| e.name.eq_ignore_ascii_case(name)) {
+                existing.secs = existing.secs.saturating_add(secs);
+                existing.is_ai |= is_ai;
+            } else {
+                acc.push(ScreenTimeEntry {
+                    name: name.to_string(),
+                    secs,
+                    is_ai,
+                });
+            }
+        };
+
+        for entry in &self.store.screen_daily {
+            let include = match range {
+                ScreenTimeRange::Overall => true,
+                ScreenTimeRange::Today => {
+                    parse_ymd_days(&entry.date).is_some_and(|d| d == today_days)
+                }
+                ScreenTimeRange::Week => {
+                    parse_ymd_days(&entry.date).is_some_and(|d| {
+                        let diff = today_days - d;
+                        (0..7).contains(&diff)
+                    })
+                }
+                ScreenTimeRange::Month => {
+                    parse_ymd_days(&entry.date).is_some_and(|d| {
+                        let diff = today_days - d;
+                        (0..30).contains(&diff)
+                    })
+                }
+            };
+            if include {
+                add_into(&mut totals, &entry.name, entry.secs, entry.is_ai);
+            }
+        }
+
+        if range == ScreenTimeRange::Overall {
+            for old in &self.store.screen_older {
+                add_into(&mut totals, &old.name, old.secs, old.is_ai);
+            }
+        }
+
+        totals.sort_by(|a, b| b.secs.cmp(&a.secs));
+        totals
     }
 
     /// Builds AI model app rows (`Antigravity`, `Codex`, `OpenCode`, plus any detected AI apps).
     pub fn ai_usage_rows(&self) -> Vec<AiUsageRow> {
         let budget_secs = (self.store.ai_budget_minutes.max(30) * 60) as u64;
+        let today_rows = self.screen_time_rows(ScreenTimeRange::Today);
         let mut names: Vec<String> = vec![
             "Antigravity".to_string(),
             "Codex".to_string(),
@@ -492,7 +914,7 @@ impl AppState {
                 names.push(live.clone());
             }
         }
-        for entry in &self.store.screen_time {
+        for entry in &today_rows {
             if entry.is_ai && !names.iter().any(|n| n.eq_ignore_ascii_case(&entry.name)) {
                 names.push(entry.name.clone());
             }
@@ -502,9 +924,7 @@ impl AppState {
             .into_iter()
             .map(|name| {
                 let is_live = self.running_ai_apps.iter().any(|n| n.eq_ignore_ascii_case(&name));
-                let secs = self
-                    .store
-                    .screen_time
+                let secs = today_rows
                     .iter()
                     .find(|s| s.name.eq_ignore_ascii_case(&name))
                     .map(|s| s.secs)
@@ -622,10 +1042,58 @@ impl AppState {
                 self.clip_copied_flash_until = None;
             }
         }
+        if let Some((_, until)) = &self.speech_bubble {
+            if now >= *until {
+                self.speech_bubble = None;
+                self.sync_targets();
+            }
+        }
+        if let Some(until) = self.volume_osd_until {
+            if now >= until {
+                self.volume_osd_until = None;
+                self.sync_targets();
+            }
+        }
+        if let Some(stop_at) = self.sfx_stop_at {
+            if now >= stop_at {
+                self.sfx_stop_at = None;
+                self.pending_stop_sfx = true;
+            }
+        }
+        if let Some((_, until)) = &self.active_alert {
+            if now >= *until {
+                self.active_alert = None;
+                self.sync_targets();
+            }
+        }
+
+        if let Some(finished_score) = self.mini_game.step(dt) {
+            let new_best = finished_score > self.store.game_best;
+            if new_best {
+                self.store.game_best = finished_score;
+            }
+            self.store.pet_energy = self.store.pet_energy.saturating_add(10).min(100);
+            self.store.save();
+            self.pet.on_pet();
+            if new_best && finished_score >= 5 {
+                self.trigger_situational_sfx(SituationalSfx::Win);
+            } else if finished_score >= 8 {
+                self.trigger_situational_sfx(SituationalSfx::Hype);
+            } else if finished_score < 4 {
+                self.trigger_situational_sfx(SituationalSfx::SadAwe);
+            }
+            self.say(
+                format!("clutch! scored {finished_score} (best {})", self.store.game_best),
+                4,
+            );
+        }
 
         let mut action = UiAction::None;
         if self.focus.check_completed() {
+            self.record_focus_completion();
             self.pet.on_pet();
+            self.trigger_situational_sfx(SituationalSfx::Win);
+            self.say("understood the assignment, W focus", 4);
             self.logger.push("focus timer completed");
             self.sync_targets();
             action = UiAction::FocusCompleted;
@@ -671,8 +1139,13 @@ impl AppState {
             && (self.media.is_playing
                 || self.focus.running
                 || self.breathe.active
+                || self.mini_game.active
                 || self.has_active_notif_toast()
+                || self.active_speech().is_some()
+                || self.has_volume_osd()
+                || self.active_alert_text().is_some()
                 || self.thin_leave_at.is_some()
+                || self.sfx_stop_at.is_some()
                 || (self.store.ambient_light_enabled && self.ambient_energy > 0.01)
                 || !self.width.is_settled()
                 || !self.height.is_settled()
@@ -681,12 +1154,13 @@ impl AppState {
                 || self.pet.is_animating())
     }
 
-    /// Applies a new SMTC media snapshot and updates spring targets and mood.
+    /// Applies a new SMTC media snapshot and updates spring targets, Roblox eyes, and mood.
     pub fn set_media(&mut self, next: MediaSnapshot) {
         if self.media == next {
             return;
         }
         self.media = next;
+        self.pet.roblox_eyes = is_huss_media(&self.media);
         self.sync_targets();
         self.sync_contextual_mood();
         self.reset_clock();
@@ -705,9 +1179,111 @@ impl AppState {
         self.reset_clock();
     }
 
-    /// Updates real-time telemetry metrics snapshot.
+    /// Updates real-time telemetry metrics snapshot and checks alert thresholds.
     pub fn set_metrics(&mut self, next: MetricsSnapshot) {
         self.metrics = next;
+        if !self.store.alerts_enabled {
+            return;
+        }
+        let now = Instant::now();
+        let cooldown_ok = self
+            .last_alert_at
+            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(45));
+        if !cooldown_ok {
+            return;
+        }
+        let alert = if next.cpu_pct >= 92 {
+            Some(format!("High CPU {}%", next.cpu_pct))
+        } else if next.ram_pct >= 92 {
+            Some(format!("High RAM {}%", next.ram_pct))
+        } else if next.battery_pct.is_some_and(|b| b <= 15) && next.ac_online == Some(false) {
+            Some(format!("Low Battery {}%", next.battery_pct.unwrap_or(0)))
+        } else {
+            None
+        };
+        if let Some(msg) = alert {
+            self.last_alert_at = Some(now);
+            self.active_alert = Some((msg, now + Duration::from_secs(5)));
+            let played_meme = if next.cpu_pct >= 88 && next.ram_pct >= 85 {
+                self.trigger_situational_sfx(SituationalSfx::Overload)
+            } else {
+                self.trigger_situational_sfx(SituationalSfx::Boom)
+            };
+            if !played_meme {
+                self.trigger_situational_sfx(SituationalSfx::Faaah);
+            }
+            self.sync_targets();
+            self.reset_clock();
+        }
+    }
+
+    /// Adjusts master system volume via mouse wheel over the island.
+    pub fn on_mouse_wheel(&mut self, delta_steps: i32) {
+        if delta_steps == 0 {
+            return;
+        }
+        if let Some(snap) = adjust_system_volume(delta_steps) {
+            self.volume = snap;
+            self.volume_osd_until = Some(Instant::now() + Duration::from_secs(2));
+            self.sync_targets();
+            self.reset_clock();
+        }
+    }
+
+    /// Handles files dropped onto Koko (`WM_DROPFILES`), adding them to the in-memory File Shelf.
+    pub fn on_files_dropped(&mut self, paths: Vec<String>) {
+        if paths.is_empty() {
+            return;
+        }
+        let count = paths.len();
+        let mut set_repo_msg: Option<String> = None;
+        for path in paths.into_iter().rev() {
+            if path.is_empty() {
+                continue;
+            }
+            let p = std::path::Path::new(&path);
+            if p.is_dir() && p.join(".git").exists() {
+                self.store.watched_repo = path.clone();
+                self.dev_repo_draft = path.clone();
+                self.store.save();
+                set_repo_msg = Some("watching dropped git repo, W".to_string());
+            }
+            let name = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("File")
+                .to_string();
+            self.shelf_files
+                .retain(|item| !item.path.eq_ignore_ascii_case(&path));
+            self.shelf_files.insert(0, ShelfItem { name, path });
+        }
+        if self.shelf_files.len() > 16 {
+            self.shelf_files.truncate(16);
+        }
+        self.sync_shelf_to_store();
+        self.shelf_page = 0;
+        self.active_tab = IslandTab::Dock;
+        self.dock_sub_view = DockSubView::Shelf;
+        self.set_mode(IslandMode::Expanded);
+        self.pet.on_pet();
+        let msg = set_repo_msg.unwrap_or_else(|| {
+            if count == 1 {
+                "pinned file to shelf, W".to_string()
+            } else {
+                format!("pinned {count} files to shelf, valid")
+            }
+        });
+        self.say(msg, 4);
+    }
+
+    fn sync_shelf_to_store(&mut self) {
+        self.store.shelf_paths = self.shelf_files.iter().map(|s| s.path.clone()).collect();
+        self.store.save();
+    }
+
+    /// Returns total pagination pages for the File Shelf tab.
+    pub fn shelf_total_pages(&self) -> usize {
+        self.shelf_files.len().div_ceil(4).max(1)
     }
 
     /// Updates real-time system audio peak levels for reactive ambient light.
@@ -775,6 +1351,7 @@ impl AppState {
     /// Triggers an angry malfunction reaction for 6 seconds.
     pub fn trigger_malfunction(&mut self, reason: &str) {
         self.malfunction_until = Some(Instant::now() + Duration::from_secs(6));
+        self.trigger_situational_sfx(SituationalSfx::ErrorBonk);
         self.logger.push(reason);
         self.sync_contextual_mood();
         self.reset_clock();
@@ -805,14 +1382,20 @@ impl AppState {
         if self.recent_apps.len() > 8 {
             self.recent_apps.truncate(8);
         }
+        self.store.recent_apps = self.recent_apps.clone();
     }
 
-    /// Updates idle duration, clock, vitals, screen time, running AI apps, and Codex quota.
+    /// Updates idle duration, clock, vitals, privacy, audio, dev status, screen time, and AI streak.
+    #[allow(clippy::too_many_arguments)]
     pub fn on_heartbeat(
         &mut self,
         idle_ms: u32,
         local_now: LocalDateTime,
         vitals: SystemVitals,
+        privacy: PrivacySnapshot,
+        volume: Option<MasterVolumeSnapshot>,
+        devices: Option<Vec<AudioOutputDevice>>,
+        dev: Option<DevSnapshot>,
         foreground_exe: Option<&str>,
         running_ai: HashSet<String>,
         codex_quota_pct: Option<u8>,
@@ -822,9 +1405,9 @@ impl AppState {
         self.last_screen_tick = now;
 
         let today = local_now.date_key();
-        if self.store.screen_date != today {
-            self.store.screen_date = today;
-            self.store.screen_time.clear();
+        let today_days = ymd_to_days(local_now.year, local_now.month, local_now.day);
+        if self.now_local.date_key() != today {
+            self.store.compact_screen_history(today_days);
         }
 
         self.running_ai_apps = running_ai;
@@ -841,18 +1424,18 @@ impl AppState {
                 if !stem.is_empty() && !stem.eq_ignore_ascii_case("koko") {
                     let label = pretty_exe_label(stem);
                     let is_ai = classify_ai_app(stem).is_some();
-                    self.add_screen_time(&label, elapsed_s, is_ai);
+                    self.add_screen_time(&today, &label, elapsed_s, is_ai);
                 }
             }
             // Also credit running CLI/background AI tools if user is active in Terminal/IDE.
             for ai_name in &self.running_ai_apps.clone() {
                 if !self
                     .store
-                    .screen_time
+                    .screen_daily
                     .iter()
-                    .any(|e| e.name.eq_ignore_ascii_case(ai_name))
+                    .any(|e| e.date == today && e.name.eq_ignore_ascii_case(ai_name))
                 {
-                    self.add_screen_time(ai_name, elapsed_s, true);
+                    self.add_screen_time(&today, ai_name, elapsed_s, true);
                 }
             }
         }
@@ -862,12 +1445,86 @@ impl AppState {
             self.store.save();
         }
 
-        let was_sleeping = self.user_idle_ms >= SLEEP_IDLE_MS;
+        let was_sleeping = self.user_idle_ms >= SLEEP_IDLE_MS || self.pet.mood == Mood::Sleepy;
+        let was_privacy_active = self.privacy.mic_active || self.privacy.cam_active;
         self.user_idle_ms = idle_ms;
         self.now_local = local_now;
         self.vitals = vitals;
-        if was_sleeping && idle_ms < 1_500 {
-            self.pet.set_context_mood(Mood::Curious);
+        self.privacy = privacy;
+        if !was_privacy_active && (privacy.mic_active || privacy.cam_active) {
+            self.trigger_situational_sfx(SituationalSfx::MysterySpy);
+        }
+        if let Some(vol) = volume {
+            self.volume = vol;
+        }
+        if let Some(devs) = devices {
+            self.audio_devices = devs;
+        }
+        if let Some(next_dev) = dev {
+            // Detect completed build after active cargo/rustc/npm work.
+            match (&self.prev_build, &next_dev.active_build) {
+                (None, Some(tool)) => {
+                    self.build_started_at = Some(now);
+                    self.prev_build = Some(tool.clone());
+                    if !self.running_ai_apps.is_empty() {
+                        self.trigger_situational_sfx(SituationalSfx::Hype);
+                    }
+                }
+                (Some(_tool), None) => {
+                    let dur_ok = self
+                        .build_started_at
+                        .is_some_and(|t| now.duration_since(t) >= Duration::from_secs(3));
+                    self.prev_build = None;
+                    self.build_started_at = None;
+                    if dur_ok {
+                        self.pet.on_pet();
+                        self.trigger_situational_sfx(SituationalSfx::Win);
+                        self.say("build finished, let him cook", 4);
+                    }
+                }
+                _ => {}
+            }
+            self.dev = next_dev;
+        }
+        // Update daily AI session streak once today's AI usage crosses 5 minutes (or active today).
+        let today_ai_secs: u32 = self
+            .screen_time_rows(ScreenTimeRange::Today)
+            .into_iter()
+            .filter(|e| e.is_ai)
+            .map(|e| e.secs)
+            .sum();
+        if today_ai_secs >= 300 && self.store.last_ai_date != today {
+            let prev = parse_ymd_days(&self.store.last_ai_date);
+            if prev.is_some_and(|d| today_days - d == 1) {
+                self.store.ai_streak_days = self.store.ai_streak_days.saturating_add(1);
+            } else {
+                self.store.ai_streak_days = 1;
+            }
+            self.store.last_ai_date = today;
+        }
+        if self.user_idle_ms >= SLEEP_IDLE_MS && self.store.pet_energy > 20 && idle_ms % 60_000 < 2500 {
+            self.store.pet_energy = self.store.pet_energy.saturating_sub(1);
+        }
+        if was_sleeping && idle_ms < 2_000 {
+            self.pet.on_wake_scared();
+            self.say("hus hus huss!!", 4);
+            self.next_talk_at = now + Duration::from_secs(38);
+        } else if self.is_visible
+            && self.store.koko_talk_enabled
+            && !self.is_onboarding()
+            && self.pet.mood != Mood::Sleepy
+            && self.active_speech().is_none()
+            && now >= self.next_talk_at
+        {
+            if idle_ms >= BORED_IDLE_MS && self.store.pet_energy < 35 {
+                self.trigger_situational_sfx(SituationalSfx::SadAwe);
+            } else if (self.now_local.hour >= 22 || self.now_local.hour < 5)
+                && self.metrics.cpu_pct < 60
+            {
+                self.trigger_situational_sfx(SituationalSfx::SaxChill);
+            }
+            self.say_contextual(4);
+            self.next_talk_at = now + Duration::from_secs(52);
         }
         if self.is_visible {
             self.pet.trigger_idle_heartbeat(self.is_hovered);
@@ -876,17 +1533,18 @@ impl AppState {
         self.reset_clock();
     }
 
-    fn add_screen_time(&mut self, name: &str, secs: u32, is_ai: bool) {
+    fn add_screen_time(&mut self, date: &str, name: &str, secs: u32, is_ai: bool) {
         if let Some(entry) = self
             .store
-            .screen_time
+            .screen_daily
             .iter_mut()
-            .find(|e| e.name.eq_ignore_ascii_case(name))
+            .find(|e| e.date == date && e.name.eq_ignore_ascii_case(name))
         {
             entry.secs = entry.secs.saturating_add(secs);
             entry.is_ai |= is_ai;
         } else {
-            self.store.screen_time.push(ScreenTimeEntry {
+            self.store.screen_daily.push(DailyScreenEntry {
+                date: date.to_string(),
                 name: name.to_string(),
                 secs,
                 is_ai,
@@ -912,6 +1570,10 @@ impl AppState {
         let norm_x = (x_dip - layout.pet_center_x) / 60.0;
         let norm_y = (y_dip - layout.pet_center_y) / 36.0;
         self.pet.look_toward(norm_x, norm_y);
+        if self.mini_game.active && self.active_tab == IslandTab::Home {
+            let aw = (layout.game_arena.right - layout.game_arena.left).max(1.0);
+            self.mini_game.paddle_x = ((x_dip - layout.game_arena.left) / aw).clamp(0.08, 0.92);
+        }
         self.sync_contextual_mood();
     }
 
@@ -932,33 +1594,74 @@ impl AppState {
         let zone = layout.hit_test(
             self.mode,
             self.active_tab,
+            self.sys_sub_view,
+            self.focus_sub_view,
+            self.ai_sub_view,
+            self.dock_sub_view,
             self.media.has_track(),
+            self.is_onboarding(),
+            self.is_update_required(),
+            self.mini_game.active,
             x_dip,
             y_dip,
         );
 
         let leaving_input = !matches!(
             zone,
-            HitZone::TodoInput | HitZone::CalNoteInput | HitZone::WeatherCityInput
+            HitZone::TodoInput
+                | HitZone::CalNoteInput
+                | HitZone::WeatherCityInput
+                | HitZone::NameInput
+                | HitZone::DevRepoInput
         ) && self.active_input.is_some();
         if leaving_input {
             self.active_input = None;
         }
 
+        let was_sleepy = self.pet.mood == Mood::Sleepy || self.user_idle_ms >= SLEEP_IDLE_MS;
+        if was_sleepy && zone != HitZone::None {
+            self.user_idle_ms = 0;
+            self.pet.on_wake_scared();
+            self.say("hus hus huss!!", 4);
+        }
+
         let action = match zone {
+            HitZone::UpdateNow => {
+                if !matches!(
+                    self.update,
+                    UpdateState::Downloading { .. }
+                        | UpdateState::Installing(_)
+                        | UpdateState::ReadyToRestart
+                ) {
+                    UiAction::InstallUpdate
+                } else {
+                    UiAction::None
+                }
+            }
+            HitZone::UpdateOpenGitHub => UiAction::OpenUrl(RELEASES_PAGE_URL.to_string()),
             HitZone::None | HitZone::Island => {
                 if self.mode == IslandMode::Collapsed && zone == HitZone::Island {
                     if self.has_active_notif_toast() {
                         self.active_notif_toast = None;
-                        self.active_tab = IslandTab::Notif;
+                        self.active_tab = IslandTab::System;
+                        self.sys_sub_view = SystemSubView::Notif;
                     }
                     self.set_mode(IslandMode::Expanded);
                 }
                 UiAction::None
             }
             HitZone::Pet => {
+                let was_angry = self.malfunction_until.is_some();
                 self.malfunction_until = None;
                 self.pet.on_pet();
+                if was_angry {
+                    self.trigger_situational_sfx(SituationalSfx::Faaah);
+                } else if self.privacy.mic_active || self.privacy.cam_active {
+                    self.trigger_situational_sfx(SituationalSfx::MysterySpy);
+                }
+                if self.store.koko_talk_enabled && !self.is_onboarding() {
+                    self.say_contextual(4);
+                }
                 self.logger.push("petted koko");
                 self.reset_clock();
                 UiAction::None
@@ -981,13 +1684,70 @@ impl AppState {
                 self.set_mode(IslandMode::Collapsed);
                 UiAction::EnableKeyboardInput(false)
             }
-            HitZone::HomeStyle(idx) => {
-                let style = match idx {
-                    1 => CollapsedStyle::EyesOnly,
-                    2 => CollapsedStyle::ThinBar,
-                    _ => CollapsedStyle::Standard,
+            HitZone::HomeStyleCycle => {
+                let next = match self.store.collapsed_style {
+                    CollapsedStyle::Standard => CollapsedStyle::EyesOnly,
+                    CollapsedStyle::EyesOnly => CollapsedStyle::ThinBar,
+                    CollapsedStyle::ThinBar => CollapsedStyle::Standard,
                 };
-                self.set_collapsed_style(style);
+                self.set_collapsed_style(next);
+                UiAction::None
+            }
+            HitZone::NameInput => {
+                self.active_input = Some(InputTarget::UserName);
+                UiAction::EnableKeyboardInput(true)
+            }
+            HitZone::NameSave => {
+                self.commit_name_draft();
+                UiAction::EnableKeyboardInput(false)
+            }
+            HitZone::HomeSkinCycle => {
+                self.store.pet_skin = self.store.pet_skin.next();
+                self.store.save();
+                self.pet.on_pet();
+                self.say(format!("{} skin is ultra drip", self.store.pet_skin.label()), 3);
+                UiAction::None
+            }
+            HitZone::HomeThemeCycle => {
+                self.store.theme_preset = self.store.theme_preset.next();
+                self.store.save();
+                self.say(format!("{} vibe enabled, clean af", self.store.theme_preset.label()), 3);
+                UiAction::None
+            }
+            HitZone::HomeTalkToggle => {
+                self.store.koko_talk_enabled = !self.store.koko_talk_enabled;
+                self.store.save();
+                if self.store.koko_talk_enabled {
+                    self.say_contextual(4);
+                } else {
+                    self.speech_bubble = None;
+                    self.sync_targets();
+                }
+                UiAction::None
+            }
+            HitZone::HomeSoundToggle => {
+                self.store.sound_fx_enabled = !self.store.sound_fx_enabled;
+                self.store.voice_tts_enabled = self.store.sound_fx_enabled;
+                self.store.save();
+                if self.store.sound_fx_enabled {
+                    self.say("sound on, let's vibe", 3);
+                } else {
+                    self.pending_stop_sfx = true;
+                }
+                UiAction::None
+            }
+            HitZone::HomeFeed => {
+                self.feed_koko();
+                UiAction::None
+            }
+            HitZone::HomeGameToggle => {
+                if self.mini_game.active {
+                    self.mini_game.stop();
+                } else {
+                    self.mini_game.start();
+                    self.pet.on_pet();
+                    self.reset_clock();
+                }
                 UiAction::None
             }
             HitZone::Tab(tab) => {
@@ -996,30 +1756,75 @@ impl AppState {
                 self.reset_clock();
                 UiAction::EnableKeyboardInput(false)
             }
+            HitZone::SubTab(idx) => {
+                match self.active_tab {
+                    IslandTab::System => {
+                        if let Some(&sub) = SystemSubView::ALL.get(idx) {
+                            self.sys_sub_view = sub;
+                        }
+                    }
+                    IslandTab::Focus => {
+                        if let Some(&sub) = FocusSubView::ALL.get(idx) {
+                            self.focus_sub_view = sub;
+                        }
+                    }
+                    IslandTab::Dock => {
+                        if let Some(&sub) = DockSubView::ALL.get(idx) {
+                            self.dock_sub_view = sub;
+                        }
+                    }
+                    _ => {}
+                }
+                self.active_input = None;
+                self.reset_clock();
+                UiAction::EnableKeyboardInput(false)
+            }
             HitZone::MediaPrev => UiAction::Media(MediaCommand::PrevTrack),
             HitZone::MediaPlayPause => UiAction::Media(MediaCommand::TogglePlayPause),
             HitZone::MediaNext => UiAction::Media(MediaCommand::NextTrack),
+            HitZone::MediaMute => {
+                if let Some(vol) = toggle_system_mute() {
+                    self.volume = vol;
+                    self.volume_osd_until = Some(Instant::now() + Duration::from_secs(2));
+                    self.reset_clock();
+                }
+                UiAction::None
+            }
+            HitZone::AudioOutputCycle => {
+                self.audio_devices = list_output_devices();
+                UiAction::OpenSoundSettings
+            }
             HitZone::HomeStartFocus => {
                 self.focus.start_minutes(self.store.focus_minutes);
                 self.active_tab = IslandTab::Focus;
+                self.focus_sub_view = FocusSubView::Timer;
                 self.sync_contextual_mood();
                 self.reset_clock();
                 UiAction::None
             }
             HitZone::HomeBreathe => {
                 self.breathe.toggle();
+                if self.breathe.active {
+                    self.trigger_situational_sfx(SituationalSfx::SaxChill);
+                }
                 self.active_tab = IslandTab::Focus;
+                self.focus_sub_view = FocusSubView::Timer;
                 self.sync_contextual_mood();
                 self.reset_clock();
                 UiAction::None
             }
             HitZone::StatToggle(idx) => {
-                if idx < 5 {
+                if idx < 6 {
                     self.store.metrics_enabled[idx] = !self.store.metrics_enabled[idx];
                     self.store.save();
                     self.sync_targets();
                     self.reset_clock();
                 }
+                UiAction::None
+            }
+            HitZone::StatAlertsToggle => {
+                self.store.alerts_enabled = !self.store.alerts_enabled;
+                self.store.save();
                 UiAction::None
             }
             HitZone::StatPillToggle => {
@@ -1068,6 +1873,10 @@ impl AppState {
                 }
                 UiAction::None
             }
+            HitZone::ScreenRange(range) => {
+                self.screen_range = range;
+                UiAction::None
+            }
             HitZone::NotifPopupToggle => {
                 self.store.notif_popup_enabled = !self.store.notif_popup_enabled;
                 self.store.save();
@@ -1087,6 +1896,8 @@ impl AppState {
             }
             HitZone::ClipCaptureToggle => {
                 self.clipboard_capture_enabled = !self.clipboard_capture_enabled;
+                self.store.clipboard_capture_enabled = self.clipboard_capture_enabled;
+                self.store.save();
                 UiAction::None
             }
             HitZone::ClipClearAll => {
@@ -1155,6 +1966,9 @@ impl AppState {
             }
             HitZone::BreatheToggle => {
                 self.breathe.toggle();
+                if self.breathe.active {
+                    self.trigger_situational_sfx(SituationalSfx::SaxChill);
+                }
                 self.sync_contextual_mood();
                 self.reset_clock();
                 UiAction::None
@@ -1254,6 +2068,7 @@ impl AppState {
                 self.store.recent_capture_enabled = !self.store.recent_capture_enabled;
                 if !self.store.recent_capture_enabled {
                     self.recent_apps.clear();
+                    self.store.recent_apps.clear();
                 }
                 self.store.save();
                 UiAction::None
@@ -1302,6 +2117,66 @@ impl AppState {
                 }
                 UiAction::None
             }
+            HitZone::ShelfClearAll => {
+                self.shelf_files.clear();
+                self.shelf_page = 0;
+                self.sync_shelf_to_store();
+                UiAction::None
+            }
+            HitZone::ShelfOpen(row) => {
+                let idx = self.shelf_page * 4 + row;
+                if let Some(item) = self.shelf_files.get(idx) {
+                    self.pet.on_pet();
+                    return UiAction::LaunchApp(item.path.clone());
+                }
+                UiAction::None
+            }
+            HitZone::ShelfCopy(row) => {
+                let idx = self.shelf_page * 4 + row;
+                if let Some(item) = self.shelf_files.get(idx) {
+                    self.clip_copied_flash_until = Some(Instant::now() + Duration::from_secs(2));
+                    return UiAction::CopyClipboard(item.path.clone());
+                }
+                UiAction::None
+            }
+            HitZone::ShelfRemove(row) => {
+                let idx = self.shelf_page * 4 + row;
+                if idx < self.shelf_files.len() {
+                    self.shelf_files.remove(idx);
+                    self.sync_shelf_to_store();
+                    let max_p = self.shelf_total_pages().saturating_sub(1);
+                    if self.shelf_page > max_p {
+                        self.shelf_page = max_p;
+                    }
+                }
+                UiAction::None
+            }
+            HitZone::ShelfPrevPage => {
+                self.shelf_page = self.shelf_page.saturating_sub(1);
+                UiAction::None
+            }
+            HitZone::ShelfNextPage => {
+                let total = self.shelf_total_pages();
+                if self.shelf_page + 1 < total {
+                    self.shelf_page += 1;
+                }
+                UiAction::None
+            }
+            HitZone::DevRepoInput => {
+                self.active_input = Some(InputTarget::DevRepo);
+                UiAction::EnableKeyboardInput(true)
+            }
+            HitZone::DevRepoApply => {
+                self.commit_dev_repo_draft();
+                UiAction::RefreshDev
+            }
+            HitZone::DevRefresh => UiAction::RefreshDev,
+            HitZone::DevOpenPort(idx) => {
+                if let Some(p) = self.dev.ports.get(idx) {
+                    return UiAction::LaunchApp(format!("http://127.0.0.1:{}", p.port));
+                }
+                UiAction::None
+            }
         };
 
         if leaving_input && !matches!(action, UiAction::EnableKeyboardInput(true)) {
@@ -1322,8 +2197,10 @@ impl AppState {
             InputTarget::Todo => &mut self.todo_draft,
             InputTarget::CalendarNote => &mut self.cal_note_draft,
             InputTarget::WeatherCity => &mut self.weather_city_draft,
+            InputTarget::UserName => &mut self.name_draft,
+            InputTarget::DevRepo => &mut self.dev_repo_draft,
         };
-        if buf.chars().count() < 42 {
+        if buf.chars().count() < 64 {
             buf.push(ch);
         }
     }
@@ -1339,6 +2216,8 @@ impl AppState {
                     InputTarget::Todo => &mut self.todo_draft,
                     InputTarget::CalendarNote => &mut self.cal_note_draft,
                     InputTarget::WeatherCity => &mut self.weather_city_draft,
+                    InputTarget::UserName => &mut self.name_draft,
+                    InputTarget::DevRepo => &mut self.dev_repo_draft,
                 };
                 buf.pop();
                 UiAction::None
@@ -1360,6 +2239,14 @@ impl AppState {
                             enabled: self.store.weather_enabled,
                             city: self.store.weather_city.clone(),
                         }
+                    }
+                    InputTarget::UserName => {
+                        self.commit_name_draft();
+                        UiAction::EnableKeyboardInput(false)
+                    }
+                    InputTarget::DevRepo => {
+                        self.commit_dev_repo_draft();
+                        UiAction::RefreshDev
                     }
                 }
             }
@@ -1395,6 +2282,45 @@ impl AppState {
     fn commit_weather_city_draft(&mut self) {
         self.store.weather_city = self.weather_city_draft.trim().to_string();
         self.store.weather_enabled = true;
+        self.store.save();
+    }
+
+    fn commit_dev_repo_draft(&mut self) {
+        self.store.watched_repo = self.dev_repo_draft.trim().to_string();
+        self.store.save();
+    }
+
+    fn commit_name_draft(&mut self) {
+        let trimmed = self.name_draft.trim();
+        let name = if trimmed.is_empty() {
+            "Bestie".to_string()
+        } else {
+            trimmed.to_string()
+        };
+        self.name_draft.clear();
+        self.store.user_name = Some(name.clone());
+        self.store.save();
+        self.pending_stop_sfx = true;
+        self.sfx_stop_at = None;
+        self.pet.on_pet();
+        self.say(format!("W {name}! let's cook frfr"), 4);
+    }
+
+    fn record_focus_completion(&mut self) {
+        let today_key = self.now_local.date_key();
+        let today_days = ymd_to_days(self.now_local.year, self.now_local.month, self.now_local.day);
+        if self.store.last_focus_date == today_key {
+            self.store.focus_sessions_today = self.store.focus_sessions_today.saturating_add(1);
+        } else {
+            let prev_days = parse_ymd_days(&self.store.last_focus_date);
+            if prev_days.is_some_and(|d| today_days - d == 1) {
+                self.store.focus_streak_days = self.store.focus_streak_days.saturating_add(1);
+            } else {
+                self.store.focus_streak_days = 1;
+            }
+            self.store.last_focus_date = today_key;
+            self.store.focus_sessions_today = 1;
+        }
         self.store.save();
     }
 
@@ -1508,10 +2434,22 @@ impl AppState {
     }
 
     pub fn set_mode(&mut self, mode: IslandMode) {
+        if self.is_update_required() && mode == IslandMode::Collapsed {
+            self.mode = IslandMode::Expanded;
+            self.sync_targets();
+            return;
+        }
         self.mode = mode;
         if mode == IslandMode::Collapsed {
             self.thin_peek_active = false;
             self.thin_leave_at = None;
+            if self.is_onboarding() {
+                self.pending_stop_sfx = true;
+                self.sfx_stop_at = None;
+            }
+        } else if self.is_onboarding() && self.store.sound_fx_enabled {
+            self.pending_audio_cue = Some(AudioCue::OnboardingMusic);
+            self.sfx_stop_at = Some(Instant::now() + MAX_AUDIO_DURATION);
         }
         self.sync_targets();
         self.logger.push(match mode {
@@ -1526,8 +2464,13 @@ impl AppState {
             self.width.target = EXPANDED_W_DIP;
             self.height.target = EXPANDED_H_DIP;
             self.radius.target = EXPANDED_RADIUS_DIP;
-        } else if self.has_active_notif_toast() {
+        } else if self.has_active_notif_toast() || self.has_volume_osd() || self.active_speech().is_some()
+        {
             self.width.target = COLLAPSED_NOTIF_W_DIP;
+            self.height.target = COLLAPSED_MEDIA_H_DIP;
+            self.radius.target = COLLAPSED_MEDIA_RADIUS_DIP;
+        } else if self.active_alert_text().is_some() {
+            self.width.target = COLLAPSED_WEATHER_W_DIP;
             self.height.target = COLLAPSED_MEDIA_H_DIP;
             self.radius.target = COLLAPSED_MEDIA_RADIUS_DIP;
         } else if self.store.collapsed_style == CollapsedStyle::ThinBar && !self.thin_peek_active {
@@ -1568,7 +2511,9 @@ impl AppState {
 
     fn sync_contextual_mood(&mut self) {
         let now = Instant::now();
-        let target_mood = if self.malfunction_until.is_some_and(|until| now < until) {
+        let target_mood = if self.is_update_required() {
+            Mood::Angry
+        } else if self.malfunction_until.is_some_and(|until| now < until) {
             Mood::Angry
         } else if self.breathe.active {
             Mood::Calm
@@ -1597,6 +2542,7 @@ impl AppState {
             Mood::Focused
         };
 
+        self.pet.roblox_eyes = is_huss_media(&self.media);
         self.pet.set_context_mood(target_mood);
     }
 
@@ -1609,6 +2555,12 @@ impl AppState {
     }
 
     pub fn toggle_visibility(&mut self) {
+        if self.is_update_required() {
+            self.is_visible = true;
+            self.mode = IslandMode::Expanded;
+            self.sync_targets();
+            return;
+        }
         self.is_visible = !self.is_visible;
         if !self.is_visible {
             self.is_hovered = false;
@@ -1661,6 +2613,18 @@ pub fn month_name(month: u8) -> &'static str {
     }
 }
 
+fn is_huss_media(media: &MediaSnapshot) -> bool {
+    if !media.has_track() {
+        return false;
+    }
+    let title = media.title.to_ascii_lowercase();
+    let artist = media.artist.to_ascii_lowercase();
+    title.contains("huss")
+        || artist.contains("huss")
+        || title.contains("hus hus")
+        || artist.contains("hus hus")
+}
+
 fn hsl_to_rgb(h_deg: f32, s: f32, l: f32) -> (f32, f32, f32) {
     let h = ((h_deg % 360.0) + 360.0) % 360.0;
     let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
@@ -1686,5 +2650,160 @@ mod tests {
         assert_eq!(days_in_month(2024, 2), 29);
         assert_eq!(days_in_month(2026, 2), 28);
         assert_eq!(first_weekday_mon0(2026, 12), 1);
+    }
+
+    #[test]
+    fn aggregates_screen_time_across_today_week_month_overall() {
+        let now = LocalDateTime {
+            year: 2026,
+            month: 12,
+            day: 16,
+            hour: 12,
+            minute: 0,
+        };
+        let mut state = AppState::new(false, now);
+        state.store.screen_daily = vec![
+            DailyScreenEntry {
+                date: "2026-12-16".to_string(),
+                name: "Antigravity".to_string(),
+                secs: 600,
+                is_ai: true,
+            },
+            DailyScreenEntry {
+                date: "2026-12-12".to_string(),
+                name: "Antigravity".to_string(),
+                secs: 1200,
+                is_ai: true,
+            },
+            DailyScreenEntry {
+                date: "2026-11-25".to_string(),
+                name: "Codex".to_string(),
+                secs: 1800,
+                is_ai: true,
+            },
+        ];
+        state.store.screen_older = vec![ScreenTimeEntry {
+            name: "Antigravity".to_string(),
+            secs: 3600,
+            is_ai: true,
+        }];
+
+        let sum_for = |r| state.screen_time_rows(r).iter().map(|s| s.secs).sum::<u32>();
+        assert_eq!(sum_for(ScreenTimeRange::Today), 600);
+        assert_eq!(sum_for(ScreenTimeRange::Week), 1800);
+        assert_eq!(sum_for(ScreenTimeRange::Month), 3600);
+        assert_eq!(sum_for(ScreenTimeRange::Overall), 7200);
+    }
+
+    #[test]
+    fn scared_wake_triggers_hus_speech_and_huss_triggers_roblox_eyes() {
+        let now = LocalDateTime::default();
+        let mut state = AppState::new(false, now);
+
+        // Enter sleep state on idle heartbeat.
+        state.on_heartbeat(
+            SLEEP_IDLE_MS + 1000,
+            now,
+            SystemVitals::default(),
+            PrivacySnapshot::default(),
+            None,
+            None,
+            None,
+            None,
+            HashSet::new(),
+            None,
+        );
+        assert_eq!(state.pet.mood, Mood::Sleepy);
+
+        // Wake up suddenly -> scared + "hus hus huss!!" + HusSfx audio cue
+        state.on_heartbeat(
+            100,
+            now,
+            SystemVitals::default(),
+            PrivacySnapshot::default(),
+            None,
+            None,
+            None,
+            None,
+            HashSet::new(),
+            None,
+        );
+        assert_eq!(state.pet.mood, Mood::Scared);
+        assert_eq!(state.active_speech(), Some("hus hus huss!!"));
+        assert_eq!(state.take_audio_cue(), Some(AudioCue::HusSfx));
+
+        // Playing huss huss huss audio turns on Roblox eyes.
+        let mut media = MediaSnapshot::default();
+        media.title = "Huss Huss Huss Remix".to_string();
+        media.is_playing = true;
+        state.set_media(media);
+        assert!(state.pet.roblox_eyes);
+
+        // Drag-and-drop shelf keeps paths in memory under Dock -> File Shelf.
+        state.on_files_dropped(vec!["C:\\tmp\\demo.txt".to_string()]);
+        assert_eq!(state.active_tab, IslandTab::Dock);
+        assert_eq!(state.dock_sub_view, DockSubView::Shelf);
+        assert_eq!(state.shelf_files.len(), 1);
+        assert_eq!(state.shelf_files[0].name, "demo.txt");
+
+        // Situational untouched/idle dialogue avoids repeating lines back-to-back.
+        let ctx = SpeechContext {
+            user_name: Some("Ankit"),
+            idle_secs: 25,
+            ..Default::default()
+        };
+        let q1 = state.pet.pick_contextual_line(&ctx);
+        let q2 = state.pet.pick_contextual_line(&ctx);
+        let q3 = state.pet.pick_contextual_line(&ctx);
+        assert_ne!(q1, q2);
+        assert_ne!(q2, q3);
+        assert_ne!(q1, q3);
+
+        // Situational meme SFX: respects 10-minute cooldown and 5s hard cutoff.
+        state.store.user_name = Some("Ankit".to_string());
+        state.store.sound_fx_enabled = true;
+        state.media.is_playing = false;
+        state.pet.mood = Mood::Calm;
+        let _ = state.take_audio_cue();
+        assert!(state.trigger_situational_sfx(SituationalSfx::Boom));
+        assert_eq!(
+            state.take_audio_cue(),
+            Some(AudioCue::Situational(SituationalSfx::Boom))
+        );
+        // Immediate second trigger is blocked by the 10-minute cooldown.
+        assert!(!state.trigger_situational_sfx(SituationalSfx::Win));
+        assert_eq!(state.take_audio_cue(), None);
+
+        // Expire 5s audio timer -> step() must emit stop_sfx.
+        state.sfx_stop_at = Some(Instant::now() - Duration::from_millis(10));
+        let _ = state.step();
+        assert!(state.take_stop_sfx());
+
+        // Regular 4 SFX (SaxChill/ErrorBonk/MysterySpy/Faaah) use separate 150s cooldown (plus 20s min gap).
+        state.last_any_sfx_at = Some(Instant::now() - Duration::from_secs(25));
+        assert!(state.trigger_situational_sfx(SituationalSfx::ErrorBonk));
+        assert_eq!(
+            state.take_audio_cue(),
+            Some(AudioCue::Situational(SituationalSfx::ErrorBonk))
+        );
+        // Immediate follow-up regular SFX blocked by 150s cooldown.
+        state.last_any_sfx_at = Some(Instant::now() - Duration::from_secs(25));
+        assert!(!state.trigger_situational_sfx(SituationalSfx::SaxChill));
+
+        // Mandatory GitHub update blocker locks collapse and prevents hiding.
+        state.set_update_state(UpdateState::Required(
+            crate::providers::updater::ReleaseInfo {
+                version: "9.9.9".to_string(),
+                build_rev: 99,
+                tag: "v9.9.9.99".to_string(),
+                sha: "abc1234".to_string(),
+                sha256: None,
+                download_url: "https://github.com/Ankit-Mahadani/koko/releases/latest/download/koko.exe"
+                    .to_string(),
+            },
+        ));
+        assert!(state.is_update_required());
+        state.set_mode(IslandMode::Collapsed);
+        assert_eq!(state.mode, IslandMode::Expanded);
     }
 }

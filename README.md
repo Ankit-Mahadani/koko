@@ -2,9 +2,16 @@
 
 # Koko
 
-**A featherweight (~550 KB) Windows 11 Dynamic Island with a reactive animated pet, live synced lyrics, sound-reactive ambient light, system telemetry, AI usage & screen time, weather, notifications, clipboard history, and productivity tools.**
+**A featherweight (~1.23 MB) Windows 11 Dynamic Island with a reactive animated pet, custom skins & themes, synced lyrics, sound-reactive ambient light, live telemetry, AI usage & multi-range screen time, dev companion, drag-and-drop file shelf, and mandatory GitHub auto-updates.**
 
-Built in pure Rust with Direct2D & DirectComposition — no Electron, no WebView2, no runtime bloat.
+Built in pure Rust with Direct2D & DirectComposition — single standalone `.exe`, zero Electron, zero WebView2, zero runtime bloat.
+
+[![Release Koko](https://github.com/Ankit-Mahadani/koko/actions/workflows/release.yml/badge.svg)](https://github.com/Ankit-Mahadani/koko/actions/workflows/release.yml)
+[![Latest Release](https://img.shields.io/github/v/release/Ankit-Mahadani/koko?label=download&color=22c55e)](https://github.com/Ankit-Mahadani/koko/releases/latest)
+![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-0078D4)
+![License](https://img.shields.io/badge/license-MIT-blue)
+
+<br />
 
 ![Koko Collapsed Island](docs/assets/island-collapsed.png)
 
@@ -12,64 +19,75 @@ Built in pure Rust with Direct2D & DirectComposition — no Electron, no WebView
 
 ---
 
-## Screenshots
+## Install & Auto-Updates
 
-| Home & Media | Real-Time Stats (Dynamic Sizing) |
-| :---: | :---: |
-| ![Koko Home & Media](docs/assets/island-home.png) | ![Koko Stats](docs/assets/island-stats.png) |
-
-| Weather (`wttr.in`) | AI Model Usage & Screen Time |
-| :---: | :---: |
-| ![Koko Weather](docs/assets/island-weather.png) | ![Koko AI Usage](docs/assets/island-ai.png) |
-
-| Focus Mode & Guided Breathing |
-| :---: |
-| ![Koko Focus Mode](docs/assets/island-focus.png) |
+1. Download **`koko.exe`** from [**Latest GitHub Release**](https://github.com/Ankit-Mahadani/koko/releases/latest) and run it anywhere on Windows 10/11 (all SFX audio & dialogue are compiled inside the single executable).
+2. All preferences, window position, screen time, File Shelf pins, To-Dos, Calendar notes, and Focus streaks save automatically to **`%LOCALAPPDATA%\Koko\state.txt`** on each respective PC.
+3. Every push to `main` automatically builds and publishes a signed SHA-256 release via GitHub Actions. Running `koko.exe` checks for new releases on startup and every 15 minutes — when a newer build is live, Koko presents a **Mandatory Update** prompt with **1-click SHA-256 verified self-update & relaunch**.
 
 ---
 
-## Features
+## Screenshots
 
-### Expressive Animated Pet
-- **Contextual Moods:** Reacts automatically to your activity and environment:
-  - **Working (`Focused`):** Stays attentive alongside you when actively typing or moving the mouse.
-  - **Bored (`Bored`):** After idle inactivity, entertains itself with winks, looking around, playful hops, and occasional desktop cursor-peeking.
-  - **Sleepy (`Sleepy`):** Yawns and drifts off with rising `z Z` animations when you step away (`GetLastInputInfo`).
-  - **Song Moods:** Analyzes track title and lyrics to reflect **Happy** (`^ ^`), **Sad** (puppy brows + tear shimmer), or **Excited** expressions.
-  - **Malfunction (`Angry`):** Furrowed brows and micro-shake on network/fetch failures (pet Koko to cheer it back up!).
-- **Interactive:** Hover to make Koko track your cursor; click Koko's face to pet it.
+| Home, Media & Synced Lyrics | Real-Time Telemetry (`Stats` & Net Speed) |
+| :---: | :---: |
+| ![Koko Home & Media](docs/assets/island-home.png) | ![Koko Stats](docs/assets/island-stats.png) |
 
-### Music, Synced Lyrics & Sound-Reactive Ambient Light
-- **Windows Media (SMTC):** Event-driven integration with Spotify, browsers (YouTube / YouTube Music), Apple Music, VLC, and any SMTC-compatible player—showing track title, artist, animated equalizer bars, timeline progress, and `|<` / `▶ ⏸` / `>|` controls.
-- **Synced Lyrics (`LRCLIB`):** Automatically fetches timestamped `.lrc` lyrics over WinHTTP and syncs line-by-line with playback in both collapsed and expanded views (with in-memory caching and fallback search).
-- **Ambient Light (ON/OFF):** Samples real-time Windows Core Audio output (`IAudioMeterInformation`) to pulse a dual-tone color-shifting ambient glow around the island with every beat and volume swell. Toggleable from the top-right header or context menu.
+| Live Weather (`wttr.in`) | Focus Timer, Breathing & Productivity |
+| :---: | :---: |
+| ![Koko Weather](docs/assets/island-weather.png) | ![Koko Focus Mode](docs/assets/island-focus.png) |
 
-### Real-Time Telemetry (`Stats` Tab & Pill HUD)
-- Monitor **FPS** (DWM composition rate vs monitor Hz), **CPU %** (`GetSystemTimes`), **GPU 3D %** (PDH), **RAM % / GB** (`GlobalMemoryStatusEx`), and **Disk % / Free GB** (PDH + `GetDiskFreeSpaceExW`).
-- **Dynamic Sizing:** Enable any subset of metrics (`FPS`, `CPU`, `GPU`, `RAM`, `Disk`) and both the **collapsed pill width** and **expanded card layout** resize automatically to match only the metrics you enabled.
+| AI Model Usage % & Live Status | Screen Time (`Today` / `1W` / `1M` / `All`) |
+| :---: | :---: |
+| ![Koko AI Usage](docs/assets/island-ai.png) | ![Koko Screen Time](docs/assets/island-screentime.png) |
 
-### Weather (`Weather` Tab)
-- Powered by [`wttr.in`](https://wttr.in) over WinHTTP—displays current temperature, condition, **Feels Like**, **Humidity %**, and **Wind Speed (km/h)**.
-- Auto-detects location or lets you set any custom city inline, plus an optional **In Pill** display toggle.
+| Dock (`Apps`, `File Shelf`, `Clipboard`) | Dev Companion (Git & Localhost Radar) |
+| :---: | :---: |
+| ![Koko Dock](docs/assets/island-dock.png) | ![Koko Dev Companion](docs/assets/island-dev.png) |
 
-### AI Model Usage & Screen Time (`AI` Tab)
-- **AI Apps & Usage %:** Detects active & installed AI tools including **Antigravity**, **Codex**, **OpenCode**, **Claude**, **Cursor**, **Windsurf**, **Ollama**, **LM Studio**, **ChatGPT**, **Gemini**, **Aider**, and **Copilot** with live running status indicators.
-  - Reads Codex CLI's local `rate_limits.primary.used_percent` from `~/.codex/sessions` when available, and tracks active daily budget usage (`1h` / `2h` / `4h`) for AI tools.
-- **App Screen Time:** Tracks daily foreground screen time per application locally (resets daily, stores executable names only—never window titles).
+---
 
-### Notifications, Clipboard & Productivity
-- **Windows Notifications (`Notif` Tab):** Mirrors Action Center toast notifications via `UserNotificationListener`, pops a 5-second collapsed toast banner when new alerts arrive, and supports individual dismissal or `Clear All`.
-- **Clipboard History (`Clip` Tab):** Event-driven `WM_CLIPBOARDUPDATE` listener storing recent Unicode text snippets in memory—tap any clip to copy it back immediately.
-- **Focus Mode & Guided Breathing (`Focus` Tab):** `15m` / `25m` / `45m` (`±5m`) Pomodoro timer with a collapsed pill countdown and completion chime, plus a 60-second **Inhale / Hold / Exhale** breathing ring.
-- **To-Do List (`To-Do` Tab):** Inline keyboard typing (`+ Add task` + `Enter`), 1-click quick presets (`Deep work`, `Hydrate`, `Review PR`, `Stretch`), completion checkboxes, and pagination.
-- **Calendar (`Cal` Tab):** Interactive monthly calendar grid with today/selection highlights, event dot indicators, and custom per-day notes.
-- **Favorite & Recent Apps (`Apps` Tab):** 1-click app launcher with pinned favorites and opt-in foreground recent-app capture.
+## What's Inside
 
-### Window Ergonomics & Controls
-- **Collapsed Modes:** Switch between **Standard**, **Eyes Only** (minimal pet-only pill), and **Thin Top Bar** (hides as a sleek `7` DIP top bar and smoothly pops out when your cursor comes close).
-- **Movable + Lock + Reorient:** Drag the island anywhere across monitors (`%LOCALAPPDATA%\Koko\state.txt`), toggle **Lock Position** (padlock button) to prevent accidental drags, or click **Reorient** (target button) to snap straight back to top-center.
-- **Auto-Collapse:** Clicking anywhere outside the expanded island minimizes it automatically.
-- **Click-Through:** Uses `SetWindowRgn` so transparent areas outside the pill never block clicks to apps underneath.
+### 1. Expressive Animated Pet, Skins & Interactive Audio
+- **4 Pet Skins & 4 Glass Themes:** Switch live between **Classic**, **Cat**, **Cyber**, and **Ghost** skins and **Obsidian**, **Frosted**, **Neon**, or **Rose** themes right from the **Home** tab.
+- **Contextual Moods:** Reacts automatically to your activity — **Focused** while typing, **Bored** with winks, hops, and desktop cursor-peeking when idle, **Sleepy** (`z Z`) when away, **Scared** (`"hus hus huss!!"`) when startled awake, **Angry** on network/system alerts, and **Roblox Eyes** whenever `"huss huss huss"` audio/video plays.
+- **Song Sentiment:** Reads live track titles and lyrics to mirror **Happy**, **Sad**, or **Excited** expressions.
+- **Gen-Z Voice, TTS & Situational SFX:** Speaks non-repeating contextual Gen-Z lines via Windows SAPI TTS alongside low-volume, `<= 5s` situational sound effects gated by smart cooldowns (suppressed automatically during sleep or active music playback).
+- **Mini-Game & Care (`Play` & `Feed`):** Play **Star Catcher** right inside the Home card and feed Koko **Coffee / Ramen / Matcha** to recharge pet energy (`Pet Energy` bar + high score saved locally).
+
+### 2. Music, Synced Lyrics & Ambient Light
+- **Windows SMTC Media:** Works with Spotify, YouTube / YouTube Music, browsers, Apple Music, VLC, and any SMTC player — showing track metadata, animated equalizer bars, seek progress, master volume wheel scroll + OSD, output device cycling, and playback controls.
+- **Synced Lyrics (`LRCLIB`):** Automatically fetches timestamped `.lrc` lyrics over WinHTTP and highlights the active line in both collapsed and expanded views.
+- **Sound-Reactive Ambient Light:** Samples Core Audio peaks (`IAudioMeterInformation`) to pulse a color-shifting border halo around the island (toggleable from the top header or tray menu).
+
+### 3. Organized 6-Tab Workspace
+Koko groups every tool cleanly into 6 top-level tabs with segmented sub-views:
+
+- **`Home`** — First-time interactive name intro, Pet care, Skins & Themes, Media/Lyrics player, Star Catcher mini-game, quick Focus/Breathe launch.
+- **`System`** (`Stats` · `Weather` · `Notif`)
+  - **Stats & Net:** Real-time **FPS**, **CPU %**, **GPU 3D %**, **RAM % / GB**, **Disk % / Free GB**, and **Network `↓/↑` speed** (`WiFi/Eth`), plus dynamic pill resizing and CPU/RAM/Battery alerts.
+  - **Privacy Guard:** Live **MIC / CAM** hardware indicator badge when another app uses your camera or microphone.
+  - **Weather (`wttr.in`):** Current temp, condition, **Feels Like**, **Humidity %**, **Wind**, inline custom city search, and optional **In Pill** display.
+  - **Notifications:** Mirrors Windows Action Center toasts with 5-second collapsed popups and individual/bulk dismissal.
+- **`Focus`** (`Timer` · `To-Do` · `Calendar`)
+  - **Focus & Breathe:** `15m` / `25m` / `45m` (`±5m`) Pomodoro timer with streak tracking + 60-second **Inhale / Hold / Exhale** guided breathing ring.
+  - **To-Do & Calendar:** Inline keyboard task entry, 1-click presets, checkboxes, and an interactive monthly calendar with per-day notes.
+- **`AI`** (`AI Usage %` · `Screen Time`)
+  - **AI Tools & Quota:** Detects **Antigravity**, **Codex**, **OpenCode**, **Claude**, **Cursor**, **Windsurf**, **Ollama**, **LM Studio**, **ChatGPT**, **Gemini**, **Aider**, and **Copilot**, reads local `~/.codex/sessions` primary usage %, tracks daily AI streaks, and paces usage against `1h / 2h / 4h` budgets.
+  - **Screen Time Ranges:** Aggregates per-app active time across **Today**, **1W (7 days)**, **1M (30 days)**, and **All (Overall)** locally per PC.
+- **`Dock`** (`Apps` · `File Shelf` · `Clipboard`)
+  - **Favorite & Recent Apps:** 1-click launcher with custom favorites and opt-in foreground recent-app tracking.
+  - **Drag-and-Drop File Shelf:** Drop files or folders directly onto Koko to pin them locally across restarts (clicking outside on `File Shelf` stays open so you can grab files freely).
+  - **Clipboard History:** Instant `WM_CLIPBOARDUPDATE` listener holding recent text snippets in memory for 1-click re-copy.
+- **`Dev`**
+  - **Git & Build Watcher:** Monitors a local repository (or drop any `.git` folder onto Koko!) for branch name, dirty file count, and active `cargo` / `rustc` / `npm` / `vite` / `python` builds with completion reactions.
+  - **Localhost Dev Radar:** Scans listening local dev ports (`8000`–`5173`, etc.) so you can open running web apps in your browser with one click.
+
+### 4. Ergonomics & Release Automation
+- **Collapsed Modes:** Cycle **Standard**, **Eyes Only**, or **Thin Top Bar** (hides as a sleek top bar and expands smoothly on cursor proximity).
+- **Movable, Lock & Reorient:** Drag anywhere across multi-monitor setups, toggle **Lock Position**, or click **Reorient** to snap back to top-center.
+- **Click-Through & Startup:** Transparent outer pixels never intercept clicks (`SetWindowRgn`); optional **Run at Startup** toggle in the system tray menu alongside **Check for Updates**.
 
 ---
 
@@ -77,58 +95,58 @@ Built in pure Rust with Direct2D & DirectComposition — no Electron, no WebView
 
 | Component | Implementation |
 | :--- | :--- |
-| **Language** | Rust (2021 edition) |
+| **Language** | Rust (2021 edition, static Windows target) |
 | **Rendering** | Direct3D 11, Direct2D 1.1, DirectWrite, DXGI Flip-Sequential SwapChain, DirectComposition |
 | **Media & Notifications** | WinRT `GlobalSystemMediaTransportControlsSessionManager` & `UserNotificationListener` |
-| **Audio & Telemetry** | Core Audio `IAudioMeterInformation`, PDH counters, `DwmGetCompositionTimingInfo`, `GetSystemTimes` |
-| **Network** | Native Windows `WinHTTP` (`lrclib.net` & `wttr.in`) — zero TLS/async runtime dependencies |
-| **Persistence & Logs** | Local state in `%LOCALAPPDATA%\Koko\state.txt`; optional 64-line ring log via `--log` |
+| **Audio, Voice & SFX** | Core Audio `IAudioMeterInformation`, Windows SAPI `ISpVoice`, embedded PCM WAVs via `PlaySoundW` |
+| **Telemetry & Privacy** | PDH GPU/Disk counters, `GetSystemTimes`, `GetIfTable2`, `DwmGetCompositionTimingInfo`, `ConsentStore` mic/cam |
+| **Network & Updates** | Native Windows `WinHTTP` (`lrclib.net`, `wttr.in`, GitHub Releases + SHA-256 self-updater) |
+| **Local Storage** | Atomic per-PC store in `%LOCALAPPDATA%\Koko\state.txt`; optional 64-line ring log via `--log` |
 
 ### Project Layout
 ```text
+.github/workflows/release.yml   # Automated Windows test, release build & GitHub Release publisher
+build.rs                        # Stamps compile-time KOKO_BUILD_REV & KOKO_GIT_SHA
+assets/                         # Embedded low-volume <= 5s audio clips (onboarding, hus, situational SFX)
 src/
-├── main.rs                    # Entry point, single-instance guard, DPI & priority setup
-├── app/mod.rs                 # State coordinator, springs, focus/breathe timers, contextual moods
-├── pet/mod.rs                 # Procedural eye geometry, blink/gaze/antic state machine
-├── ui/mod.rs                  # 10-tab layout geometry, dynamic stat cards, hit-testing
-├── render/mod.rs              # Direct2D + DirectComposition renderer & ambient bloom
-├── platform/mod.rs            # Win32 window, drag/lock/reorient, proximity peek, clipboard, tray
-├── settings/mod.rs            # Persistent store (state.txt) & ring logger
+├── main.rs                     # Entry point, single-instance guard, DPI & priority setup
+├── app/mod.rs                  # State coordinator, springs, focus/breathe timers, SFX cooldowns, update gate
+├── pet/mod.rs                  # Procedural eye geometry, skins, blink/gaze/Roblox state, Gen-Z dialogue
+├── ui/mod.rs                   # 6-tab layout geometry, sub-views, dynamic cards, hit-testing
+├── render/mod.rs               # Direct2D + DirectComposition renderer, ambient glow & update blocker UI
+├── platform/mod.rs             # Win32 window, drag/lock/reorient, proximity peek, clipboard, tray menu
+├── settings/mod.rs             # Atomic per-PC store (state.txt) & ring logger
 └── providers/
-    ├── audio.rs               # Core Audio peak meter for reactive ambient light
-    ├── clipboard.rs           # Win32 clipboard text listener & writer
-    ├── lyrics.rs              # LRCLIB fetcher, LRC parser, sentiment classifier
-    ├── metrics.rs             # Real-time FPS, CPU, GPU, RAM, Disk collector
-    ├── net.rs                 # Shared WinHTTP HTTPS client & JSON helpers
-    ├── notifications.rs       # Windows Action Center toast listener
-    ├── screentime.rs          # Screen time, running AI apps & Codex rate-limit reader
-    └── weather.rs             # wttr.in live weather fetcher
+    ├── audio.rs                # Core Audio peak meter & output device control
+    ├── clipboard.rs            # Win32 clipboard text listener & writer
+    ├── dev.rs                  # Local Git status, build watcher & localhost port radar
+    ├── lyrics.rs               # LRCLIB fetcher, LRC parser, sentiment classifier
+    ├── metrics.rs              # Real-time FPS, CPU, GPU, RAM, Disk & Net speed collector
+    ├── net.rs                  # Shared WinHTTP HTTPS client (JSON + streaming binary download)
+    ├── notifications.rs        # Windows Action Center toast listener
+    ├── privacy.rs              # Active mic/cam detector & Windows Startup registry toggle
+    ├── screentime.rs           # Multi-range screen time, running AI apps & Codex rate-limit reader
+    ├── updater.rs              # GitHub manifest checker, SHA-256 verifier & self-replacing updater
+    ├── voice.rs                # SAPI TTS worker & embedded PlaySoundW SFX player
+    └── weather.rs              # wttr.in live weather fetcher
 ```
 
 ---
 
-## Building & Running
+## Building from Source
 
-### Prerequisites
-- **Windows 10 / 11** (x64 or ARM64)
-- **Rust toolchain** (`x86_64-pc-windows-msvc` or `aarch64-pc-windows-msvc`)
-
-### Commands
 ```powershell
-# Run in debug mode
-cargo run
-
-# Build optimized release binary (~550 KB, static CRT)
-cargo build --release
-
-# Run release binary
-.\target\release\koko.exe
-
-# Run with diagnostic ring-buffer logging (%LOCALAPPDATA%\Koko\koko.log)
-.\target\release\koko.exe --log
-
 # Run unit tests
 cargo test
+
+# Build optimized standalone release binary (~1.23 MB)
+cargo build --release
+
+# Launch release binary
+.\target\release\koko.exe
+
+# Optional diagnostic logging (%LOCALAPPDATA%\Koko\koko.log)
+.\target\release\koko.exe --log
 ```
 
 ---
@@ -136,11 +154,8 @@ cargo test
 ## Privacy
 
 - **Zero telemetry or analytics.**
-- **Logging is disabled by default** (enabled only when launched with `--log`).
-- **Lyrics (`LRCLIB`):** Sends only track title, artist, album, and duration; lyric text is never logged.
-- **Weather (`wttr.in`):** Toggleable (`Live: ON/OFF`); weather responses are never logged.
-- **Screen Time & Recent Apps:** Stores executable names/paths locally only; window titles are never stored.
-- **Notifications & Clipboard:** Held in memory only and never written to disk.
+- **Local per-PC storage:** All settings, screen time, AI usage, To-Dos, Calendar notes, and File Shelf pins stay strictly on your machine in `%LOCALAPPDATA%\Koko\state.txt`.
+- **Notifications & Clipboard history** remain in memory only and are never written to disk or logs.
 
 See [docs/PRIVACY.md](docs/PRIVACY.md) for full details.
 
