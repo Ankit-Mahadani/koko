@@ -9,6 +9,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   release-windows:
     name: Build & Publish Windows Release
@@ -26,7 +30,24 @@ jobs:
         run: cargo test
 
       - name: Build optimized release binary
-        run: cargo build --release
+        run: cargo build --release --bin koko
+
+      - name: Sign release executable
+        env:
+          CODESIGN_PFX_BASE64: ${{ secrets.CODESIGN_PFX_BASE64 }}
+          CODESIGN_PFX_PASSWORD: ${{ secrets.CODESIGN_PFX_PASSWORD }}
+        shell: pwsh
+        run: |
+          & ./tools/sign-exe.ps1 -ExePath "target/release/koko.exe"
+
+      - name: Build & sign KokoSetup installer wizard
+        env:
+          CODESIGN_PFX_BASE64: ${{ secrets.CODESIGN_PFX_BASE64 }}
+          CODESIGN_PFX_PASSWORD: ${{ secrets.CODESIGN_PFX_PASSWORD }}
+        shell: pwsh
+        run: |
+          cargo build --release --bin KokoSetup --features embed-setup
+          & ./tools/sign-exe.ps1 -ExePath "target/release/KokoSetup.exe"
 
       - name: Prepare release artifacts & manifest
         id: meta
@@ -48,6 +69,7 @@ jobs:
 
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item -Force $exe "dist/koko.exe"
+          Copy-Item -Force "target/release/KokoSetup.exe" "dist/KokoSetup.exe"
           "$hash  koko.exe" | Set-Content -Encoding ascii "dist/SHA256SUMS.txt"
 
           @{
@@ -75,7 +97,7 @@ jobs:
           $notes = "Automated Koko release ($tag @ $sha). Built directly from main."
           $exists = gh release view $tag 2>$null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag dist/koko.exe dist/manifest.json dist/SHA256SUMS.txt --clobber
+            gh release upload $tag dist/koko.exe dist/KokoSetup.exe dist/manifest.json dist/SHA256SUMS.txt --clobber
           } else {
-            gh release create $tag dist/koko.exe dist/manifest.json dist/SHA256SUMS.txt --latest --title "Koko $tag" --notes "$notes"
+            gh release create $tag dist/koko.exe dist/KokoSetup.exe dist/manifest.json dist/SHA256SUMS.txt --latest --title "Koko $tag" --notes "$notes"
           }

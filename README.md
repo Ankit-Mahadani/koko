@@ -23,9 +23,9 @@ Built in pure Rust with Direct2D & DirectComposition — single standalone `.exe
 
 ## Install & Auto-Updates
 
-1. Download **`koko.exe`** from [**Latest GitHub Release**](https://github.com/Ankit-Mahadani/koko/releases/latest) and run it anywhere on Windows 10/11 (all SFX audio & dialogue are compiled inside the single executable).
+1. Download **`KokoSetup.exe`** (interactive setup wizard with Terms & License Agreement, custom install directory picker, Desktop/Start Menu shortcuts, Windows startup option, and Installed Apps uninstaller) — or grab standalone **`koko.exe`** — from [**Latest GitHub Release**](https://github.com/Ankit-Mahadani/koko/releases/latest).
 2. All preferences, window position, screen time, File Shelf pins, To-Dos, Calendar notes, and Focus streaks save automatically to **`%LOCALAPPDATA%\Koko\state.txt`** on each respective PC.
-3. Every push to `main` automatically builds and publishes a signed SHA-256 release via GitHub Actions. Running `koko.exe` checks for new releases on startup and every 15 minutes — when a newer build is live, Koko presents a **Mandatory Update** prompt with **1-click SHA-256 verified self-update & relaunch**.
+3. Every push to `main` automatically builds and publishes a signed SHA-256 release via GitHub Actions. Running `koko.exe` checks for new releases on startup and every 90 seconds — when a newer build is live, Koko presents a **Mandatory Update** prompt with **1-click SHA-256 verified self-update & relaunch**.
 
 ---
 
