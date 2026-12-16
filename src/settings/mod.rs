@@ -174,6 +174,7 @@ pub struct KokoStore {
     pub voice_tts_enabled: bool,
     pub pet_energy: u8,
     pub game_best: u32,
+    pub runner_best: u32,
     pub watched_repo: String,
     pub ai_streak_days: u32,
     pub last_ai_date: String,
@@ -216,6 +217,7 @@ impl Default for KokoStore {
             voice_tts_enabled: true,
             pet_energy: 85,
             game_best: 0,
+            runner_best: 0,
             watched_repo: String::new(),
             ai_streak_days: 0,
             last_ai_date: String::new(),
@@ -281,6 +283,7 @@ impl KokoStore {
             voice_tts_enabled: true,
             pet_energy: 85,
             game_best: 0,
+            runner_best: 0,
             watched_repo: String::new(),
             ai_streak_days: 0,
             last_ai_date: String::new(),
@@ -350,6 +353,9 @@ impl KokoStore {
                 Some("PET_CARE") if parts.len() >= 3 => {
                     store.pet_energy = parts[1].parse::<u8>().unwrap_or(85).min(100);
                     store.game_best = parts[2].parse::<u32>().unwrap_or(0);
+                }
+                Some("RUNNER_BEST") if parts.len() >= 2 => {
+                    store.runner_best = parts[1].parse::<u32>().unwrap_or(0);
                 }
                 Some("WATCH_REPO") if parts.len() >= 2 => {
                     store.watched_repo = unescape_field(parts[1]);
@@ -586,6 +592,7 @@ impl KokoStore {
             b01(self.voice_tts_enabled)
         ));
         out.push_str(&format!("PET_CARE\t{}\t{}\n", self.pet_energy, self.game_best));
+        out.push_str(&format!("RUNNER_BEST\t{}\n", self.runner_best));
         if !self.watched_repo.is_empty() {
             out.push_str(&format!("WATCH_REPO\t{}\n", escape_field(&self.watched_repo)));
         }

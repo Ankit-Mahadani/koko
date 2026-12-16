@@ -26,11 +26,12 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
-    RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE,
-    REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+    HKEY_LOCAL_MACHINE, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, TerminateProcess, PROCESS_TERMINATE,
+    GetCurrentProcessId, OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    PROCESS_TERMINATE,
 };
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -774,8 +775,11 @@ fn stop_other_koko_instances() {
                     if name.eq_ignore_ascii_case("koko.exe")
                         || name.eq_ignore_ascii_case("koko-app.exe")
                     {
-                        if let Ok(proc_h) = OpenProcess(PROCESS_TERMINATE, false, entry.th32ProcessID) {
+                        if let Ok(proc_h) =
+                            OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, entry.th32ProcessID)
+                        {
                             let _ = TerminateProcess(proc_h, 0);
+                            let _ = WaitForSingleObject(proc_h, 2500);
                             let _ = CloseHandle(proc_h);
                         }
                     }
@@ -871,20 +875,39 @@ where
         &format!("Extracting koko.exe to {}", install_dir.display()),
     );
     let dest_exe = install_dir.join("koko.exe");
-    if !EMBEDDED_KOKO_EXE.is_empty() {
-        fs::write(&dest_exe, EMBEDDED_KOKO_EXE)
-            .map_err(|e| format!("Failed to install koko.exe: {e}"))?;
-    } else {
-        let cur_exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let sidecar = cur_exe.with_file_name("koko-app.exe");
-        if !sidecar.exists() {
-            return Err(format!(
-                "koko runtime payload not bundled and not found next to setup ({}).",
-                sidecar.display()
-            ));
+    let mut last_write_err = None;
+    for attempt in 0..10 {
+        let res = if !EMBEDDED_KOKO_EXE.is_empty() {
+            fs::write(&dest_exe, EMBEDDED_KOKO_EXE)
+                .map_err(|e| format!("Failed to install koko.exe: {e}"))
+        } else {
+            let cur_exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let sidecar = cur_exe.with_file_name("koko-app.exe");
+            if !sidecar.exists() {
+                return Err(format!(
+                    "koko runtime payload not bundled and not found next to setup ({}).",
+                    sidecar.display()
+                ));
+            }
+            fs::copy(&sidecar, &dest_exe)
+                .map(|_| ())
+                .map_err(|e| format!("Failed to copy runtime executable: {e}"))
+        };
+        match res {
+            Ok(()) => {
+                last_write_err = None;
+                break;
+            }
+            Err(e) => {
+                last_write_err = Some(e);
+                if attempt < 9 {
+                    std::thread::sleep(std::time::Duration::from_millis(160));
+                }
+            }
         }
-        fs::copy(&sidecar, &dest_exe)
-            .map_err(|e| format!("Failed to copy runtime executable: {e}"))?;
+    }
+    if let Some(err) = last_write_err {
+        return Err(err);
     }
     if delay_ui {
         std::thread::sleep(std::time::Duration::from_millis(240));
@@ -913,6 +936,17 @@ where
                 .join("Programs");
             let _ = fs::create_dir_all(&sm);
             let _ = create_shortcut(&dest_exe, &sm.join("Koko.lnk"));
+        }
+        if can_write_hklm() {
+            if let Some(progdata) = std::env::var_os("ProgramData").map(PathBuf::from) {
+                let common_sm = progdata
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("Start Menu")
+                    .join("Programs");
+                let _ = fs::create_dir_all(&common_sm);
+                let _ = create_shortcut(&dest_exe, &common_sm.join("Koko.lnk"));
+            }
         }
     }
     if delay_ui {
@@ -972,11 +1006,39 @@ fn update_startup_registry(exe_path: &Path, enabled: bool) {
     }
 }
 
-fn register_uninstaller(install_dir: &Path, exe_path: &Path) {
+fn can_write_hklm() -> bool {
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall"),
+            Some(0),
+            KEY_WRITE,
+            &mut hkey,
+        )
+        .0 == 0
+        {
+            let _ = RegCloseKey(hkey);
+            return true;
+        }
+    }
+    false
+}
+
+fn machine_install_dir() -> Option<String> {
+    std::env::var_os("ProgramW6432")
+        .or_else(|| std::env::var_os("ProgramFiles"))
+        .map(|p| PathBuf::from(p).join("Koko").to_string_lossy().to_string())
+}
+
+fn write_uninstall_hive(root: HKEY, install_dir: &Path, exe_path: &Path) -> bool {
+    let est_kb = fs::metadata(exe_path)
+        .map(|m| (m.len() / 1024).max(1) as u32)
+        .unwrap_or(2800);
     unsafe {
         let mut hkey = HKEY::default();
         if RegCreateKeyExW(
-            HKEY_CURRENT_USER,
+            root,
             w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Koko"),
             Some(0),
             None,
@@ -988,11 +1050,11 @@ fn register_uninstaller(install_dir: &Path, exe_path: &Path) {
         )
         .0 != 0
         {
-            return;
+            return false;
         }
         write_reg_sz(hkey, w!("DisplayName"), "Koko");
         write_reg_sz(hkey, w!("Publisher"), "Ankit Mahadani");
-        write_reg_sz(hkey, w!("DisplayVersion"), "0.1.0");
+        write_reg_sz(hkey, w!("DisplayVersion"), env!("CARGO_PKG_VERSION"));
         write_reg_sz(hkey, w!("DisplayIcon"), &exe_path.to_string_lossy());
         write_reg_sz(hkey, w!("InstallLocation"), &install_dir.to_string_lossy());
         write_reg_sz(
@@ -1005,8 +1067,22 @@ fn register_uninstaller(install_dir: &Path, exe_path: &Path) {
             w!("QuietUninstallString"),
             &format!("\"{}\" --uninstall /S", exe_path.display()),
         );
-        let _ = windows::Win32::System::Registry::RegCloseKey(hkey);
+        write_reg_sz(
+            hkey,
+            w!("URLInfoAbout"),
+            "https://github.com/Ankit-Mahadani/koko",
+        );
+        write_reg_dword(hkey, w!("EstimatedSize"), est_kb);
+        write_reg_dword(hkey, w!("NoModify"), 1);
+        write_reg_dword(hkey, w!("NoRepair"), 1);
+        let _ = RegCloseKey(hkey);
+        true
     }
+}
+
+fn register_uninstaller(install_dir: &Path, exe_path: &Path) {
+    let _ = write_uninstall_hive(HKEY_LOCAL_MACHINE, install_dir, exe_path);
+    let _ = write_uninstall_hive(HKEY_CURRENT_USER, install_dir, exe_path);
 }
 
 unsafe fn write_reg_sz(hkey: HKEY, name: PCWSTR, val: &str) {
@@ -1014,6 +1090,11 @@ unsafe fn write_reg_sz(hkey: HKEY, name: PCWSTR, val: &str) {
     wide.push(0);
     let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
     let _ = RegSetValueExW(hkey, name, Some(0), REG_SZ, Some(bytes));
+}
+
+unsafe fn write_reg_dword(hkey: HKEY, name: PCWSTR, val: u32) {
+    let bytes = val.to_le_bytes();
+    let _ = RegSetValueExW(hkey, name, Some(0), REG_DWORD, Some(&bytes));
 }
 
 fn sync_startup_in_state(startup: bool) {
@@ -1303,8 +1384,15 @@ fn run_silent_install(custom_dir: Option<String>) -> i32 {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
+    let dir_raw = custom_dir.unwrap_or_else(|| {
+        if can_write_hklm() {
+            machine_install_dir().unwrap_or_else(default_install_dir)
+        } else {
+            default_install_dir()
+        }
+    });
     let cfg = InstallConfig {
-        dir_raw: custom_dir.unwrap_or_else(default_install_dir),
+        dir_raw,
         startup: false,
         desktop: false,
         startmenu: true,

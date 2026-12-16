@@ -16,7 +16,8 @@ use std::process::Command;
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE,
+    RegCloseKey, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER,
+    HKEY_LOCAL_MACHINE, KEY_WRITE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, MessageBoxW, PostMessageW, IDYES, MB_ICONQUESTION, MB_YESNO, WM_CLOSE,
@@ -94,6 +95,10 @@ fn run_uninstall(silent: bool) {
             HKEY_CURRENT_USER,
             w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Koko"),
         );
+        let _ = RegDeleteTreeW(
+            HKEY_LOCAL_MACHINE,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Koko"),
+        );
     }
 
     // Remove Desktop and Start Menu shortcuts if present.
@@ -103,6 +108,16 @@ fn run_uninstall(silent: bool) {
     if let Some(app_data) = std::env::var_os("APPDATA").map(PathBuf::from) {
         let _ = std::fs::remove_file(
             app_data
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs")
+                .join("Koko.lnk"),
+        );
+    }
+    if let Some(prog_data) = std::env::var_os("ProgramData").map(PathBuf::from) {
+        let _ = std::fs::remove_file(
+            prog_data
                 .join("Microsoft")
                 .join("Windows")
                 .join("Start Menu")

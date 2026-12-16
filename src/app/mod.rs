@@ -420,6 +420,223 @@ impl ReactionGame {
     }
 }
 
+/// Obstacle inside the 2D Koko endless runner arena (`x` in `0.0..1.0`).
+#[derive(Debug, Clone, Copy)]
+pub struct RunnerObstacle {
+    pub x: f32,
+    pub kind: u8, // 0 = spike, 1 = tall crate, 2 = flying drone
+}
+
+impl RunnerObstacle {
+    /// Returns normalized `(min_y, max_y, half_w)` relative to ground `0.0`.
+    pub fn bounds(self) -> (f32, f32, f32) {
+        match self.kind {
+            1 => (0.0, 0.34, 0.028),
+            2 => (0.28, 0.48, 0.032),
+            _ => (0.0, 0.22, 0.026),
+        }
+    }
+}
+
+/// Collectible treat/star coin inside Koko Run (`+25` score).
+#[derive(Debug, Clone, Copy)]
+pub struct RunnerCoin {
+    pub x: f32,
+    pub y: f32,
+}
+
+/// Summary returned when Koko Run finishes with a collision.
+#[derive(Debug, Clone, Copy)]
+pub struct RunnerSummary {
+    pub score: u32,
+    pub treats: u32,
+}
+
+/// 2D endless cat runner mini-game (`Koko Run`) inside the Games tab.
+#[derive(Debug, Clone)]
+pub struct CatRunnerGame {
+    pub active: bool,
+    pub game_over: bool,
+    pub cat_y: f32,
+    pub cat_vy: f32,
+    pub jumps_used: u8,
+    pub speed: f32,
+    pub distance: f32,
+    pub treats: u32,
+    pub run_phase: f32,
+    pub ground_offset: f32,
+    pub jump_flash: f32,
+    pub obstacles: Vec<RunnerObstacle>,
+    pub coins: Vec<RunnerCoin>,
+    spawn_cooldown: f32,
+    prng: u32,
+}
+
+impl Default for CatRunnerGame {
+    fn default() -> Self {
+        Self {
+            active: false,
+            game_over: false,
+            cat_y: 0.0,
+            cat_vy: 0.0,
+            jumps_used: 0,
+            speed: 0.44,
+            distance: 0.0,
+            treats: 0,
+            run_phase: 0.0,
+            ground_offset: 0.0,
+            jump_flash: 0.0,
+            obstacles: Vec::new(),
+            coins: Vec::new(),
+            spawn_cooldown: 0.9,
+            prng: 0xCA75_1337,
+        }
+    }
+}
+
+impl CatRunnerGame {
+    pub fn start(&mut self) {
+        self.active = true;
+        self.game_over = false;
+        self.cat_y = 0.0;
+        self.cat_vy = 0.0;
+        self.jumps_used = 0;
+        self.speed = 0.44;
+        self.distance = 0.0;
+        self.treats = 0;
+        self.run_phase = 0.0;
+        self.jump_flash = 0.0;
+        self.obstacles.clear();
+        self.coins.clear();
+        self.spawn_cooldown = 0.85;
+    }
+
+    pub fn stop(&mut self) {
+        self.active = false;
+    }
+
+    /// Starts/restarts when idle/game-over, or triggers Jump / Double-Jump while running.
+    pub fn jump_or_start(&mut self) -> bool {
+        if !self.active || self.game_over {
+            self.start();
+            return true;
+        }
+        if self.jumps_used < 2 {
+            self.cat_vy = if self.jumps_used == 0 { 2.38 } else { 2.15 };
+            self.jumps_used += 1;
+            self.jump_flash = 1.0;
+            return true;
+        }
+        false
+    }
+
+    pub fn score(&self) -> u32 {
+        (self.distance as u32).saturating_add(self.treats.saturating_mul(25))
+    }
+
+    fn next_rand(&mut self) -> u32 {
+        let mut x = self.prng;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.prng = x;
+        x
+    }
+
+    pub fn step(&mut self, dt: f32) -> Option<RunnerSummary> {
+        if !self.active || self.game_over {
+            return None;
+        }
+        let dt = dt.clamp(0.0, 0.05);
+
+        self.speed = (0.44 + (self.distance * 0.00055)).min(0.95);
+        self.distance += self.speed * dt * 28.0;
+        self.ground_offset = (self.ground_offset + self.speed * dt * 1.45) % 1.0;
+        if self.cat_y <= 0.001 {
+            self.run_phase = (self.run_phase + dt * self.speed * 22.0) % std::f32::consts::TAU;
+        }
+        self.jump_flash = (self.jump_flash - dt * 4.5).max(0.0);
+
+        // Vertical jump physics.
+        self.cat_y += self.cat_vy * dt;
+        self.cat_vy -= 6.5 * dt;
+        if self.cat_y <= 0.0 {
+            self.cat_y = 0.0;
+            self.cat_vy = 0.0;
+            self.jumps_used = 0;
+        } else if self.cat_y > 0.80 {
+            self.cat_y = 0.80;
+            self.cat_vy = self.cat_vy.min(0.0);
+        }
+
+        // Scroll obstacles and treats.
+        let dx = self.speed * dt;
+        for obs in &mut self.obstacles {
+            obs.x -= dx;
+        }
+        self.obstacles.retain(|o| o.x > -0.10);
+
+        for coin in &mut self.coins {
+            coin.x -= dx;
+        }
+
+        // Spawn next obstacle & occasional treat.
+        self.spawn_cooldown -= dt;
+        if self.spawn_cooldown <= 0.0 {
+            let r = self.next_rand();
+            let kind = if self.distance < 35.0 {
+                (r % 2) as u8
+            } else {
+                (r % 3) as u8
+            };
+            self.obstacles.push(RunnerObstacle { x: 1.06, kind });
+            if (r % 3) != 0 {
+                let coin_y = if kind == 1 { 0.48 } else if kind == 2 { 0.14 } else { 0.36 };
+                self.coins.push(RunnerCoin { x: 1.16, y: coin_y });
+            }
+            let jitter = ((r >> 8) % 45) as f32 / 100.0;
+            let base = (1.12 - (self.speed - 0.44) * 0.68).max(0.56);
+            self.spawn_cooldown = base + jitter;
+        }
+
+        // Collectible check.
+        let cat_x = 0.16f32;
+        let cat_mid_y = self.cat_y + 0.10;
+        let mut collected = 0u32;
+        self.coins.retain(|c| {
+            if c.x <= -0.08 {
+                return false;
+            }
+            if (c.x - cat_x).abs() <= 0.065 && (c.y - cat_mid_y).abs() <= 0.15 {
+                collected += 1;
+                false
+            } else {
+                true
+            }
+        });
+        if collected > 0 {
+            self.treats = self.treats.saturating_add(collected);
+        }
+
+        // Collision check (forgiving hitbox).
+        let cat_min_y = self.cat_y + 0.02;
+        let cat_max_y = self.cat_y + 0.19;
+        let hit = self.obstacles.iter().any(|obs| {
+            let (omin, omax, half_w) = obs.bounds();
+            (obs.x - cat_x).abs() < (half_w + 0.024) && cat_max_y > omin && cat_min_y < omax
+        });
+        if hit {
+            self.active = false;
+            self.game_over = true;
+            return Some(RunnerSummary {
+                score: self.score(),
+                treats: self.treats,
+            });
+        }
+        None
+    }
+}
+
 /// Display row for an AI model app in the `AI` tab.
 #[derive(Debug, Clone)]
 pub struct AiUsageRow {
@@ -613,6 +830,7 @@ pub struct AppState {
     pub mini_game: StarCatchGame,
     pub ttt_game: TicTacToeGame,
     pub reaction_game: ReactionGame,
+    pub runner_game: CatRunnerGame,
     treat_idx: usize,
     prev_build: Option<String>,
     build_started_at: Option<Instant>,
@@ -740,6 +958,7 @@ impl AppState {
             mini_game: StarCatchGame::default(),
             ttt_game: TicTacToeGame::default(),
             reaction_game: ReactionGame::default(),
+            runner_game: CatRunnerGame::default(),
             treat_idx: 0,
             prev_build: None,
             build_started_at: None,
@@ -1363,6 +1582,29 @@ impl AppState {
             }
         }
 
+        if let Some(summary) = self.runner_game.step(dt) {
+            let new_best = summary.score > self.store.runner_best;
+            if new_best {
+                self.store.runner_best = summary.score;
+            }
+            self.store.pet_energy = self.store.pet_energy.saturating_add(6).min(100);
+            self.store.save();
+            self.pet.on_pet();
+            if new_best && summary.score >= 40 {
+                self.trigger_situational_sfx(SituationalSfx::Win);
+                self.say(
+                    format!("NEW PR! Koko ran {} pts ({} treats)!", summary.score, summary.treats),
+                    4,
+                );
+            } else {
+                self.trigger_situational_sfx(SituationalSfx::ErrorBonk);
+                self.say(
+                    format!("bonked at {}! (best {})", summary.score, self.store.runner_best),
+                    4,
+                );
+            }
+        }
+
         if let Some(finished_score) = self.mini_game.step(dt) {
             let new_best = finished_score > self.store.game_best;
             if new_best {
@@ -1436,6 +1678,7 @@ impl AppState {
                 || self.focus.running
                 || self.breathe.active
                 || self.mini_game.active
+                || self.runner_game.active
                 || self.has_active_notif_toast()
                 || self.active_hud_event().is_some()
                 || self.ttt_game.koko_think_at.is_some()
@@ -2093,6 +2336,23 @@ impl AppState {
                 self.reset_clock();
                 UiAction::None
             }
+            HitZone::RunnerArena => {
+                if self.runner_game.jump_or_start() {
+                    self.pet.on_pet();
+                }
+                self.reset_clock();
+                UiAction::None
+            }
+            HitZone::RunnerToggle => {
+                if self.runner_game.active {
+                    self.runner_game.stop();
+                } else {
+                    self.runner_game.start();
+                    self.pet.on_pet();
+                }
+                self.reset_clock();
+                UiAction::None
+            }
             HitZone::Tab(tab) => {
                 self.active_tab = tab;
                 self.active_input = None;
@@ -2561,6 +2821,16 @@ impl AppState {
     /// Handles Backspace, Enter, and Escape during inline text entry.
     pub fn on_key_action(&mut self, vk: u16) -> UiAction {
         let Some(target) = self.active_input else {
+            if self.mode == IslandMode::Expanded
+                && self.active_tab == IslandTab::Games
+                && self.games_sub_view == GamesSubView::KokoRun
+                && matches!(vk, 0x20 | 0x26 | 0x57)
+            {
+                if self.runner_game.jump_or_start() {
+                    self.pet.on_pet();
+                }
+                self.reset_clock();
+            }
             return UiAction::None;
         };
         match vk {
@@ -3182,5 +3452,16 @@ mod tests {
         assert!(state.active_hud_event().is_some());
         state.reaction_game.on_click(Instant::now());
         assert!(matches!(state.reaction_game.phase, ReactionPhase::Waiting(_)));
+
+        // 2D Endless Cat Runner (Koko Run) double-jump & obstacle stepping tests.
+        state.runner_game.start();
+        assert!(state.runner_game.active);
+        assert!(state.runner_game.jump_or_start());
+        assert!(state.runner_game.jump_or_start()); // double jump
+        assert!(!state.runner_game.jump_or_start()); // capped at 2 jumps while airborne
+        for _ in 0..40 {
+            let _ = state.runner_game.step(0.025);
+        }
+        assert!(state.runner_game.distance > 0.0);
     }
 }

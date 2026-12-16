@@ -10,6 +10,9 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Gdi::{
     CreateRoundRectRgn, GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
 };
+use windows::Win32::System::Com::{
+    CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+};
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, RemoveClipboardFormatListener,
 };
@@ -853,17 +856,24 @@ fn set_keyboard_focus_mode(hwnd: HWND, enable: bool) {
 }
 
 fn launch_app_path(path: &str) {
-    let target = HSTRING::from(path);
-    unsafe {
-        let _ = ShellExecuteW(
-            None,
-            w!("open"),
-            &target,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        );
-    }
+    let path = path.to_string();
+    let _ = std::thread::Builder::new()
+        .name("koko-launch".to_string())
+        .spawn(move || unsafe {
+            let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let target = HSTRING::from(path.as_str());
+            let _ = ShellExecuteW(
+                None,
+                w!("open"),
+                &target,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+            if hr.is_ok() {
+                CoUninitialize();
+            }
+        });
 }
 
 fn query_local_datetime() -> LocalDateTime {
@@ -1002,18 +1012,21 @@ unsafe extern "system" fn island_wnd_proc(
 
     match msg {
         WM_TIMER => {
-            let mut ctrl = cell.borrow_mut();
-            match wparam.0 {
-                ANIM_TIMER_ID => {
-                    if ctrl.state.pet.wants_global_cursor() {
-                        if let Some((nx, ny)) = sample_global_cursor_norm(hwnd) {
-                            ctrl.state.on_global_cursor(nx, ny);
+            let deferred_action = {
+                let Ok(mut ctrl) = cell.try_borrow_mut() else {
+                    return LRESULT(0);
+                };
+                let mut deferred_action = UiAction::None;
+                match wparam.0 {
+                    ANIM_TIMER_ID => {
+                        if ctrl.state.pet.wants_global_cursor() {
+                            if let Some((nx, ny)) = sample_global_cursor_norm(hwnd) {
+                                ctrl.state.on_global_cursor(nx, ny);
+                            }
                         }
+                        deferred_action = ctrl.state.step();
+                        ctrl.sync_region_and_render();
                     }
-                    let action = ctrl.state.step();
-                    ctrl.handle_ui_action(action);
-                    ctrl.sync_region_and_render();
-                }
                 IDLE_TIMER_ID => {
                     ctrl.heartbeat_ticks = ctrl.heartbeat_ticks.wrapping_add(1);
                     let idle_ms = query_user_idle_ms();
@@ -1101,11 +1114,21 @@ unsafe extern "system" fn island_wnd_proc(
                     }
                 }
                 _ => {}
+                }
+                deferred_action
+            };
+            if !matches!(deferred_action, UiAction::None) {
+                if let Ok(mut ctrl) = cell.try_borrow_mut() {
+                    ctrl.handle_ui_action(deferred_action);
+                    ctrl.sync_region_and_render();
+                }
             }
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            let mut ctrl = cell.borrow_mut();
+            let Ok(mut ctrl) = cell.try_borrow_mut() else {
+                return LRESULT(0);
+            };
             let mut pt = POINT::default();
             let mut rect = RECT::default();
             unsafe {
@@ -1122,7 +1145,9 @@ unsafe extern "system" fn island_wnd_proc(
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            let mut ctrl = cell.borrow_mut();
+            let Ok(mut ctrl) = cell.try_borrow_mut() else {
+                return LRESULT(0);
+            };
             if ctrl.pointer_down && !ctrl.state.store.is_locked {
                 let mut pt = POINT::default();
                 unsafe {
@@ -1176,36 +1201,50 @@ unsafe extern "system" fn island_wnd_proc(
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
-            let mut ctrl = cell.borrow_mut();
+            let Ok(mut ctrl) = cell.try_borrow_mut() else {
+                return LRESULT(0);
+            };
             ctrl.tracking_leave = false;
             ctrl.state.on_mouse_leave();
             ctrl.sync_region_and_render();
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            let mut ctrl = cell.borrow_mut();
-            let was_dragging = ctrl.is_dragging;
-            ctrl.pointer_down = false;
-            ctrl.is_dragging = false;
-            if was_dragging {
-                unsafe {
-                    let _ = ReleaseCapture();
+            let action = {
+                let Ok(mut ctrl) = cell.try_borrow_mut() else {
+                    return LRESULT(0);
+                };
+                let was_dragging = ctrl.is_dragging;
+                ctrl.pointer_down = false;
+                ctrl.is_dragging = false;
+                if was_dragging {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                    let mut rect = RECT::default();
+                    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() {
+                        ctrl.state.set_saved_position(rect.left, rect.top);
+                    }
+                    return LRESULT(0);
                 }
-                let mut rect = RECT::default();
-                if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() {
-                    ctrl.state.set_saved_position(rect.left, rect.top);
-                }
-                return LRESULT(0);
-            }
 
-            let (x_dip, y_dip) = ctrl.to_dip(lparam);
-            let action = ctrl.state.on_left_click(x_dip, y_dip);
-            ctrl.handle_ui_action(action);
-            ctrl.sync_region_and_render();
+                let (x_dip, y_dip) = ctrl.to_dip(lparam);
+                let action = ctrl.state.on_left_click(x_dip, y_dip);
+                ctrl.sync_region_and_render();
+                action
+            };
+            if !matches!(action, UiAction::None) {
+                if let Ok(mut ctrl) = cell.try_borrow_mut() {
+                    ctrl.handle_ui_action(action);
+                    ctrl.sync_region_and_render();
+                }
+            }
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
-            let mut ctrl = cell.borrow_mut();
+            let Ok(mut ctrl) = cell.try_borrow_mut() else {
+                return LRESULT(0);
+            };
             let raw_delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let steps = if raw_delta == 0 {
                 0
@@ -1236,13 +1275,16 @@ unsafe extern "system" fn island_wnd_proc(
                 DragFinish(hdrop);
                 out
             };
-            let mut ctrl = cell.borrow_mut();
-            ctrl.state.on_files_dropped(paths);
-            ctrl.sync_region_and_render();
+            if let Ok(mut ctrl) = cell.try_borrow_mut() {
+                ctrl.state.on_files_dropped(paths);
+                ctrl.sync_region_and_render();
+            }
             LRESULT(0)
         }
         WM_CHAR => {
-            let mut ctrl = cell.borrow_mut();
+            let Ok(mut ctrl) = cell.try_borrow_mut() else {
+                return LRESULT(0);
+            };
             if let Some(ch) = char::from_u32(wparam.0 as u32) {
                 ctrl.state.on_char_input(ch);
                 ctrl.sync_region_and_render();
@@ -1250,14 +1292,26 @@ unsafe extern "system" fn island_wnd_proc(
             LRESULT(0)
         }
         WM_KEYDOWN => {
-            let mut ctrl = cell.borrow_mut();
-            let action = ctrl.state.on_key_action(wparam.0 as u16);
-            ctrl.handle_ui_action(action);
-            ctrl.sync_region_and_render();
+            let action = {
+                let Ok(mut ctrl) = cell.try_borrow_mut() else {
+                    return LRESULT(0);
+                };
+                let action = ctrl.state.on_key_action(wparam.0 as u16);
+                ctrl.sync_region_and_render();
+                action
+            };
+            if !matches!(action, UiAction::None) {
+                if let Ok(mut ctrl) = cell.try_borrow_mut() {
+                    ctrl.handle_ui_action(action);
+                    ctrl.sync_region_and_render();
+                }
+            }
             LRESULT(0)
         }
         WM_KILLFOCUS => {
-            let mut ctrl = cell.borrow_mut();
+            let Ok(mut ctrl) = cell.try_borrow_mut() else {
+                return LRESULT(0);
+            };
             ctrl.state.clear_input_focus();
             set_keyboard_focus_mode(hwnd, false);
             if ctrl.state.mode == IslandMode::Expanded
@@ -1271,7 +1325,9 @@ unsafe extern "system" fn island_wnd_proc(
         }
         WM_RBUTTONUP => {
             let (is_collapsed, is_visible, is_locked, ambient_on, style) = {
-                let ctrl = cell.borrow();
+                let Ok(ctrl) = cell.try_borrow() else {
+                    return LRESULT(0);
+                };
                 ctrl.in_context_menu.set(true);
                 (
                     ctrl.state.mode == IslandMode::Collapsed,
@@ -1282,21 +1338,25 @@ unsafe extern "system" fn island_wnd_proc(
                 )
             };
             show_popup_menu(hwnd, is_collapsed, is_visible, is_locked, ambient_on, style);
-            let ctrl = cell.borrow();
-            ctrl.in_context_menu.set(false);
+            if let Ok(ctrl) = cell.try_borrow() {
+                ctrl.in_context_menu.set(false);
+            }
             LRESULT(0)
         }
         WM_TRAY_ICON => {
             let event = (lparam.0 & 0xFFFF) as u32;
             match event {
                 WM_LBUTTONUP => {
-                    let mut ctrl = cell.borrow_mut();
-                    ctrl.state.toggle_visibility();
-                    ctrl.apply_visibility();
+                    if let Ok(mut ctrl) = cell.try_borrow_mut() {
+                        ctrl.state.toggle_visibility();
+                        ctrl.apply_visibility();
+                    }
                 }
                 WM_RBUTTONUP => {
                     let (is_collapsed, is_visible, is_locked, ambient_on, style) = {
-                        let ctrl = cell.borrow();
+                        let Ok(ctrl) = cell.try_borrow() else {
+                            return LRESULT(0);
+                        };
                         ctrl.in_context_menu.set(true);
                         (
                             ctrl.state.mode == IslandMode::Collapsed,
@@ -1307,15 +1367,18 @@ unsafe extern "system" fn island_wnd_proc(
                         )
                     };
                     show_popup_menu(hwnd, is_collapsed, is_visible, is_locked, ambient_on, style);
-                    let ctrl = cell.borrow();
-                    ctrl.in_context_menu.set(false);
+                    if let Ok(ctrl) = cell.try_borrow() {
+                        ctrl.in_context_menu.set(false);
+                    }
                 }
                 _ => {}
             }
             LRESULT(0)
         }
         WM_MEDIA_UPDATED => {
-            let mut ctrl = cell.borrow_mut();
+            let Ok(mut ctrl) = cell.try_borrow_mut() else {
+                return LRESULT(0);
+            };
             let snap = ctrl.media_provider.snapshot();
             ctrl.lyrics_provider.request_for_track(snap.track_query());
             let lyrics_state = ctrl.lyrics_provider.state();
@@ -1325,42 +1388,54 @@ unsafe extern "system" fn island_wnd_proc(
             LRESULT(0)
         }
         WM_LYRICS_UPDATED => {
-            let mut ctrl = cell.borrow_mut();
+            let Ok(mut ctrl) = cell.try_borrow_mut() else {
+                return LRESULT(0);
+            };
             let lyrics_state = ctrl.lyrics_provider.state();
             ctrl.state.set_lyrics(lyrics_state);
             ctrl.sync_region_and_render();
             LRESULT(0)
         }
         WM_METRICS_UPDATED => {
-            let mut ctrl = cell.borrow_mut();
+            let Ok(mut ctrl) = cell.try_borrow_mut() else {
+                return LRESULT(0);
+            };
             let metrics = ctrl.metrics_provider.snapshot();
             ctrl.state.set_metrics(metrics);
             ctrl.sync_region_and_render();
             LRESULT(0)
         }
         WM_WEATHER_UPDATED => {
-            let mut ctrl = cell.borrow_mut();
+            let Ok(mut ctrl) = cell.try_borrow_mut() else {
+                return LRESULT(0);
+            };
             let weather = ctrl.weather_provider.state();
             ctrl.state.set_weather(weather);
             ctrl.sync_region_and_render();
             LRESULT(0)
         }
         WM_NOTIF_UPDATED => {
-            let mut ctrl = cell.borrow_mut();
+            let Ok(mut ctrl) = cell.try_borrow_mut() else {
+                return LRESULT(0);
+            };
             let notif = ctrl.notif_provider.snapshot();
             ctrl.state.set_notifications(notif);
             ctrl.sync_region_and_render();
             LRESULT(0)
         }
         WM_AUDIO_UPDATED => {
-            let mut ctrl = cell.borrow_mut();
+            let Ok(mut ctrl) = cell.try_borrow_mut() else {
+                return LRESULT(0);
+            };
             let level = ctrl.audio_provider.snapshot();
             ctrl.state.set_audio_level(level);
             ctrl.sync_region_and_render();
             LRESULT(0)
         }
         WM_HUD_UPDATED => {
-            let mut ctrl = cell.borrow_mut();
+            let Ok(mut ctrl) = cell.try_borrow_mut() else {
+                return LRESULT(0);
+            };
             if let Some(ev) = ctrl.hud_provider.take_event() {
                 ctrl.state.set_hud_event(ev);
                 ctrl.apply_visibility();
@@ -1369,7 +1444,9 @@ unsafe extern "system" fn island_wnd_proc(
         }
         WM_UPDATE_CHANGED => {
             let should_close = {
-                let mut ctrl = cell.borrow_mut();
+                let Ok(mut ctrl) = cell.try_borrow_mut() else {
+                    return LRESULT(0);
+                };
                 let next = ctrl.update_provider.state();
                 let ready = ctrl.state.set_update_state(next);
                 if ready {
@@ -1398,7 +1475,9 @@ unsafe extern "system" fn island_wnd_proc(
             LRESULT(0)
         }
         WM_CLIPBOARDUPDATE => {
-            let mut ctrl = cell.borrow_mut();
+            let Ok(mut ctrl) = cell.try_borrow_mut() else {
+                return LRESULT(0);
+            };
             if let Some(text) = read_clipboard_text(hwnd) {
                 ctrl.state.on_clipboard_text(text);
                 ctrl.sync_region_and_render();
@@ -1407,58 +1486,14 @@ unsafe extern "system" fn island_wnd_proc(
         }
         WM_COMMAND => {
             let cmd = wparam.0 & 0xFFFF;
-            match cmd {
-                CMD_TOGGLE_VISIBILITY => {
-                    let mut ctrl = cell.borrow_mut();
-                    ctrl.state.toggle_visibility();
-                    ctrl.apply_visibility();
-                }
-                CMD_TOGGLE_EXPAND => {
-                    let mut ctrl = cell.borrow_mut();
-                    ctrl.state.is_visible = true;
-                    ctrl.state.toggle_mode();
-                    ctrl.apply_visibility();
-                }
-                CMD_PET_KOKO => {
-                    let mut ctrl = cell.borrow_mut();
-                    ctrl.state.pet_koko();
-                    ctrl.apply_visibility();
-                }
-                CMD_RESET_POSITION => {
-                    let mut ctrl = cell.borrow_mut();
-                    ctrl.state.reset_saved_position();
-                    position_window_top_center(hwnd, ctrl.dpi);
-                    ctrl.sync_region_and_render();
-                }
-                CMD_TOGGLE_LOCK => {
-                    let mut ctrl = cell.borrow_mut();
-                    ctrl.state.toggle_lock();
-                    ctrl.sync_region_and_render();
-                }
-                CMD_STYLE_STANDARD => {
-                    let mut ctrl = cell.borrow_mut();
-                    ctrl.state.set_collapsed_style(CollapsedStyle::Standard);
-                    ctrl.sync_region_and_render();
-                }
-                CMD_STYLE_EYES => {
-                    let mut ctrl = cell.borrow_mut();
-                    ctrl.state.set_collapsed_style(CollapsedStyle::EyesOnly);
-                    ctrl.sync_region_and_render();
-                }
-                CMD_STYLE_THIN => {
-                    let mut ctrl = cell.borrow_mut();
-                    ctrl.state.set_collapsed_style(CollapsedStyle::ThinBar);
-                    ctrl.sync_region_and_render();
-                }
-                CMD_TOGGLE_AMBIENT => {
-                    let mut ctrl = cell.borrow_mut();
-                    ctrl.state.toggle_ambient_light();
-                    ctrl.sync_region_and_render();
-                }
-                CMD_TOGGLE_STARTUP => {
-                    let next = !is_startup_enabled();
-                    let _ = set_startup_enabled(next);
-                    let mut ctrl = cell.borrow_mut();
+            if cmd == CMD_EXIT {
+                let _ = unsafe { DestroyWindow(hwnd) };
+                return LRESULT(0);
+            }
+            if cmd == CMD_TOGGLE_STARTUP {
+                let next = !is_startup_enabled();
+                let _ = set_startup_enabled(next);
+                if let Ok(mut ctrl) = cell.try_borrow_mut() {
                     ctrl.state.store.run_at_startup = next;
                     ctrl.state.store.save();
                     ctrl.state.say(
@@ -1471,22 +1506,64 @@ unsafe extern "system" fn island_wnd_proc(
                     );
                     ctrl.sync_region_and_render();
                 }
+                return LRESULT(0);
+            }
+            let Ok(mut ctrl) = cell.try_borrow_mut() else {
+                return LRESULT(0);
+            };
+            match cmd {
+                CMD_TOGGLE_VISIBILITY => {
+                    ctrl.state.toggle_visibility();
+                    ctrl.apply_visibility();
+                }
+                CMD_TOGGLE_EXPAND => {
+                    ctrl.state.is_visible = true;
+                    ctrl.state.toggle_mode();
+                    ctrl.apply_visibility();
+                }
+                CMD_PET_KOKO => {
+                    ctrl.state.pet_koko();
+                    ctrl.apply_visibility();
+                }
+                CMD_RESET_POSITION => {
+                    ctrl.state.reset_saved_position();
+                    position_window_top_center(hwnd, ctrl.dpi);
+                    ctrl.sync_region_and_render();
+                }
+                CMD_TOGGLE_LOCK => {
+                    ctrl.state.toggle_lock();
+                    ctrl.sync_region_and_render();
+                }
+                CMD_STYLE_STANDARD => {
+                    ctrl.state.set_collapsed_style(CollapsedStyle::Standard);
+                    ctrl.sync_region_and_render();
+                }
+                CMD_STYLE_EYES => {
+                    ctrl.state.set_collapsed_style(CollapsedStyle::EyesOnly);
+                    ctrl.sync_region_and_render();
+                }
+                CMD_STYLE_THIN => {
+                    ctrl.state.set_collapsed_style(CollapsedStyle::ThinBar);
+                    ctrl.sync_region_and_render();
+                }
+                CMD_TOGGLE_AMBIENT => {
+                    ctrl.state.toggle_ambient_light();
+                    ctrl.sync_region_and_render();
+                }
                 CMD_CHECK_UPDATES => {
-                    let mut ctrl = cell.borrow_mut();
                     ctrl.state.manual_update_check = true;
                     ctrl.update_provider.check_now();
                     ctrl.state.say("checking GitHub for updates...", 3);
                     ctrl.sync_region_and_render();
-                }
-                CMD_EXIT => {
-                    let _ = unsafe { DestroyWindow(hwnd) };
                 }
                 _ => {}
             }
             LRESULT(0)
         }
         WM_DPICHANGED => {
-            let mut ctrl = cell.borrow_mut();
+            let Ok(mut ctrl) = cell.try_borrow_mut() else {
+                return LRESULT(0);
+            };
             let new_dpi = ((wparam.0 >> 16) & 0xFFFF) as f32;
             let dpi = new_dpi.max(96.0);
             ctrl.dpi = dpi;
@@ -1499,7 +1576,9 @@ unsafe extern "system" fn island_wnd_proc(
             LRESULT(0)
         }
         WM_DISPLAYCHANGE => {
-            let mut ctrl = cell.borrow_mut();
+            let Ok(mut ctrl) = cell.try_borrow_mut() else {
+                return LRESULT(0);
+            };
             if let Some((sx, sy)) = ctrl.state.store.window_pos {
                 position_window_at(hwnd, ctrl.dpi, sx, sy);
             } else {
@@ -1510,12 +1589,16 @@ unsafe extern "system" fn island_wnd_proc(
         }
         WM_SETCURSOR => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
         WM_CLOSE => {
-            cell.borrow().state.store.save();
+            if let Ok(ctrl) = cell.try_borrow() {
+                ctrl.state.store.save();
+            }
             let _ = unsafe { DestroyWindow(hwnd) };
             LRESULT(0)
         }
         WM_DESTROY => {
-            cell.borrow().state.store.save();
+            if let Ok(ctrl) = cell.try_borrow() {
+                ctrl.state.store.save();
+            }
             unsafe {
                 let _ = RemoveClipboardFormatListener(hwnd);
                 let _ = KillTimer(Some(hwnd), ANIM_TIMER_ID);

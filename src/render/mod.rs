@@ -453,7 +453,7 @@ impl DCompRenderer {
                                 SystemSubView::Notif.label(),
                             ];
                             self.draw_sub_tabs(
-                                layout,
+                                &layout.sub_tabs,
                                 &labels,
                                 state.sys_sub_view as usize,
                                 ar,
@@ -480,7 +480,7 @@ impl DCompRenderer {
                                 FocusSubView::Calendar.label(),
                             ];
                             self.draw_sub_tabs(
-                                layout,
+                                &layout.sub_tabs,
                                 &labels,
                                 state.focus_sub_view as usize,
                                 ar,
@@ -505,9 +505,10 @@ impl DCompRenderer {
                                 GamesSubView::StarCatch.label(),
                                 GamesSubView::TicTacToe.label(),
                                 GamesSubView::Reaction.label(),
+                                GamesSubView::KokoRun.label(),
                             ];
                             self.draw_sub_tabs(
-                                layout,
+                                &layout.games_sub_tabs,
                                 &labels,
                                 state.games_sub_view as usize,
                                 ar,
@@ -525,7 +526,7 @@ impl DCompRenderer {
                                 DockSubView::Clip.label(),
                             ];
                             self.draw_sub_tabs(
-                                layout,
+                                &layout.sub_tabs,
                                 &labels,
                                 state.dock_sub_view as usize,
                                 ar,
@@ -1117,6 +1118,287 @@ impl DCompRenderer {
         self.fill_round_rect(paddle, 3.5, rgba(0.96, 0.98, 1.0, 0.95 * alpha));
     }
 
+    unsafe fn draw_koko_runner_arena(
+        &self,
+        state: &AppState,
+        arena: DipRect,
+        ar: f32,
+        ag: f32,
+        ab: f32,
+        alpha: f32,
+    ) {
+        self.fill_round_rect(arena, 10.0, rgba(0.05, 0.06, 0.11, 0.90 * alpha));
+        self.stroke_round_rect(arena, 10.0, rgba(ar, ag, ab, 0.34 * alpha), 1.0);
+
+        let aw = arena.right - arena.left;
+        let ah = arena.bottom - arena.top;
+        let ground_y = arena.bottom - 13.0;
+        let r = &state.runner_game;
+
+        unsafe {
+            // Subtle parallax stars inside sky.
+            for i in 0..6 {
+                let phase = ((i as f32 * 0.19) + 1.0 - r.ground_offset * 0.35).rem_euclid(1.0);
+                let sx = arena.left + 12.0 + phase * (aw - 24.0);
+                let sy = arena.top + 10.0 + ((i * 19) % 34) as f32;
+                self.brush.SetColor(&rgba(0.75, 0.85, 1.0, 0.30 * alpha));
+                self.d2d_ctx.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: vec2(sx, sy),
+                        radiusX: 1.2,
+                        radiusY: 1.2,
+                    },
+                    &self.brush,
+                );
+            }
+
+            // Ground line & scrolling dashes.
+            self.brush.SetColor(&rgba(ar, ag, ab, 0.55 * alpha));
+            let _ = self.d2d_ctx.DrawLine(
+                vec2(arena.left + 8.0, ground_y),
+                vec2(arena.right - 8.0, ground_y),
+                &self.brush,
+                1.4,
+                None,
+            );
+            self.brush.SetColor(&rgba(1.0, 1.0, 1.0, 0.22 * alpha));
+            let dash_step = 28.0;
+            let shift = (r.ground_offset * dash_step) % dash_step;
+            let mut gx = arena.left + 14.0 - shift;
+            while gx < arena.right - 16.0 {
+                let x0 = gx.max(arena.left + 10.0);
+                let x1 = (gx + 10.0).min(arena.right - 10.0);
+                if x1 > x0 + 2.0 {
+                    let _ = self.d2d_ctx.DrawLine(
+                        vec2(x0, ground_y + 5.0),
+                        vec2(x1, ground_y + 5.0),
+                        &self.brush,
+                        1.2,
+                        &self.round_stroke,
+                    );
+                }
+                gx += dash_step;
+            }
+
+            // Golden fish/star coins.
+            for coin in &r.coins {
+                let cx = arena.left + 10.0 + (aw - 20.0) * coin.x;
+                if cx < arena.left + 12.0 || cx > arena.right - 12.0 {
+                    continue;
+                }
+                let cy = ground_y - coin.y * (ah - 26.0);
+                self.brush.SetColor(&rgba(1.0, 0.82, 0.24, 0.30 * alpha));
+                self.d2d_ctx.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: vec2(cx, cy),
+                        radiusX: 6.5,
+                        radiusY: 6.5,
+                    },
+                    &self.brush,
+                );
+                self.brush.SetColor(&rgba(1.0, 0.86, 0.28, alpha));
+                self.d2d_ctx.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: vec2(cx, cy),
+                        radiusX: 3.6,
+                        radiusY: 3.6,
+                    },
+                    &self.brush,
+                );
+            }
+
+            // Obstacles (spikes, crates, drones).
+            for obs in &r.obstacles {
+                let ox = arena.left + 10.0 + (aw - 20.0) * obs.x;
+                if ox < arena.left + 14.0 || ox > arena.right - 14.0 {
+                    continue;
+                }
+                let (omin, omax, hw_norm) = obs.bounds();
+                let hw = (hw_norm * (aw - 20.0)).max(6.0);
+                let y_bot = ground_y - omin * (ah - 26.0);
+                let y_top = ground_y - omax * (ah - 26.0);
+
+                match obs.kind {
+                    1 => {
+                        let rect = DipRect {
+                            left: ox - hw,
+                            top: y_top,
+                            right: ox + hw,
+                            bottom: y_bot,
+                        };
+                        self.fill_round_rect(rect, 3.0, rgba(0.98, 0.48, 0.24, 0.90 * alpha));
+                        self.stroke_round_rect(rect, 3.0, rgba(1.0, 0.84, 0.54, 0.85 * alpha), 1.0);
+                    }
+                    2 => {
+                        let cy = (y_top + y_bot) * 0.5;
+                        self.brush.SetColor(&rgba(0.84, 0.36, 0.98, 0.92 * alpha));
+                        self.d2d_ctx.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: vec2(ox, cy),
+                                radiusX: hw,
+                                radiusY: (y_bot - y_top) * 0.45,
+                            },
+                            &self.brush,
+                        );
+                        self.brush.SetColor(&rgba(1.0, 0.30, 0.44, alpha));
+                        self.d2d_ctx.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: vec2(ox - 2.0, cy),
+                                radiusX: 2.3,
+                                radiusY: 2.3,
+                            },
+                            &self.brush,
+                        );
+                    }
+                    _ => {
+                        self.brush.SetColor(&rgba(0.96, 0.24, 0.36, 0.95 * alpha));
+                        let _ = self.d2d_ctx.DrawLine(
+                            vec2(ox - hw, y_bot),
+                            vec2(ox, y_top),
+                            &self.brush,
+                            3.0,
+                            &self.round_stroke,
+                        );
+                        let _ = self.d2d_ctx.DrawLine(
+                            vec2(ox, y_top),
+                            vec2(ox + hw, y_bot),
+                            &self.brush,
+                            3.0,
+                            &self.round_stroke,
+                        );
+                        let _ = self.d2d_ctx.DrawLine(
+                            vec2(ox - hw, y_bot - 1.0),
+                            vec2(ox + hw, y_bot - 1.0),
+                            &self.brush,
+                            2.4,
+                            &self.round_stroke,
+                        );
+                    }
+                }
+            }
+
+            // 2D Koko Cat Runner sprite!
+            let cat_x = arena.left + 10.0 + (aw - 20.0) * 0.16;
+            let cat_base_y = ground_y - r.cat_y * (ah - 26.0);
+            let cat_cy = cat_base_y - 10.5;
+            let cat_col = rgba(0.93, 0.18, 0.30, alpha);
+
+            // Jump spark puff.
+            if r.jump_flash > 0.05 {
+                self.brush
+                    .SetColor(&rgba(ar, ag, ab, 0.45 * r.jump_flash * alpha));
+                self.d2d_ctx.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: vec2(cat_x - 2.0, cat_base_y + 1.0),
+                        radiusX: 8.5 * r.jump_flash,
+                        radiusY: 3.0,
+                    },
+                    &self.brush,
+                );
+            }
+
+            // Animated curved tail.
+            let tail_wag = if r.active { r.run_phase.cos() * 3.2 } else { 0.0 };
+            self.brush.SetColor(&cat_col);
+            let _ = self.d2d_ctx.DrawLine(
+                vec2(cat_x - 7.5, cat_cy + 2.0),
+                vec2(cat_x - 14.5, cat_cy - 3.5 + tail_wag),
+                &self.brush,
+                2.6,
+                &self.round_stroke,
+            );
+
+            // Animated running legs / paws.
+            let stride = if r.cat_y <= 0.01 && r.active {
+                r.run_phase.sin() * 4.2
+            } else {
+                1.5
+            };
+            let _ = self.d2d_ctx.DrawLine(
+                vec2(cat_x - 4.0, cat_base_y - 4.0),
+                vec2(cat_x - 4.5 + stride, cat_base_y),
+                &self.brush,
+                2.6,
+                &self.round_stroke,
+            );
+            let _ = self.d2d_ctx.DrawLine(
+                vec2(cat_x + 4.0, cat_base_y - 4.0),
+                vec2(cat_x + 4.5 - stride, cat_base_y),
+                &self.brush,
+                2.6,
+                &self.round_stroke,
+            );
+
+            // Cat head/body silhouette + pointed cat ears.
+            let _ = self.d2d_ctx.DrawLine(
+                vec2(cat_x - 6.5, cat_cy - 4.0),
+                vec2(cat_x - 4.8, cat_cy - 12.0),
+                &self.brush,
+                3.4,
+                &self.round_stroke,
+            );
+            let _ = self.d2d_ctx.DrawLine(
+                vec2(cat_x + 2.5, cat_cy - 4.0),
+                vec2(cat_x + 5.8, cat_cy - 12.0),
+                &self.brush,
+                3.4,
+                &self.round_stroke,
+            );
+            self.d2d_ctx.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: vec2(cat_x, cat_cy),
+                    radiusX: 8.6,
+                    radiusY: 7.4,
+                },
+                &self.brush,
+            );
+
+            // Cat eyes (expressive looking forward, or X on game over).
+            if r.game_over {
+                self.brush.SetColor(&rgba(1.0, 1.0, 1.0, alpha));
+                for ex in [cat_x - 1.8, cat_x + 3.6] {
+                    let _ = self.d2d_ctx.DrawLine(
+                        vec2(ex - 1.6, cat_cy - 2.0),
+                        vec2(ex + 1.6, cat_cy + 1.2),
+                        &self.brush,
+                        1.4,
+                        &self.round_stroke,
+                    );
+                    let _ = self.d2d_ctx.DrawLine(
+                        vec2(ex + 1.6, cat_cy - 2.0),
+                        vec2(ex - 1.6, cat_cy + 1.2),
+                        &self.brush,
+                        1.4,
+                        &self.round_stroke,
+                    );
+                }
+            } else {
+                self.brush.SetColor(&rgba(1.0, 1.0, 1.0, alpha));
+                for ex in [cat_x - 1.6, cat_x + 3.8] {
+                    self.d2d_ctx.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: vec2(ex, cat_cy - 0.5),
+                            radiusX: 2.3,
+                            radiusY: 2.6,
+                        },
+                        &self.brush,
+                    );
+                }
+                self.brush.SetColor(&rgba(0.10, 0.08, 0.14, alpha));
+                for ex in [cat_x - 1.0, cat_x + 4.4] {
+                    self.d2d_ctx.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: vec2(ex, cat_cy - 0.5),
+                            radiusX: 1.0,
+                            radiusY: 1.4,
+                        },
+                        &self.brush,
+                    );
+                }
+            }
+        }
+    }
+
     unsafe fn draw_games_tab(
         &self,
         state: &AppState,
@@ -1325,6 +1607,75 @@ impl DCompRenderer {
                     ),
                 };
                 self.draw_pill_button(layout.react_pad, &label, bg, fg);
+            }
+            GamesSubView::KokoRun => {
+                let r = &state.runner_game;
+                let hdr = if r.active {
+                    format!(
+                        "Koko Run  \u{2022}  Score {}  (Best {})  \u{2022}  {:.1}x",
+                        r.score(),
+                        state.store.runner_best,
+                        r.speed / 0.44
+                    )
+                } else if r.game_over {
+                    format!(
+                        "Game Over  \u{2022}  Score {}  (Best {})  \u{2022}  Treats {}",
+                        r.score(),
+                        state.store.runner_best,
+                        r.treats
+                    )
+                } else {
+                    format!(
+                        "Koko Run 2D  \u{2022}  Best: {}  \u{2022}  Tap Arena / Space to Jump",
+                        state.store.runner_best
+                    )
+                };
+                unsafe {
+                    self.draw_text_utf8(
+                        &hdr,
+                        &self.subtitle_format,
+                        &D2D_RECT_F {
+                            left: layout.runner_arena.left,
+                            top: layout.sub_body.top,
+                            right: layout.runner_arena.right,
+                            bottom: layout.sub_body.top + 20.0,
+                        },
+                        rgba(0.96, 0.98, 1.0, 0.96 * alpha),
+                    );
+                }
+                self.draw_koko_runner_arena(state, layout.runner_arena, ar, ag, ab, alpha);
+                if !r.active {
+                    let overlay = if r.game_over {
+                        "Crashed! Click Arena to Run Again (Double-Jump)"
+                    } else {
+                        "Click Arena to Run & Double-Jump! Collect golden treats (+25)"
+                    };
+                    unsafe {
+                        self.draw_text_utf8(
+                            overlay,
+                            &self.small_format,
+                            &D2D_RECT_F {
+                                left: layout.runner_arena.left + 68.0,
+                                top: layout.runner_arena.top + 18.0,
+                                right: layout.runner_arena.right - 10.0,
+                                bottom: layout.runner_arena.bottom - 20.0,
+                            },
+                            rgba(0.86, 0.91, 0.98, 0.88 * alpha),
+                        );
+                    }
+                }
+                self.draw_pill_button(
+                    layout.runner_btn,
+                    if r.active {
+                        "Stop Run"
+                    } else if r.game_over {
+                        "Play Again"
+                    } else {
+                        "Start Koko Run"
+                    },
+                    rgba(ar, ag, ab, 0.30 * alpha),
+                    rgba(0.98, 0.99, 1.0, alpha),
+                );
             }
         }
     }
@@ -3565,8 +3916,8 @@ impl DCompRenderer {
 
     unsafe fn draw_sub_tabs(
         &self,
-        layout: &IslandLayout,
-        labels: &[&str; 3],
+        rects: &[DipRect],
+        labels: &[&str],
         active_idx: usize,
         ar: f32,
         ag: f32,
@@ -3574,11 +3925,14 @@ impl DCompRenderer {
         alpha: f32,
     ) {
         unsafe {
-            for (i, rect) in layout.sub_tabs.iter().enumerate() {
+            for (i, rect) in rects.iter().enumerate() {
+                let Some(label) = labels.get(i).copied() else {
+                    continue;
+                };
                 let active = i == active_idx;
                 self.draw_pill_button(
                     *rect,
-                    labels[i],
+                    label,
                     if active {
                         rgba(ar, ag, ab, 0.22 * alpha)
                     } else {

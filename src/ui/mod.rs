@@ -49,13 +49,15 @@ pub enum GamesSubView {
     StarCatch = 0,
     TicTacToe = 1,
     Reaction = 2,
+    KokoRun = 3,
 }
 
 impl GamesSubView {
-    pub const ALL: [GamesSubView; 3] = [
+    pub const ALL: [GamesSubView; 4] = [
         GamesSubView::StarCatch,
         GamesSubView::TicTacToe,
         GamesSubView::Reaction,
+        GamesSubView::KokoRun,
     ];
 
     pub fn label(self) -> &'static str {
@@ -63,6 +65,7 @@ impl GamesSubView {
             GamesSubView::StarCatch => "Star Catch",
             GamesSubView::TicTacToe => "Tic-Tac-Toe",
             GamesSubView::Reaction => "Reflex Duel",
+            GamesSubView::KokoRun => "Koko Run",
         }
     }
 }
@@ -270,6 +273,8 @@ pub enum HitZone {
     TttCell(usize),
     TttReset,
     ReactPad,
+    RunnerArena,
+    RunnerToggle,
 }
 
 /// Simple DIP rectangle.
@@ -351,6 +356,7 @@ pub struct IslandLayout {
     pub collapse_hit: DipRect,
     pub tabs: [DipRect; 7],
     pub sub_tabs: [DipRect; 3],
+    pub games_sub_tabs: [DipRect; 4],
     pub body: DipRect,
     pub sub_body: DipRect,
     pub collapsed_media_rect: DipRect,
@@ -454,6 +460,8 @@ pub struct IslandLayout {
     pub ttt_cells: [DipRect; 9],
     pub ttt_reset_btn: DipRect,
     pub react_pad: DipRect,
+    pub runner_arena: DipRect,
+    pub runner_btn: DipRect,
 }
 
 impl IslandLayout {
@@ -550,6 +558,17 @@ impl IslandLayout {
                 left: x0,
                 top: body.top,
                 right: x0 + sub_w,
+                bottom: body.top + 20.0,
+            };
+        }
+        let mut games_sub_tabs = [dummy_rect; 4];
+        let gsub_w = (body.right - body.left - 18.0) / 4.0;
+        for (i, slot) in games_sub_tabs.iter_mut().enumerate() {
+            let x0 = body.left + (i as f32) * (gsub_w + 6.0);
+            *slot = DipRect {
+                left: x0,
+                top: body.top,
+                right: x0 + gsub_w,
                 bottom: body.top + 20.0,
             };
         }
@@ -1203,6 +1222,13 @@ impl IslandLayout {
             right: body.right,
             bottom: body.bottom - 6.0,
         };
+        let runner_arena = games_arena;
+        let runner_btn = DipRect {
+            left: home_text_rect.left,
+            top: body.bottom - 28.0,
+            right: body.right,
+            bottom: body.bottom - 4.0,
+        };
 
         Self {
             pill,
@@ -1218,6 +1244,7 @@ impl IslandLayout {
             collapse_hit,
             tabs,
             sub_tabs,
+            games_sub_tabs,
             body,
             sub_body,
             collapsed_media_rect,
@@ -1308,6 +1335,8 @@ impl IslandLayout {
             ttt_cells,
             ttt_reset_btn,
             react_pad,
+            runner_arena,
+            runner_btn,
         }
     }
 
@@ -1443,10 +1472,13 @@ impl IslandLayout {
                 return HitZone::Tab(IslandTab::ALL[idx]);
             }
         }
-        if matches!(
-            tab,
-            IslandTab::System | IslandTab::Focus | IslandTab::Games | IslandTab::Dock
-        ) {
+        if tab == IslandTab::Games {
+            for (idx, rect) in self.games_sub_tabs.iter().enumerate() {
+                if rect.contains(x, y) {
+                    return HitZone::SubTab(idx);
+                }
+            }
+        } else if matches!(tab, IslandTab::System | IslandTab::Focus | IslandTab::Dock) {
             for (idx, rect) in self.sub_tabs.iter().enumerate() {
                 if rect.contains(x, y) {
                     return HitZone::SubTab(idx);
@@ -1758,6 +1790,14 @@ impl IslandLayout {
                     GamesSubView::Reaction => {
                         if self.react_pad.contains(x, y) {
                             return HitZone::ReactPad;
+                        }
+                    }
+                    GamesSubView::KokoRun => {
+                        if self.runner_arena.contains(x, y) {
+                            return HitZone::RunnerArena;
+                        }
+                        if self.runner_btn.contains(x, y) {
+                            return HitZone::RunnerToggle;
                         }
                     }
                 }
