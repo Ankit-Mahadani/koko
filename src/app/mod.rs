@@ -1423,13 +1423,16 @@ impl AppState {
         } else {
             0
         };
-        let max_row = self
-            .ai_usage_rows()
-            .into_iter()
-            .map(|r| r.secs)
+        let max_stored = self
+            .store
+            .screen_daily
+            .iter()
+            .filter(|e| e.date == today && e.is_ai)
+            .map(|e| e.secs)
             .max()
             .unwrap_or(0);
-        persisted_wall.max(max_row)
+        let oc_secs = self.opencode_today.map_or(0, |s| s.active_secs);
+        persisted_wall.max(max_stored).max(oc_secs)
     }
 
     /// Returns `(ai_streak_days, today_ai_mins, budget_pct)` for the AI & Session Pace summary.
@@ -1689,7 +1692,7 @@ impl AppState {
             }
         }
 
-        totals.sort_by(|a, b| b.secs.cmp(&a.secs));
+        totals.sort_by_key(|a| std::cmp::Reverse(a.secs));
         totals
     }
 
@@ -2419,8 +2422,20 @@ impl AppState {
         if self.now_local.date_key() != today {
             self.store.compact_screen_history(today_days);
         }
+        if self.store.ai_wall_date != today {
+            // Seed wall-clock baseline from existing today AI records before adding this tick.
+            let max_existing = self
+                .store
+                .screen_daily
+                .iter()
+                .filter(|e| e.date == today && e.is_ai)
+                .map(|e| e.secs)
+                .max()
+                .unwrap_or(0);
+            self.store.ai_wall_date = today.clone();
+            self.store.ai_wall_secs = max_existing;
+        }
 
-        self.running_ai_apps = running_ai;
         if codex_quota_pct.is_some() {
             self.codex_quota_pct = codex_quota_pct;
         }
@@ -2452,7 +2467,7 @@ impl AppState {
             }
             // Credit ongoing active runtime to live background/CLI AI tools (e.g. Codex, OpenCode)
             // when another editor or terminal is the foreground window.
-            for ai_name in &self.running_ai_apps.clone() {
+            for ai_name in &running_ai {
                 if !fg_label
                     .as_deref()
                     .is_some_and(|fg| fg.eq_ignore_ascii_case(ai_name))
@@ -2460,19 +2475,7 @@ impl AppState {
                     self.add_screen_time(&today, ai_name, elapsed_s, true);
                 }
             }
-            if fg_is_ai || !self.running_ai_apps.is_empty() {
-                if self.store.ai_wall_date != today {
-                    // Seed today's wall-clock baseline from highest recorded AI row on upgrade.
-                    let max_existing = self
-                        .screen_time_rows(ScreenTimeRange::Today)
-                        .into_iter()
-                        .filter(|e| e.is_ai)
-                        .map(|e| e.secs)
-                        .max()
-                        .unwrap_or(0);
-                    self.store.ai_wall_date = today.clone();
-                    self.store.ai_wall_secs = max_existing;
-                }
+            if fg_is_ai || !running_ai.is_empty() {
                 self.store.ai_wall_secs = self.store.ai_wall_secs.saturating_add(elapsed_s);
             }
             if self.mode == IslandMode::Expanded && self.active_tab == IslandTab::Games {
@@ -2482,6 +2485,7 @@ impl AppState {
                 }
             }
         }
+        self.running_ai_apps = running_ai;
 
         if now.duration_since(self.last_save_tick) >= Duration::from_secs(30) {
             self.last_save_tick = now;

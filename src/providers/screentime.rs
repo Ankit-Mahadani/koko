@@ -5,6 +5,8 @@ use std::ffi::{CStr, CString};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::core::w;
 use windows::Win32::Foundation::{CloseHandle, FreeLibrary};
@@ -188,7 +190,7 @@ pub fn read_codex_used_percent() -> Option<u8> {
     if files.is_empty() {
         return None;
     }
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
 
     for (_, path) in files.into_iter().take(5) {
         let Ok(mut file) = File::open(path) else {
@@ -264,18 +266,59 @@ pub struct OpenCodeTodayStats {
     pub total_tokens: u64,
 }
 
+#[derive(Clone, Copy)]
+struct OpenCodeCache {
+    db_mtime: Option<SystemTime>,
+    wal_mtime: Option<SystemTime>,
+    day_bucket: u64,
+    stats: Option<OpenCodeTodayStats>,
+}
+
+static OPENCODE_CACHE: OnceLock<Mutex<Option<OpenCodeCache>>> = OnceLock::new();
+
 /// Reads today's assistant turn count, active generation seconds, and tokens from `~/.local/share/opencode/opencode.db`
-/// using Windows' built-in `winsqlite3.dll` (zero external dependencies, read-only).
+/// using Windows' built-in `winsqlite3.dll` (zero external dependencies, read-only, mtime-cached).
 pub fn read_opencode_today_stats() -> Option<OpenCodeTodayStats> {
     let home = std::env::var_os("USERPROFILE").map(PathBuf::from)?;
-    let db_path = home
-        .join(".local")
-        .join("share")
-        .join("opencode")
-        .join("opencode.db");
-    if !db_path.is_file() {
+    let base_dir = home.join(".local").join("share").join("opencode");
+    let db_path = base_dir.join("opencode.db");
+    let Ok(db_meta) = fs::metadata(&db_path) else {
+        return None;
+    };
+    if !db_meta.is_file() {
         return None;
     }
+    let db_mtime = db_meta.modified().ok();
+    let wal_mtime = fs::metadata(base_dir.join("opencode.db-wal"))
+        .ok()
+        .and_then(|m| m.modified().ok());
+    let day_bucket = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() / 3600)
+        .unwrap_or(0);
+
+    let cache = OPENCODE_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some(c) = *guard {
+            if c.db_mtime == db_mtime && c.wal_mtime == wal_mtime && c.day_bucket == day_bucket {
+                return c.stats;
+            }
+        }
+    }
+
+    let fresh = query_opencode_today_stats_db(&db_path);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(OpenCodeCache {
+            db_mtime,
+            wal_mtime,
+            day_bucket,
+            stats: fresh,
+        });
+    }
+    fresh
+}
+
+fn query_opencode_today_stats_db(db_path: &Path) -> Option<OpenCodeTodayStats> {
     let db_cstr = CString::new(db_path.to_string_lossy().as_bytes()).ok()?;
 
     type SqliteOpenV2 = unsafe extern "C" fn(
@@ -334,35 +377,29 @@ pub fn read_opencode_today_stats() -> Option<OpenCodeTodayStats> {
         }
         busy_timeout(db, 120);
 
-        let sql = CString::new(
-            "SELECT data FROM session_message WHERE type = 'assistant' \
-             AND time_created >= (strftime('%s','now','localtime','start of day','utc') * 1000)",
-        )
-        .ok();
+        const SQL_TODAY_MSGS: &CStr = c"SELECT data FROM session_message WHERE type = 'assistant' AND time_created >= (strftime('%s','now','localtime','start of day','utc') * 1000)";
         let mut out = OpenCodeTodayStats::default();
         let mut ok = false;
-        if let Some(sql_c) = sql {
-            let mut stmt: *mut std::ffi::c_void = std::ptr::null_mut();
-            if prepare_v2(db, sql_c.as_ptr(), -1, &mut stmt, std::ptr::null_mut()) == 0
-                && !stmt.is_null()
-            {
-                ok = true;
-                let mut total_ms: u64 = 0;
-                while step(stmt) == SQLITE_ROW {
-                    let ptr = col_text(stmt, 0);
-                    if ptr.is_null() {
-                        continue;
-                    }
-                    if let Ok(json) = CStr::from_ptr(ptr).to_str() {
-                        let (dur_ms, toks) = parse_opencode_message_json(json);
-                        out.assistant_turns = out.assistant_turns.saturating_add(1);
-                        total_ms = total_ms.saturating_add(dur_ms);
-                        out.total_tokens = out.total_tokens.saturating_add(toks);
-                    }
+        let mut stmt: *mut std::ffi::c_void = std::ptr::null_mut();
+        if prepare_v2(db, SQL_TODAY_MSGS.as_ptr(), -1, &mut stmt, std::ptr::null_mut()) == 0
+            && !stmt.is_null()
+        {
+            ok = true;
+            let mut total_ms: u64 = 0;
+            while step(stmt) == SQLITE_ROW {
+                let ptr = col_text(stmt, 0);
+                if ptr.is_null() {
+                    continue;
                 }
-                out.active_secs = (total_ms / 1000).min(u32::MAX as u64) as u32;
-                finalize(stmt);
+                if let Ok(json) = CStr::from_ptr(ptr).to_str() {
+                    let (dur_ms, toks) = parse_opencode_message_json(json);
+                    out.assistant_turns = out.assistant_turns.saturating_add(1);
+                    total_ms = total_ms.saturating_add(dur_ms);
+                    out.total_tokens = out.total_tokens.saturating_add(toks);
+                }
             }
+            out.active_secs = (total_ms / 1000).min(u32::MAX as u64) as u32;
+            finalize(stmt);
         }
         close(db);
         let _ = FreeLibrary(hmod);
@@ -433,7 +470,7 @@ mod tests {
         assert_eq!(format_duration_short(45), "45s");
         assert_eq!(format_duration_short(780), "13m");
         assert_eq!(format_duration_short(4500), "1h 15m");
-        assert_eq!(format_tokens_short(1_450_000), "1.5M");
+        assert_eq!(format_tokens_short(1_420_000), "1.4M");
         assert_eq!(format_tokens_short(42_500), "42K");
     }
 

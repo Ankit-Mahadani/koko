@@ -789,7 +789,7 @@ impl KokoStore {
             score,
             date: date.to_string(),
         });
-        self.leaderboard.sort_by(|a, b| b.score.cmp(&a.score));
+        self.leaderboard.sort_by_key(|a| std::cmp::Reverse(a.score));
         if self.leaderboard.len() > 12 {
             self.leaderboard.truncate(12);
         }
