@@ -29,25 +29,17 @@ jobs:
       - name: Run unit tests
         run: cargo test
 
-      - name: Build optimized release binary
-        run: cargo build --release --bin koko
-
-      - name: Sign release executable
+      - name: Build & sign unified koko.exe installer
         env:
           CODESIGN_PFX_BASE64: ${{ secrets.CODESIGN_PFX_BASE64 }}
           CODESIGN_PFX_PASSWORD: ${{ secrets.CODESIGN_PFX_PASSWORD }}
         shell: pwsh
         run: |
+          cargo build --release --bin koko-app
+          & ./tools/sign-exe.ps1 -ExePath "target/release/koko-app.exe"
+          cargo build --release --bin koko --features embed-setup
+          Remove-Item -Force -ErrorAction SilentlyContinue "target/release/koko-app.exe"
           & ./tools/sign-exe.ps1 -ExePath "target/release/koko.exe"
-
-      - name: Build & sign KokoSetup installer wizard
-        env:
-          CODESIGN_PFX_BASE64: ${{ secrets.CODESIGN_PFX_BASE64 }}
-          CODESIGN_PFX_PASSWORD: ${{ secrets.CODESIGN_PFX_PASSWORD }}
-        shell: pwsh
-        run: |
-          cargo build --release --bin KokoSetup --features embed-setup
-          & ./tools/sign-exe.ps1 -ExePath "target/release/KokoSetup.exe"
 
       - name: Prepare release artifacts & manifest
         id: meta
@@ -69,7 +61,6 @@ jobs:
 
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item -Force $exe "dist/koko.exe"
-          Copy-Item -Force "target/release/KokoSetup.exe" "dist/KokoSetup.exe"
           "$hash  koko.exe" | Set-Content -Encoding ascii "dist/SHA256SUMS.txt"
 
           @{
@@ -97,7 +88,63 @@ jobs:
           $notes = "Automated Koko release ($tag @ $sha). Built directly from main."
           $exists = gh release view $tag 2>$null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag dist/koko.exe dist/KokoSetup.exe dist/manifest.json dist/SHA256SUMS.txt --clobber
+            gh release upload $tag dist/koko.exe dist/manifest.json dist/SHA256SUMS.txt --clobber
           } else {
-            gh release create $tag dist/koko.exe dist/KokoSetup.exe dist/manifest.json dist/SHA256SUMS.txt --latest --title "Koko $tag" --notes "$notes"
+            gh release create $tag dist/koko.exe dist/manifest.json dist/SHA256SUMS.txt --latest --title "Koko $tag" --notes "$notes"
           }
+
+      - name: Publish Website & Direct Package URL to gh-pages
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $repo = "${{ github.repository }}"
+          $parts = $repo.Split("/")
+          $ownerLower = $parts[0].ToLowerInvariant()
+          $repoName = $parts[1]
+          $pagesBase = "https://$ownerLower.github.io/$repoName"
+          $pkgUrl = "$pagesBase/downloads/$tag/koko.exe"
+
+          $pagesDir = Join-Path $env:RUNNER_TEMP "koko_gh_pages"
+          $remoteUrl = "https://x-access-token:${env:GH_TOKEN}@github.com/$repo.git"
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $pagesDir
+
+          $hasPages = git ls-remote --heads $remoteUrl gh-pages
+          if ($LASTEXITCODE -eq 0 -and $hasPages) {
+            git clone --depth 1 --branch gh-pages $remoteUrl $pagesDir
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            New-Item -ItemType Directory -Force -Path $pagesDir | Out-Null
+            git -C $pagesDir init
+            git -C $pagesDir checkout -b gh-pages
+            git -C $pagesDir remote add origin $remoteUrl
+          }
+
+          if (Test-Path "website") {
+            Copy-Item -Recurse -Force "website\*" $pagesDir
+          }
+          "" | Set-Content -Encoding ascii (Join-Path $pagesDir ".nojekyll")
+
+          $dlDir = Join-Path $pagesDir "downloads\$tag"
+          New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
+          Copy-Item -Force "dist/koko.exe" (Join-Path $dlDir "koko.exe")
+          Copy-Item -Force "dist/SHA256SUMS.txt" (Join-Path $dlDir "SHA256SUMS.txt")
+
+          git -C $pagesDir config user.name "github-actions[bot]"
+          git -C $pagesDir config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C $pagesDir add -A
+          $dirty = git -C $pagesDir status --porcelain
+          if ($dirty) {
+            git -C $pagesDir commit -m "Publish Koko website & $tag package"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            git -C $pagesDir push -u origin gh-pages
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          @(
+            "### Direct Microsoft Store URLs (HTTP 200, no redirect)",
+            "- **Package URL:** $pkgUrl",
+            "- **Website:** $pagesBase/",
+            "- **Privacy Policy URL:** $pagesBase/privacy.html"
+          ) | Add-Content -Encoding utf8 $env:GITHUB_STEP_SUMMARY

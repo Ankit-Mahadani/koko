@@ -12,7 +12,7 @@ if ($ExePath) {
     $targets += (Resolve-Path $ExePath).Path
 } else {
     $root = Split-Path -Parent $PSScriptRoot
-    foreach ($rel in @("target\release\koko.exe", "target\release\KokoSetup.exe", "target\debug\koko.exe", "target\debug\KokoSetup.exe", "dist\koko.exe", "dist\KokoSetup.exe")) {
+    foreach ($rel in @("target\release\koko.exe", "target\debug\koko.exe", "dist\koko.exe")) {
         $cand = Join-Path $root $rel
         if (Test-Path $cand) {
             $targets += (Resolve-Path $cand).Path

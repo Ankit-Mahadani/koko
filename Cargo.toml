@@ -2,7 +2,7 @@
 name = "koko"
 version = "0.1.0"
 edition = "2021"
-default-run = "koko"
+default-run = "koko-app"
 description = "Lightweight Windows 11 Dynamic Island with an animated pet"
 license = "MIT"
 
@@ -10,11 +10,11 @@ license = "MIT"
 embed-setup = []
 
 [[bin]]
-name = "koko"
+name = "koko-app"
 path = "src/main.rs"
 
 [[bin]]
-name = "KokoSetup"
+name = "koko"
 path = "src/bin/koko_setup.rs"
 
 [dependencies]

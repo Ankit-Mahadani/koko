@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::os::windows::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -367,56 +367,37 @@ fn perform_install(
 
 fn replace_self_and_relaunch(new_bytes: &[u8]) -> Result<(), String> {
     let cur_exe = std::env::current_exe().map_err(|_| "Cannot locate koko.exe".to_string())?;
-    let new_exe = cur_exe.with_file_name("koko.new.exe");
-    let old_exe = cur_exe.with_file_name("koko.old.exe");
-
-    if fs::write(&new_exe, new_bytes).is_ok() {
-        let _ = fs::remove_file(&old_exe);
-        if fs::rename(&cur_exe, &old_exe).is_ok() {
-            if fs::rename(&new_exe, &cur_exe).is_ok() {
-                if Command::new(&cur_exe).spawn().is_ok() {
-                    return Ok(());
-                }
-            }
-            let _ = fs::rename(&old_exe, &cur_exe);
-        }
-        let _ = fs::remove_file(&new_exe);
-    }
-
-    // Fallback when executable directory requires delayed swap via detached hidden script.
     let stage_exe = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
         .join("Koko")
-        .join("koko.new.exe");
+        .join("koko.update.exe");
     if let Some(parent) = stage_exe.parent() {
         let _ = fs::create_dir_all(parent);
     }
     fs::write(&stage_exe, new_bytes).map_err(|_| "Cannot write update file".to_string())?;
 
-    let src = escape_cmd_path(&stage_exe);
-    let dst = escape_cmd_path(&cur_exe);
-    let script = format!(
-        "ping -n 2 127.0.0.1 >nul & move /y \"{src}\" \"{dst}\" >nul & start \"\" \"{dst}\""
-    );
-    Command::new("cmd.exe")
-        .args(["/C", &script])
+    // Release koko.exe is the self-contained setup package; `--update-to` extracts latest runtime over cur_exe.
+    Command::new(&stage_exe)
+        .args(["--update-to", &cur_exe.to_string_lossy()])
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
-        .map_err(|_| "Failed to launch updater helper".to_string())?;
+        .map_err(|_| "Failed to launch update extractor".to_string())?;
     Ok(())
-}
-
-fn escape_cmd_path(path: &Path) -> String {
-    path.to_string_lossy().replace('"', "")
 }
 
 fn cleanup_old_binary() {
     if let Ok(cur) = std::env::current_exe() {
         let old = cur.with_file_name("koko.old.exe");
         let new = cur.with_file_name("koko.new.exe");
+        let tmp = cur.with_file_name("koko.tmp.exe");
         let _ = fs::remove_file(old);
         let _ = fs::remove_file(new);
+        let _ = fs::remove_file(tmp);
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let stale = PathBuf::from(local).join("Koko").join("koko.update.exe");
+        let _ = fs::remove_file(stale);
     }
 }
 

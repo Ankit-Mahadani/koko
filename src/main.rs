@@ -27,7 +27,12 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--uninstall") {
-        run_uninstall();
+        let silent = args.iter().any(|a| {
+            a.eq_ignore_ascii_case("/s")
+                || a.eq_ignore_ascii_case("--silent")
+                || a.eq_ignore_ascii_case("/silent")
+        });
+        run_uninstall(silent);
         return;
     }
 
@@ -47,17 +52,19 @@ fn main() {
     let _exit_code = platform::run_message_loop();
 }
 
-fn run_uninstall() {
-    let ans = unsafe {
-        MessageBoxW(
-            None,
-            w!("Uninstall Koko from your PC?\n\nThis removes Koko shortcuts, startup registration, and the application binary."),
-            w!("Uninstall Koko"),
-            MB_YESNO | MB_ICONQUESTION,
-        )
-    };
-    if ans != IDYES {
-        return;
+fn run_uninstall(silent: bool) {
+    if !silent {
+        let ans = unsafe {
+            MessageBoxW(
+                None,
+                w!("Uninstall Koko from your PC?\n\nThis removes Koko shortcuts, startup registration, and the application binary."),
+                w!("Uninstall Koko"),
+                MB_YESNO | MB_ICONQUESTION,
+            )
+        };
+        if ans != IDYES {
+            return;
+        }
     }
 
     // Close running Koko window cleanly if open.

@@ -10,20 +10,27 @@ use std::process::Command;
 use std::rc::Rc;
 
 use windows::core::{w, HSTRING, Interface, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateFontW, DeleteObject, GetStockObject, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DEFAULT_GUI_FONT, DEFAULT_PITCH, DEFAULT_QUALITY, FF_SWISS, HBRUSH, HFONT, OUT_DEFAULT_PRECIS,
+    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, FillRect, FrameRect,
+    GetStockObject, InvalidateRect, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_GUI_FONT,
+    DEFAULT_PITCH, DEFAULT_QUALITY, FF_SWISS, HBRUSH, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
     WHITE_BRUSH,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile, CLSCTX_ALL,
     COINIT_APARTMENTTHREADED,
 };
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
     RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE,
     REG_SZ,
+};
+use windows::Win32::System::Threading::{
+    GetCurrentProcessId, OpenProcess, TerminateProcess, PROCESS_TERMINATE,
 };
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -35,18 +42,18 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW,
-    GetSystemMetrics, GetWindowTextLengthW, GetWindowTextW, LoadCursorW, LoadIconW, MessageBoxW,
-    PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetWindowTextW, ShowWindow,
-    TranslateMessage, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON,
-    ES_AUTOHSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA, IDC_ARROW, MB_ICONERROR,
-    MB_ICONINFORMATION, MB_OK, MSG, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW, WINDOW_STYLE,
-    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL, GetWindowLongPtrW,
-    SetWindowLongPtrW,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, LoadCursorW,
+    LoadIconW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW,
+    SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, BM_GETCHECK, BM_SETCHECK,
+    BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, ES_AUTOHSCROLL, ES_MULTILINE, ES_READONLY,
+    GWLP_USERDATA, IDC_ARROW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MSG, SM_CXSCREEN,
+    SM_CYSCREEN, SW_HIDE, SW_SHOW, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND,
+    WM_DESTROY, WM_PAINT, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX,
+    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 #[cfg(feature = "embed-setup")]
-static EMBEDDED_KOKO_EXE: &[u8] = include_bytes!("../../target/release/koko.exe");
+static EMBEDDED_KOKO_EXE: &[u8] = include_bytes!("../../target/release/koko-app.exe");
 #[cfg(not(feature = "embed-setup"))]
 static EMBEDDED_KOKO_EXE: &[u8] = &[];
 
@@ -60,11 +67,21 @@ const IDC_OPT_DESKTOP: i32 = 107;
 const IDC_OPT_STARTMENU: i32 = 108;
 const IDC_FINISH_TEXT: i32 = 109;
 const IDC_OPT_LAUNCH: i32 = 110;
+const IDC_INSTALL_STATUS: i32 = 111;
+const IDC_INSTALL_PCT: i32 = 112;
+const IDC_INSTALL_DETAIL: i32 = 113;
 const IDC_BTN_BACK: i32 = 201;
 const IDC_BTN_NEXT: i32 = 202;
 const IDC_BTN_CANCEL: i32 = 203;
 const BST_CHECKED_VAL: usize = 1;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const WM_INSTALL_UPDATE: u32 = WM_APP + 101;
+const PROGRESS_BAR_RECT: RECT = RECT {
+    left: 22,
+    top: 142,
+    right: 522,
+    bottom: 168,
+};
 
 const TERMS_TEXT: &str = "\
 KOKO END-USER LICENSE, TERMS & PRIVACY AGREEMENT\r\n\
@@ -94,11 +111,28 @@ install the SHA-256 verified update before continuing.\r\n";
 enum WizardPage {
     Terms = 0,
     Directory = 1,
-    Finish = 2,
+    Installing = 2,
+    Finish = 3,
+}
+
+struct InstallConfig {
+    dir_raw: String,
+    startup: bool,
+    desktop: bool,
+    startmenu: bool,
+}
+
+struct InstallProgressMsg {
+    pct: u8,
+    status: String,
+    detail: String,
+    done: Option<Result<PathBuf, String>>,
 }
 
 struct SetupState {
+    hwnd: HWND,
     page: WizardPage,
+    install_pct: u8,
     installed_exe: Option<PathBuf>,
     font_title: HFONT,
     font_body: HFONT,
@@ -112,6 +146,9 @@ struct SetupState {
     opt_startup: HWND,
     opt_desktop: HWND,
     opt_startmenu: HWND,
+    install_status_lbl: HWND,
+    install_pct_lbl: HWND,
+    install_detail_lbl: HWND,
     finish_lbl: HWND,
     opt_launch: HWND,
     btn_back: HWND,
@@ -131,6 +168,16 @@ fn default_install_dir() -> String {
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(target) = parse_update_target(&args) {
+        run_silent_update(&target);
+        return;
+    }
+    if let Some(silent_dir) = parse_silent_install(&args) {
+        let code = run_silent_install(silent_dir);
+        std::process::exit(code);
+    }
+
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -426,7 +473,51 @@ fn build_controls(hwnd: HWND, hinst: windows::Win32::Foundation::HINSTANCE) -> S
         font_body,
     );
 
-    // Page 2: Complete
+    // Page 2: Installing Progress
+    let install_status_lbl = make_ctrl(
+        hwnd,
+        hinst,
+        w!("STATIC"),
+        "Preparing installation...",
+        WINDOW_STYLE(0),
+        Default::default(),
+        22,
+        112,
+        420,
+        22,
+        IDC_INSTALL_STATUS,
+        font_body,
+    );
+    let install_pct_lbl = make_ctrl(
+        hwnd,
+        hinst,
+        w!("STATIC"),
+        "0%",
+        WINDOW_STYLE(0x0002),
+        Default::default(),
+        452,
+        112,
+        70,
+        22,
+        IDC_INSTALL_PCT,
+        font_body,
+    );
+    let install_detail_lbl = make_ctrl(
+        hwnd,
+        hinst,
+        w!("STATIC"),
+        "",
+        WINDOW_STYLE(0),
+        Default::default(),
+        22,
+        184,
+        500,
+        110,
+        IDC_INSTALL_DETAIL,
+        font_body,
+    );
+
+    // Page 3: Complete
     let finish_lbl = make_ctrl(
         hwnd,
         hinst,
@@ -508,7 +599,9 @@ fn build_controls(hwnd: HWND, hinst: windows::Win32::Foundation::HINSTANCE) -> S
     );
 
     SetupState {
+        hwnd,
         page: WizardPage::Terms,
+        install_pct: 0,
         installed_exe: None,
         font_title,
         font_body,
@@ -522,6 +615,9 @@ fn build_controls(hwnd: HWND, hinst: windows::Win32::Foundation::HINSTANCE) -> S
         opt_startup,
         opt_desktop,
         opt_startmenu,
+        install_status_lbl,
+        install_pct_lbl,
+        install_detail_lbl,
         finish_lbl,
         opt_launch,
         btn_back,
@@ -571,6 +667,10 @@ fn refresh_page(st: &SetupState) {
     set_vis(st.opt_desktop, p == WizardPage::Directory);
     set_vis(st.opt_startmenu, p == WizardPage::Directory);
 
+    set_vis(st.install_status_lbl, p == WizardPage::Installing);
+    set_vis(st.install_pct_lbl, p == WizardPage::Installing);
+    set_vis(st.install_detail_lbl, p == WizardPage::Installing);
+
     set_vis(st.finish_lbl, p == WizardPage::Finish);
     set_vis(st.opt_launch, p == WizardPage::Finish);
 
@@ -581,6 +681,7 @@ fn refresh_page(st: &SetupState) {
                 set_text(st.lbl_sub, "Publisher: Ankit Mahadani  •  Please agree to proceed.");
                 set_vis(st.btn_back, false);
                 set_vis(st.btn_cancel, true);
+                let _ = EnableWindow(st.btn_cancel, true);
                 set_text(st.btn_next, "Next >");
                 let _ = EnableWindow(st.btn_next, is_checked(st.agree_chk));
             }
@@ -588,19 +689,31 @@ fn refresh_page(st: &SetupState) {
                 set_text(st.lbl_title, "Choose Install Directory and Options");
                 set_text(st.lbl_sub, "Select where to install Koko on this PC.");
                 set_vis(st.btn_back, true);
+                let _ = EnableWindow(st.btn_back, true);
                 set_vis(st.btn_cancel, true);
+                let _ = EnableWindow(st.btn_cancel, true);
                 set_text(st.btn_next, "Install");
                 let _ = EnableWindow(st.btn_next, true);
             }
+            WizardPage::Installing => {
+                set_text(st.lbl_title, "Installing Koko...");
+                set_text(st.lbl_sub, "Please wait while Koko is installed on your computer.");
+                set_vis(st.btn_back, false);
+                set_vis(st.btn_cancel, true);
+                let _ = EnableWindow(st.btn_cancel, false);
+                set_text(st.btn_next, "Installing...");
+                let _ = EnableWindow(st.btn_next, false);
+            }
             WizardPage::Finish => {
-                set_text(st.lbl_title, "Koko Setup Complete");
-                set_text(st.lbl_sub, "Ready to run Koko Dynamic Island.");
+                set_text(st.lbl_title, "Installation Finished — Done!");
+                set_text(st.lbl_sub, "Koko Dynamic Island is installed and ready.");
                 set_vis(st.btn_back, false);
                 set_vis(st.btn_cancel, false);
-                set_text(st.btn_next, "Finish");
+                set_text(st.btn_next, "Done");
                 let _ = EnableWindow(st.btn_next, true);
             }
         }
+        let _ = InvalidateRect(Some(st.hwnd), None, true);
     }
 }
 
@@ -631,56 +744,167 @@ fn browse_folder(owner: HWND, current: &str) -> Option<String> {
     }
 }
 
-fn run_install(st: &mut SetupState) -> Result<PathBuf, String> {
-    let dir_raw = get_text(st.dir_edit).trim().to_string();
-    if dir_raw.is_empty() {
-        return Err("Please enter a valid installation directory.".to_string());
-    }
-    let install_dir = PathBuf::from(&dir_raw);
-    fs::create_dir_all(&install_dir)
-        .map_err(|e| format!("Failed to create directory '{}': {e}", install_dir.display()))?;
-
-    // Stop active Koko instance so target executable is unlocked.
+fn stop_other_koko_instances() {
     if let Ok(hwnd) = unsafe { FindWindowW(w!("KokoIslandWindow"), PCWSTR::null()) } {
         if !hwnd.is_invalid() {
             let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
             std::thread::sleep(std::time::Duration::from_millis(450));
         }
     }
-    let _ = Command::new("taskkill")
-        .args(["/IM", "koko.exe", "/F"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .status();
-    std::thread::sleep(std::time::Duration::from_millis(200));
 
+    // Never kill this Setup process itself (which is also named koko.exe).
+    let my_pid = unsafe { GetCurrentProcessId() };
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return;
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                if entry.th32ProcessID != my_pid {
+                    let len = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                    if name.eq_ignore_ascii_case("koko.exe")
+                        || name.eq_ignore_ascii_case("koko-app.exe")
+                    {
+                        if let Ok(proc_h) = OpenProcess(PROCESS_TERMINATE, false, entry.th32ProcessID) {
+                            let _ = TerminateProcess(proc_h, 0);
+                            let _ = CloseHandle(proc_h);
+                        }
+                    }
+                }
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+}
+
+fn post_install_msg(
+    hwnd_raw: isize,
+    pct: u8,
+    status: &str,
+    detail: &str,
+    done: Option<Result<PathBuf, String>>,
+) {
+    let payload = Box::new(InstallProgressMsg {
+        pct,
+        status: status.to_string(),
+        detail: detail.to_string(),
+        done,
+    });
+    let ptr = Box::into_raw(payload) as isize;
+    let hwnd = HWND(hwnd_raw as *mut _);
+    unsafe {
+        if PostMessageW(Some(hwnd), WM_INSTALL_UPDATE, WPARAM(0), LPARAM(ptr)).is_err() {
+            drop(Box::from_raw(ptr as *mut InstallProgressMsg));
+        }
+    }
+}
+
+fn spawn_install_worker(hwnd: HWND, cfg: InstallConfig) {
+    let hwnd_raw = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let res = run_install_steps(hwnd_raw, &cfg);
+        if let Err(err) = res {
+            let detail = err.clone();
+            post_install_msg(
+                hwnd_raw,
+                0,
+                "Installation failed.",
+                &detail,
+                Some(Err(err)),
+            );
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    });
+}
+
+fn execute_install_core<F>(cfg: &InstallConfig, delay_ui: bool, mut on_step: F) -> Result<PathBuf, String>
+where
+    F: FnMut(u8, &str, &str),
+{
+    let dir_raw = cfg.dir_raw.trim();
+    if dir_raw.is_empty() {
+        return Err("Please enter a valid installation directory.".to_string());
+    }
+    let install_dir = PathBuf::from(dir_raw);
+
+    on_step(
+        12,
+        "Preparing installation directory...",
+        &format!("Destination: {}", install_dir.display()),
+    );
+    fs::create_dir_all(&install_dir)
+        .map_err(|e| format!("Failed to create directory '{}': {e}", install_dir.display()))?;
+    if delay_ui {
+        std::thread::sleep(std::time::Duration::from_millis(180));
+    }
+
+    on_step(
+        32,
+        "Stopping any running Koko instance...",
+        "Releasing file locks if Koko is currently open.",
+    );
+    stop_other_koko_instances();
+    if delay_ui {
+        std::thread::sleep(std::time::Duration::from_millis(220));
+    }
+
+    on_step(
+        58,
+        "Installing Koko runtime...",
+        &format!("Extracting koko.exe to {}", install_dir.display()),
+    );
     let dest_exe = install_dir.join("koko.exe");
     if !EMBEDDED_KOKO_EXE.is_empty() {
         fs::write(&dest_exe, EMBEDDED_KOKO_EXE)
             .map_err(|e| format!("Failed to install koko.exe: {e}"))?;
     } else {
         let cur_exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let sidecar = cur_exe.with_file_name("koko.exe");
+        let sidecar = cur_exe.with_file_name("koko-app.exe");
         if !sidecar.exists() {
             return Err(format!(
-                "koko.exe payload not bundled and not found next to installer ({}).",
+                "koko runtime payload not bundled and not found next to setup ({}).",
                 sidecar.display()
             ));
         }
         fs::copy(&sidecar, &dest_exe)
-            .map_err(|e| format!("Failed to copy koko.exe: {e}"))?;
+            .map_err(|e| format!("Failed to copy runtime executable: {e}"))?;
+    }
+    if delay_ui {
+        std::thread::sleep(std::time::Duration::from_millis(240));
     }
 
-    let startup = is_checked(st.opt_startup);
-    update_startup_registry(&dest_exe, startup);
+    on_step(
+        82,
+        "Creating shortcuts & registering Koko...",
+        "Updating Startup, Installed Apps, Desktop and Start Menu shortcuts.",
+    );
+    update_startup_registry(&dest_exe, cfg.startup);
     register_uninstaller(&install_dir, &dest_exe);
-    sync_startup_in_state(startup);
+    sync_startup_in_state(cfg.startup);
 
-    if is_checked(st.opt_desktop) {
+    if cfg.desktop {
         if let Some(up) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
             let _ = create_shortcut(&dest_exe, &up.join("Desktop").join("Koko.lnk"));
         }
     }
-    if is_checked(st.opt_startmenu) {
+    if cfg.startmenu {
         if let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) {
             let sm = appdata
                 .join("Microsoft")
@@ -691,8 +915,34 @@ fn run_install(st: &mut SetupState) -> Result<PathBuf, String> {
             let _ = create_shortcut(&dest_exe, &sm.join("Koko.lnk"));
         }
     }
+    if delay_ui {
+        std::thread::sleep(std::time::Duration::from_millis(240));
+    }
 
+    on_step(
+        100,
+        "Installation finished — Done!",
+        &format!("Installed cleanly to {}", dest_exe.display()),
+    );
+    if delay_ui {
+        std::thread::sleep(std::time::Duration::from_millis(450));
+    }
     Ok(dest_exe)
+}
+
+fn run_install_steps(hwnd_raw: isize, cfg: &InstallConfig) -> Result<(), String> {
+    let dest_exe = execute_install_core(cfg, true, |pct, status, detail| {
+        post_install_msg(hwnd_raw, pct, status, detail, None);
+    })?;
+
+    post_install_msg(
+        hwnd_raw,
+        100,
+        "Installation finished — Done!",
+        &format!("Installed cleanly to {}", dest_exe.display()),
+        Some(Ok(dest_exe)),
+    );
+    Ok(())
 }
 
 fn update_startup_registry(exe_path: &Path, enabled: bool) {
@@ -749,6 +999,11 @@ fn register_uninstaller(install_dir: &Path, exe_path: &Path) {
             hkey,
             w!("UninstallString"),
             &format!("\"{}\" --uninstall", exe_path.display()),
+        );
+        write_reg_sz(
+            hkey,
+            w!("QuietUninstallString"),
+            &format!("\"{}\" --uninstall /S", exe_path.display()),
         );
         let _ = windows::Win32::System::Registry::RegCloseKey(hkey);
     }
@@ -849,35 +1104,28 @@ unsafe extern "system" fn setup_wnd_proc(
                             }
                         }
                         WizardPage::Directory => {
-                            let res = {
+                            let cfg = {
                                 let mut st = state_rc.borrow_mut();
-                                run_install(&mut st)
+                                let cfg = InstallConfig {
+                                    dir_raw: get_text(st.dir_edit),
+                                    startup: is_checked(st.opt_startup),
+                                    desktop: is_checked(st.opt_desktop),
+                                    startmenu: is_checked(st.opt_startmenu),
+                                };
+                                st.install_pct = 4;
+                                set_text(st.install_status_lbl, "Starting installation...");
+                                set_text(st.install_pct_lbl, "4%");
+                                set_text(
+                                    st.install_detail_lbl,
+                                    &format!("Preparing install in {}", cfg.dir_raw.trim()),
+                                );
+                                st.page = WizardPage::Installing;
+                                refresh_page(&st);
+                                cfg
                             };
-                            match res {
-                                Ok(exe) => {
-                                    let mut st = state_rc.borrow_mut();
-                                    let msg = format!(
-                                        "Koko has been installed to:\r\n{}\r\n\r\nPublisher: Ankit Mahadani\r\nShortcuts & Installed Apps entry created.",
-                                        exe.display()
-                                    );
-                                    set_text(st.finish_lbl, &msg);
-                                    st.installed_exe = Some(exe);
-                                    st.page = WizardPage::Finish;
-                                    refresh_page(&st);
-                                }
-                                Err(err) => {
-                                    let w_err = HSTRING::from(err);
-                                    unsafe {
-                                        MessageBoxW(
-                                            Some(hwnd),
-                                            &w_err,
-                                            w!("Koko Setup Error"),
-                                            MB_OK | MB_ICONERROR,
-                                        );
-                                    }
-                                }
-                            }
+                            spawn_install_worker(hwnd, cfg);
                         }
+                        WizardPage::Installing => {}
                         WizardPage::Finish => {
                             let launch_path = {
                                 let st = state_rc.borrow();
@@ -895,14 +1143,94 @@ unsafe extern "system" fn setup_wnd_proc(
                     }
                 }
                 IDC_BTN_CANCEL => {
-                    let _ = unsafe { DestroyWindow(hwnd) };
+                    let page = state_rc.borrow().page;
+                    if page != WizardPage::Installing {
+                        let _ = unsafe { DestroyWindow(hwnd) };
+                    }
                 }
                 _ => {}
             }
             LRESULT(0)
         }
+        WM_INSTALL_UPDATE => {
+            let msg_box = unsafe { Box::from_raw(lparam.0 as *mut InstallProgressMsg) };
+            let mut st = state_rc.borrow_mut();
+            st.install_pct = msg_box.pct.min(100);
+            set_text(st.install_status_lbl, &msg_box.status);
+            set_text(st.install_pct_lbl, &format!("{}%", st.install_pct));
+            set_text(st.install_detail_lbl, &msg_box.detail);
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), Some(&PROGRESS_BAR_RECT), false);
+            }
+            if let Some(done) = msg_box.done {
+                match done {
+                    Ok(exe) => {
+                        let summary = format!(
+                            "Koko installation finished — Done!\r\n\r\nInstalled to:\r\n{}\r\n\r\nPublisher: Ankit Mahadani\r\nShortcuts & Installed Apps entry created.",
+                            exe.display()
+                        );
+                        set_text(st.finish_lbl, &summary);
+                        st.installed_exe = Some(exe);
+                        st.page = WizardPage::Finish;
+                        refresh_page(&st);
+                    }
+                    Err(err) => {
+                        st.page = WizardPage::Directory;
+                        refresh_page(&st);
+                        let w_err = HSTRING::from(err);
+                        unsafe {
+                            MessageBoxW(
+                                Some(hwnd),
+                                &w_err,
+                                w!("Koko Setup Error"),
+                                MB_OK | MB_ICONERROR,
+                            );
+                        }
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+            let (is_installing, pct) = {
+                let st = state_rc.borrow();
+                (st.page == WizardPage::Installing, st.install_pct)
+            };
+            if is_installing && !hdc.is_invalid() {
+                unsafe {
+                    let track_brush = CreateSolidBrush(COLORREF(0x00F2EFEF));
+                    let border_brush = CreateSolidBrush(COLORREF(0x00D0C8C8));
+                    let fill_brush = CreateSolidBrush(COLORREF(0x00482AEE));
+                    let _ = FillRect(hdc, &PROGRESS_BAR_RECT, track_brush);
+                    let inner_w =
+                        ((PROGRESS_BAR_RECT.right - PROGRESS_BAR_RECT.left - 2) * (pct.min(100) as i32))
+                            / 100;
+                    if inner_w > 0 {
+                        let fill_rect = RECT {
+                            left: PROGRESS_BAR_RECT.left + 1,
+                            top: PROGRESS_BAR_RECT.top + 1,
+                            right: PROGRESS_BAR_RECT.left + 1 + inner_w,
+                            bottom: PROGRESS_BAR_RECT.bottom - 1,
+                        };
+                        let _ = FillRect(hdc, &fill_rect, fill_brush);
+                    }
+                    let _ = FrameRect(hdc, &PROGRESS_BAR_RECT, border_brush);
+                    let _ = DeleteObject(track_brush.into());
+                    let _ = DeleteObject(border_brush.into());
+                    let _ = DeleteObject(fill_brush.into());
+                }
+            }
+            unsafe {
+                let _ = EndPaint(hwnd, &ps);
+            }
+            LRESULT(0)
+        }
         WM_CLOSE => {
-            let _ = unsafe { DestroyWindow(hwnd) };
+            if state_rc.borrow().page != WizardPage::Installing {
+                let _ = unsafe { DestroyWindow(hwnd) };
+            }
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -924,8 +1252,153 @@ unsafe extern "system" fn setup_wnd_proc(
     }
 }
 
+fn parse_update_target(args: &[String]) -> Option<PathBuf> {
+    let idx = args.iter().position(|a| a == "--update-to")?;
+    let val = args.get(idx + 1)?.trim();
+    if val.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(val))
+    }
+}
+
+/// Parses silent installer switches (`/S`, `/s`, `--silent`, `/silent`, `-s`) and optional `/D=<dir>`.
+fn parse_silent_install(args: &[String]) -> Option<Option<String>> {
+    let is_silent = args.iter().skip(1).any(|a| {
+        let low = a.trim().to_ascii_lowercase();
+        matches!(low.as_str(), "/s" | "-s" | "/silent" | "--silent" | "/verysilent")
+    });
+    if !is_silent {
+        return None;
+    }
+
+    let mut custom_dir = None;
+    let mut i = 1;
+    while i < args.len() {
+        let raw = args[i].trim();
+        let low = raw.to_ascii_lowercase();
+        if low.starts_with("/d=") {
+            let val = raw[3..].trim().trim_matches('"');
+            if !val.is_empty() {
+                custom_dir = Some(val.to_string());
+            }
+        } else if low.starts_with("--dir=") {
+            let val = raw[6..].trim().trim_matches('"');
+            if !val.is_empty() {
+                custom_dir = Some(val.to_string());
+            }
+        } else if (low == "--dir" || low == "/d") && i + 1 < args.len() {
+            let val = args[i + 1].trim().trim_matches('"');
+            if !val.is_empty() {
+                custom_dir = Some(val.to_string());
+            }
+            i += 1;
+        }
+        i += 1;
+    }
+    Some(custom_dir)
+}
+
+fn run_silent_install(custom_dir: Option<String>) -> i32 {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    let cfg = InstallConfig {
+        dir_raw: custom_dir.unwrap_or_else(default_install_dir),
+        startup: false,
+        desktop: false,
+        startmenu: true,
+    };
+    let ok = execute_install_core(&cfg, false, |_, _, _| {}).is_ok();
+    unsafe {
+        CoUninitialize();
+    }
+    if ok {
+        0
+    } else {
+        1
+    }
+}
+
+fn run_silent_update(target_exe: &Path) {
+    if EMBEDDED_KOKO_EXE.is_empty() {
+        return;
+    }
+    if let Some(parent) = target_exe.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+
+    // Retry briefly while the previous running koko.exe releases its file lock.
+    let mut updated = false;
+    for _ in 0..35 {
+        let tmp = target_exe.with_file_name("koko.tmp.exe");
+        if fs::write(&tmp, EMBEDDED_KOKO_EXE).is_ok() {
+            let old = target_exe.with_file_name("koko.old.exe");
+            let _ = fs::remove_file(&old);
+            let _ = fs::rename(target_exe, &old);
+            if fs::rename(&tmp, target_exe).is_ok() {
+                let _ = fs::remove_file(&old);
+                updated = true;
+                break;
+            }
+            let _ = fs::rename(&old, target_exe);
+            let _ = fs::remove_file(&tmp);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(180));
+    }
+
+    if updated {
+        let _ = Command::new(target_exe).spawn();
+    }
+
+    // Clean up this temporary setup updater file after exit.
+    if let Ok(self_exe) = std::env::current_exe() {
+        let s = self_exe.to_string_lossy().replace('"', "");
+        let script = format!("ping -n 2 127.0.0.1 >nul & del /f /q \"{s}\" >nul 2>&1");
+        let _ = Command::new("cmd.exe")
+            .args(["/C", &script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+}
+
 #[allow(dead_code)]
 fn _rect_dummy(_r: RECT, _m: u32) -> i32 {
     let _ = MB_ICONINFORMATION;
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_silent_install;
+
+    #[test]
+    fn parses_silent_flags_and_custom_dir() {
+        let args = vec!["koko.exe".into()];
+        assert_eq!(parse_silent_install(&args), None);
+
+        let args = vec!["koko.exe".into(), "/s".into()];
+        assert_eq!(parse_silent_install(&args), Some(None));
+
+        let args = vec![
+            "koko.exe".into(),
+            "/S".into(),
+            "/D=C:\\Tools\\Koko".into(),
+        ];
+        assert_eq!(
+            parse_silent_install(&args),
+            Some(Some(r"C:\Tools\Koko".to_string()))
+        );
+
+        let args = vec![
+            "koko.exe".into(),
+            "--silent".into(),
+            "--dir".into(),
+            "D:\\Apps\\Koko".into(),
+        ];
+        assert_eq!(
+            parse_silent_install(&args),
+            Some(Some(r"D:\Apps\Koko".to_string()))
+        );
+    }
 }
