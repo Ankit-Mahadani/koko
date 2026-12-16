@@ -2813,17 +2813,6 @@ impl AppState {
                 }
                 UiAction::None
             }
-            HitZone::HomeSoundToggle => {
-                self.store.sound_fx_enabled = !self.store.sound_fx_enabled;
-                self.store.voice_tts_enabled = self.store.sound_fx_enabled;
-                self.store.save();
-                if self.store.sound_fx_enabled {
-                    self.say("sound on, let's vibe", 3);
-                } else {
-                    self.pending_stop_sfx = true;
-                }
-                UiAction::None
-            }
             HitZone::HomeFeed => {
                 self.feed_koko();
                 UiAction::None
@@ -2943,7 +2932,27 @@ impl AppState {
                 UiAction::EnableKeyboardInput(false)
             }
             HitZone::MediaPrev => UiAction::Media(MediaCommand::PrevTrack),
-            HitZone::MediaPlayPause => UiAction::Media(MediaCommand::TogglePlayPause),
+            HitZone::MediaPlayPause => {
+                if self.mode == IslandMode::Collapsed
+                    && (!self.media.has_track()
+                        || self.is_thin_resting()
+                        || self.store.collapsed_style == CollapsedStyle::EyesOnly
+                        || self.has_active_notif_toast()
+                        || self.active_hud_event().is_some()
+                        || self.has_volume_osd()
+                        || self.active_speech().is_some()
+                        || self.active_alert_text().is_some())
+                {
+                    self.set_mode(IslandMode::Expanded);
+                    self.reset_clock();
+                    UiAction::None
+                } else {
+                    self.media.is_playing = !self.media.is_playing;
+                    self.sync_contextual_mood();
+                    self.reset_clock();
+                    UiAction::Media(MediaCommand::TogglePlayPause)
+                }
+            }
             HitZone::MediaNext => UiAction::Media(MediaCommand::NextTrack),
             HitZone::MediaMute => {
                 if let Some(vol) = toggle_system_mute() {
@@ -4309,5 +4318,41 @@ mod tests {
             Some(AudioCue::Situational(SituationalSfx::Overgame))
         );
         assert!(state.active_speech().is_some_and(|s| s.contains("Valorant")));
+
+        // Games sub-tabs (all 5) & Chess board fit inside expanded layout bounds cleanly.
+        state.mode = IslandMode::Expanded;
+        state.active_tab = IslandTab::Games;
+        state.width.value = state.width.target;
+        state.height.value = state.height.target;
+        let lay = state.layout();
+        assert!(lay.chess_cells[63].bottom <= lay.sub_body.bottom);
+        for (idx, expected) in GamesSubView::ALL.iter().enumerate() {
+            let r = lay.games_sub_tabs[idx];
+            let cx = (r.left + r.right) * 0.5;
+            let cy = (r.top + r.bottom) * 0.5;
+            let _ = state.on_left_click(cx, cy);
+            assert_eq!(state.games_sub_view, *expected);
+        }
+
+        // Collapsed media strip exposes a direct Play/Pause toggle without expanding the island.
+        state.mode = IslandMode::Collapsed;
+        state.store.collapsed_style = CollapsedStyle::Standard;
+        state.speech_bubble = None;
+        state.active_hud = None;
+        state.active_alert = None;
+        state.active_notif_toast = None;
+        let mut song = MediaSnapshot::default();
+        song.title = "Blinding Lights".to_string();
+        song.is_playing = true;
+        state.set_media(song);
+        state.width.value = state.width.target;
+        state.height.value = state.height.target;
+        let ml = state.layout();
+        let px = (ml.collapsed_play_hit.left + ml.collapsed_play_hit.right) * 0.5;
+        let py = (ml.collapsed_play_hit.top + ml.collapsed_play_hit.bottom) * 0.5;
+        let act = state.on_left_click(px, py);
+        assert_eq!(act, UiAction::Media(MediaCommand::TogglePlayPause));
+        assert_eq!(state.mode, IslandMode::Collapsed);
+        assert!(!state.media.is_playing);
     }
 }

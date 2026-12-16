@@ -10,6 +10,7 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Gdi::{
     CreateRoundRectRgn, GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
 };
+use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::Com::{
     CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
 };
@@ -23,9 +24,8 @@ use windows::Win32::System::SystemInformation::{
     GetLocalTime, GetTickCount, GlobalMemoryStatusEx, MEMORYSTATUSEX,
 };
 use windows::Win32::System::Threading::{
-    BELOW_NORMAL_PRIORITY_CLASS, CreateMutexW, GetCurrentProcess, OpenProcess,
-    QueryFullProcessImageNameW, SetPriorityClass, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    CreateMutexW, GetCurrentProcess, NORMAL_PRIORITY_CLASS, OpenProcess, QueryFullProcessImageNameW,
+    SetPriorityClass, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -72,7 +72,9 @@ use crate::providers::weather::WeatherProvider;
 use crate::providers::MediaProvider;
 use crate::render::{canvas_physical_size, DCompRenderer};
 use crate::settings::CollapsedStyle;
-use crate::ui::{IslandLayout, IslandMode, CANVAS_HEIGHT_DIP, CANVAS_WIDTH_DIP, TOP_MARGIN_DIP};
+use crate::ui::{
+    IslandLayout, IslandMode, IslandTab, CANVAS_HEIGHT_DIP, CANVAS_WIDTH_DIP, TOP_MARGIN_DIP,
+};
 
 const ANIM_TIMER_ID: usize = 1;
 const IDLE_TIMER_ID: usize = 2;
@@ -143,10 +145,10 @@ pub fn enable_per_monitor_dpi() {
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
 }
 
-/// Lowers process scheduling priority to `BELOW_NORMAL_PRIORITY_CLASS`.
+/// Uses normal scheduling priority so UI springs and mini-games never stutter.
 pub fn apply_polite_priority() {
     // SAFETY: `GetCurrentProcess` returns a pseudo-handle valid for the current process.
-    let _ = unsafe { SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS) };
+    let _ = unsafe { SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS) };
 }
 
 struct WindowController {
@@ -262,6 +264,7 @@ impl WindowController {
         };
 
         controller.sync_region_and_render();
+        controller.renderer.trim_memory();
         unsafe {
             DragAcceptFiles(hwnd, true);
             let _ = AddClipboardFormatListener(hwnd);
@@ -278,12 +281,14 @@ impl WindowController {
         let should_run = self.state.needs_animation();
         if should_run && !self.anim_running {
             unsafe {
+                let _ = timeBeginPeriod(1);
                 SetTimer(Some(self.hwnd), ANIM_TIMER_ID, ANIM_INTERVAL_MS, None);
             }
             self.anim_running = true;
         } else if !should_run && self.anim_running {
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), ANIM_TIMER_ID);
+                let _ = timeEndPeriod(1);
             }
             self.anim_running = false;
         }
@@ -339,7 +344,17 @@ impl WindowController {
                 (layout.pill.bottom * scale).ceil() as i32 + 1,
                 (layout.radius * 2.0 * scale).round() as i32,
             ];
-            if self.last_rgn != Some(rgn) {
+            let rgn_changed = match self.last_rgn {
+                None => true,
+                Some(prev) if !self.anim_running => prev != rgn,
+                Some(prev) => {
+                    (prev[0] - rgn[0]).abs() >= 6
+                        || (prev[1] - rgn[1]).abs() >= 6
+                        || (prev[2] - rgn[2]).abs() >= 6
+                        || (prev[3] - rgn[3]).abs() >= 6
+                }
+            };
+            if rgn_changed {
                 let hrgn = unsafe {
                     CreateRoundRectRgn(rgn[0], rgn[1], rgn[2], rgn[3], rgn[4], rgn[4])
                 };
@@ -1038,24 +1053,27 @@ unsafe extern "system" fn island_wnd_proc(
                             ctrl.state.record_recent_exe(exe.clone());
                         }
                     }
-                    let running_ai = if ctrl.heartbeat_ticks % 2 == 0 {
+                    let busy_ui = ctrl.anim_running
+                        || (ctrl.state.mode == IslandMode::Expanded
+                            && ctrl.state.active_tab == IslandTab::Games);
+                    let running_ai = if !busy_ui && ctrl.heartbeat_ticks % 2 == 0 {
                         scan_running_ai_apps()
                     } else {
                         ctrl.state.running_ai_apps.clone()
                     };
-                    let codex_quota = if ctrl.heartbeat_ticks % 10 == 0 {
+                    let codex_quota = if !busy_ui && ctrl.heartbeat_ticks % 10 == 0 {
                         read_codex_used_percent()
                     } else {
                         None
                     };
                     let privacy = poll_privacy_status();
                     let vol = poll_master_volume();
-                    let devs = if ctrl.heartbeat_ticks % 5 == 0 {
+                    let devs = if !busy_ui && ctrl.heartbeat_ticks % 5 == 0 {
                         Some(list_output_devices())
                     } else {
                         None
                     };
-                    let dev = if ctrl.heartbeat_ticks % 2 == 0 {
+                    let dev = if !busy_ui && ctrl.heartbeat_ticks % 2 == 0 {
                         Some(poll_dev_snapshot(
                             &ctrl.state.store.watched_repo,
                             ctrl.heartbeat_ticks % 6 == 0,
@@ -1081,6 +1099,13 @@ unsafe extern "system" fn island_wnd_proc(
                         }
                     }
                     ctrl.sync_region_and_render();
+                    if ctrl.heartbeat_ticks == 2
+                        || (!ctrl.anim_running
+                            && idle_ms >= 30_000
+                            && ctrl.heartbeat_ticks % 25 == 2)
+                    {
+                        ctrl.renderer.trim_memory();
+                    }
                 }
                 OUTSIDE_CLICK_TIMER_ID => {
                     let down = any_mouse_button_down();
@@ -1598,6 +1623,9 @@ unsafe extern "system" fn island_wnd_proc(
         WM_DESTROY => {
             if let Ok(ctrl) = cell.try_borrow() {
                 ctrl.state.store.save();
+                if ctrl.anim_running {
+                    let _ = unsafe { timeEndPeriod(1) };
+                }
             }
             unsafe {
                 let _ = RemoveClipboardFormatListener(hwnd);

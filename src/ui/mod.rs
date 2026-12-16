@@ -214,7 +214,6 @@ pub enum HitZone {
     HomeSkinCycle,
     HomeThemeCycle,
     HomeTalkToggle,
-    HomeSoundToggle,
     HomeStartFocus,
     HomeBreathe,
     HomeFeed,
@@ -381,6 +380,7 @@ pub struct IslandLayout {
     pub body: DipRect,
     pub sub_body: DipRect,
     pub collapsed_media_rect: DipRect,
+    pub collapsed_play_hit: DipRect,
     // Home tab
     pub home_text_rect: DipRect,
     pub lyrics_rect: DipRect,
@@ -393,13 +393,6 @@ pub struct IslandLayout {
     pub name_save_btn: DipRect,
     pub update_primary_btn: DipRect,
     pub update_secondary_btn: DipRect,
-    pub home_style_btn: DipRect,
-    pub home_skin_btn: DipRect,
-    pub home_theme_btn: DipRect,
-    pub home_talk_btn: DipRect,
-    pub home_sound_btn: DipRect,
-    pub home_focus_btn: DipRect,
-    pub home_breathe_btn: DipRect,
     pub home_feed_btn: DipRect,
     pub home_game_btn: DipRect,
     pub game_arena: DipRect,
@@ -498,6 +491,10 @@ pub struct IslandLayout {
     pub set_sfx_btn: DipRect,
     pub set_ambient_btn: DipRect,
     pub set_style_btn: DipRect,
+    pub set_focus_btn: DipRect,
+    pub set_breathe_btn: DipRect,
+    pub set_feed_btn: DipRect,
+    pub set_play_btn: DipRect,
     pub creator_name_input: DipRect,
     pub creator_style_btn: DipRect,
     pub creator_swatches: [DipRect; 8],
@@ -637,6 +634,12 @@ impl IslandLayout {
             right: (pill.right - 14.0).max(pill.left + 58.0),
             bottom: pill.bottom - 8.0,
         };
+        let collapsed_play_hit = DipRect {
+            left: (pill.right - 32.0).max(pill.left + 58.0),
+            top: pill.top + 7.0,
+            right: (pill.right - 8.0).max(pill.left + 62.0),
+            bottom: (pill.bottom - 7.0).max(pill.top + 12.0),
+        };
 
         // Home tab
         let home_text_rect = DipRect {
@@ -707,59 +710,16 @@ impl IslandLayout {
             right: body.right,
             bottom: body.bottom - 14.0,
         };
-        // Clean 5-chip customization bar above 4-chip action bar.
-        let chip5_w = (body.right - home_text_rect.left - 16.0) / 5.0;
-        let home_style_btn = DipRect {
-            left: home_text_rect.left,
-            top: body.bottom - 64.0,
-            right: home_text_rect.left + chip5_w,
-            bottom: body.bottom - 43.0,
-        };
-        let home_skin_btn = DipRect {
-            left: home_style_btn.right + 4.0,
-            top: body.bottom - 64.0,
-            right: home_style_btn.right + 4.0 + chip5_w,
-            bottom: body.bottom - 43.0,
-        };
-        let home_theme_btn = DipRect {
-            left: home_skin_btn.right + 4.0,
-            top: body.bottom - 64.0,
-            right: home_skin_btn.right + 4.0 + chip5_w,
-            bottom: body.bottom - 43.0,
-        };
-        let home_talk_btn = DipRect {
-            left: home_theme_btn.right + 4.0,
-            top: body.bottom - 64.0,
-            right: home_theme_btn.right + 4.0 + chip5_w,
-            bottom: body.bottom - 43.0,
-        };
-        let home_sound_btn = DipRect {
-            left: home_talk_btn.right + 4.0,
-            top: body.bottom - 64.0,
-            right: body.right,
-            bottom: body.bottom - 43.0,
-        };
-        let row3_w = (body.right - home_text_rect.left - 18.0) / 4.0;
-        let home_focus_btn = DipRect {
-            left: home_text_rect.left,
-            top: body.bottom - 34.0,
-            right: home_text_rect.left + row3_w,
-            bottom: body.bottom - 6.0,
-        };
-        let home_breathe_btn = DipRect {
-            left: home_focus_btn.right + 6.0,
-            top: body.bottom - 34.0,
-            right: home_focus_btn.right + 6.0 + row3_w,
-            bottom: body.bottom - 6.0,
-        };
+        // Bottom feed/quit bar for Home mini-game mode
+        let half_home_w = (body.right - home_text_rect.left - 8.0) / 2.0;
         let home_feed_btn = DipRect {
-            left: home_breathe_btn.right + 6.0,
+            left: home_text_rect.left,
             top: body.bottom - 34.0,
-            right: home_breathe_btn.right + 6.0 + row3_w,
+            right: home_text_rect.left + half_home_w,
             bottom: body.bottom - 6.0,
         };
         let home_game_btn = DipRect {
-            left: home_feed_btn.right + 6.0,
+            left: home_feed_btn.right + 8.0,
             top: body.bottom - 34.0,
             right: body.right,
             bottom: body.bottom - 6.0,
@@ -1282,11 +1242,11 @@ impl IslandLayout {
             bottom: body.bottom - 4.0,
         };
         let mut chess_cells = [dummy_rect; 64];
-        let sq = 22.0;
+        let sq = 20.5;
         for row in 0..8 {
             for col in 0..8 {
                 let x0 = home_text_rect.left + 2.0 + (col as f32) * sq;
-                let y0 = sub_body.top + 6.0 + (row as f32) * sq;
+                let y0 = sub_body.top + 2.0 + (row as f32) * sq;
                 chess_cells[row * 8 + col] = DipRect {
                     left: x0,
                     top: y0,
@@ -1296,49 +1256,49 @@ impl IslandLayout {
             }
         }
         let chess_reset_btn = DipRect {
-            left: home_text_rect.left + 190.0,
+            left: home_text_rect.left + 178.0,
             top: body.bottom - 34.0,
             right: body.right,
             bottom: body.bottom - 6.0,
         };
 
-        // Settings sub-tab (under System, uses full `sub_body` width `444` DIP)
+        // Settings sub-tab (under System, uses full `sub_body` width)
         let set_skin_cycle = DipRect {
             left: sub_body.left,
-            top: sub_body.top + 4.0,
+            top: sub_body.top + 2.0,
             right: sub_body.right - 134.0,
-            bottom: sub_body.top + 30.0,
+            bottom: sub_body.top + 26.0,
         };
         let set_skin_add = DipRect {
             left: set_skin_cycle.right + 6.0,
-            top: sub_body.top + 4.0,
+            top: sub_body.top + 2.0,
             right: sub_body.right - 50.0,
-            bottom: sub_body.top + 30.0,
+            bottom: sub_body.top + 26.0,
         };
         let set_skin_del = DipRect {
             left: set_skin_add.right + 6.0,
-            top: sub_body.top + 4.0,
+            top: sub_body.top + 2.0,
             right: sub_body.right,
-            bottom: sub_body.top + 30.0,
+            bottom: sub_body.top + 26.0,
         };
 
         let set_theme_cycle = DipRect {
             left: sub_body.left,
-            top: sub_body.top + 36.0,
+            top: sub_body.top + 30.0,
             right: sub_body.right - 134.0,
-            bottom: sub_body.top + 62.0,
+            bottom: sub_body.top + 54.0,
         };
         let set_theme_add = DipRect {
             left: set_theme_cycle.right + 6.0,
-            top: sub_body.top + 36.0,
+            top: sub_body.top + 30.0,
             right: sub_body.right - 50.0,
-            bottom: sub_body.top + 62.0,
+            bottom: sub_body.top + 54.0,
         };
         let set_theme_del = DipRect {
             left: set_theme_add.right + 6.0,
-            top: sub_body.top + 36.0,
+            top: sub_body.top + 30.0,
             right: sub_body.right,
-            bottom: sub_body.top + 62.0,
+            bottom: sub_body.top + 54.0,
         };
 
         let mut set_interact_btns = [dummy_rect; 4];
@@ -1348,42 +1308,68 @@ impl IslandLayout {
             let x0 = interact_x0 + (i as f32) * (interact_w + 5.0);
             *slot = DipRect {
                 left: x0,
-                top: sub_body.top + 74.0,
+                top: sub_body.top + 60.0,
                 right: x0 + interact_w,
-                bottom: sub_body.top + 100.0,
+                bottom: sub_body.top + 84.0,
             };
         }
 
         let tog5_w = (sub_body.right - sub_body.left - 20.0) / 5.0;
         let set_talk_btn = DipRect {
             left: sub_body.left,
-            top: sub_body.top + 114.0,
+            top: sub_body.top + 92.0,
             right: sub_body.left + tog5_w,
-            bottom: sub_body.top + 140.0,
+            bottom: sub_body.top + 116.0,
         };
         let set_voice_btn = DipRect {
             left: set_talk_btn.right + 5.0,
-            top: sub_body.top + 114.0,
+            top: sub_body.top + 92.0,
             right: set_talk_btn.right + 5.0 + tog5_w,
-            bottom: sub_body.top + 140.0,
+            bottom: sub_body.top + 116.0,
         };
         let set_sfx_btn = DipRect {
             left: set_voice_btn.right + 5.0,
-            top: sub_body.top + 114.0,
+            top: sub_body.top + 92.0,
             right: set_voice_btn.right + 5.0 + tog5_w,
-            bottom: sub_body.top + 140.0,
+            bottom: sub_body.top + 116.0,
         };
         let set_ambient_btn = DipRect {
             left: set_sfx_btn.right + 5.0,
-            top: sub_body.top + 114.0,
+            top: sub_body.top + 92.0,
             right: set_sfx_btn.right + 5.0 + tog5_w,
-            bottom: sub_body.top + 140.0,
+            bottom: sub_body.top + 116.0,
         };
         let set_style_btn = DipRect {
             left: set_ambient_btn.right + 5.0,
-            top: sub_body.top + 114.0,
+            top: sub_body.top + 92.0,
             right: sub_body.right,
-            bottom: sub_body.top + 140.0,
+            bottom: sub_body.top + 116.0,
+        };
+
+        let act4_w = (sub_body.right - sub_body.left - 18.0) / 4.0;
+        let set_focus_btn = DipRect {
+            left: sub_body.left,
+            top: sub_body.top + 124.0,
+            right: sub_body.left + act4_w,
+            bottom: sub_body.top + 148.0,
+        };
+        let set_breathe_btn = DipRect {
+            left: set_focus_btn.right + 6.0,
+            top: sub_body.top + 124.0,
+            right: set_focus_btn.right + 6.0 + act4_w,
+            bottom: sub_body.top + 148.0,
+        };
+        let set_feed_btn = DipRect {
+            left: set_breathe_btn.right + 6.0,
+            top: sub_body.top + 124.0,
+            right: set_breathe_btn.right + 6.0 + act4_w,
+            bottom: sub_body.top + 148.0,
+        };
+        let set_play_btn = DipRect {
+            left: set_feed_btn.right + 6.0,
+            top: sub_body.top + 124.0,
+            right: sub_body.right,
+            bottom: sub_body.top + 148.0,
         };
 
         let creator_name_input = DipRect {
@@ -1441,6 +1427,7 @@ impl IslandLayout {
             body,
             sub_body,
             collapsed_media_rect,
+            collapsed_play_hit,
             home_text_rect,
             lyrics_rect,
             prev_hit,
@@ -1452,13 +1439,6 @@ impl IslandLayout {
             name_save_btn,
             update_primary_btn,
             update_secondary_btn,
-            home_style_btn,
-            home_skin_btn,
-            home_theme_btn,
-            home_talk_btn,
-            home_sound_btn,
-            home_focus_btn,
-            home_breathe_btn,
             home_feed_btn,
             home_game_btn,
             game_arena,
@@ -1544,6 +1524,10 @@ impl IslandLayout {
             set_sfx_btn,
             set_ambient_btn,
             set_style_btn,
+            set_focus_btn,
+            set_breathe_btn,
+            set_feed_btn,
+            set_play_btn,
             creator_name_input,
             creator_style_btn,
             creator_swatches,
@@ -1665,6 +1649,12 @@ impl IslandLayout {
             return HitZone::Island;
         }
         if mode == IslandMode::Collapsed {
+            if has_media
+                && (self.pill.right - self.pill.left) >= 240.0
+                && self.collapsed_play_hit.contains(x, y)
+            {
+                return HitZone::MediaPlayPause;
+            }
             return HitZone::Island;
         }
 
@@ -1736,34 +1726,6 @@ impl IslandLayout {
                     }
                     if self.audio_out_hit.contains(x, y) {
                         return HitZone::AudioOutputCycle;
-                    }
-                } else {
-                    if self.home_style_btn.contains(x, y) {
-                        return HitZone::HomeStyleCycle;
-                    }
-                    if self.home_skin_btn.contains(x, y) {
-                        return HitZone::HomeSkinCycle;
-                    }
-                    if self.home_theme_btn.contains(x, y) {
-                        return HitZone::HomeThemeCycle;
-                    }
-                    if self.home_talk_btn.contains(x, y) {
-                        return HitZone::HomeTalkToggle;
-                    }
-                    if self.home_sound_btn.contains(x, y) {
-                        return HitZone::HomeSoundToggle;
-                    }
-                    if self.home_focus_btn.contains(x, y) {
-                        return HitZone::HomeStartFocus;
-                    }
-                    if self.home_breathe_btn.contains(x, y) {
-                        return HitZone::HomeBreathe;
-                    }
-                    if self.home_feed_btn.contains(x, y) {
-                        return HitZone::HomeFeed;
-                    }
-                    if self.home_game_btn.contains(x, y) {
-                        return HitZone::HomeGameToggle;
                     }
                 }
                 if self.pet_hit.contains(x, y) {
@@ -1871,6 +1833,18 @@ impl IslandLayout {
                         }
                         if self.set_style_btn.contains(x, y) {
                             return HitZone::HomeStyleCycle;
+                        }
+                        if self.set_focus_btn.contains(x, y) {
+                            return HitZone::HomeStartFocus;
+                        }
+                        if self.set_breathe_btn.contains(x, y) {
+                            return HitZone::HomeBreathe;
+                        }
+                        if self.set_feed_btn.contains(x, y) {
+                            return HitZone::HomeFeed;
+                        }
+                        if self.set_play_btn.contains(x, y) {
+                            return HitZone::HomeGameToggle;
                         }
                     }
                 }

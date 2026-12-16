@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -42,7 +42,7 @@ static SFX_OVERGAME_WAV: &[u8] = include_bytes!("../../assets/sfx_overgame.wav")
 
 const SYSTEM_AUDIO_SPEECH_THRESHOLD: f32 = 0.032;
 const MAX_TTS_MP3_BYTES: usize = 256 * 1024;
-const MAX_VOICE_CACHE: usize = 32;
+const MAX_VOICE_CACHE: usize = 4;
 
 /// Situational sound effects (`<= 4.6s`, 16-bit low volume):
 /// - Rare meme/music clips (10-min cooldown): `SadAwe`, `Boom`, `Win`, `Hype`, `Overload`, `Rizz`
@@ -109,6 +109,7 @@ impl VoiceSpeaker {
 
         let worker = thread::Builder::new()
             .name("koko-voice".to_string())
+            .stack_size(128 * 1024)
             .spawn(move || run_voice_worker(rx, speaking_worker, sfx_worker))
             .ok();
 
@@ -247,6 +248,36 @@ fn sfx_is_active(sfx_busy_until: &Arc<Mutex<Instant>>) -> bool {
         .unwrap_or(false)
 }
 
+struct LazyVoiceEngine {
+    player_bundle: Option<(MediaPlayer, Arc<(Mutex<bool>, Condvar)>)>,
+    synth: Option<SpeechSynthesizer>,
+    voice_lang: String,
+    sapi_fallback: Option<ISpVoice>,
+    mp3_cache: HashMap<String, Vec<u8>>,
+}
+
+impl LazyVoiceEngine {
+    fn init() -> Self {
+        let player_bundle = init_media_player();
+        let (synth, voice_lang) = init_winrt_synthesizer();
+        let sapi_fallback: Option<ISpVoice> = if synth.is_none() {
+            unsafe { CoCreateInstance(&SpVoice, None, CLSCTX_ALL).ok() }
+        } else {
+            None
+        };
+        if let Some(ref sp) = sapi_fallback {
+            let _ = unsafe { sp.SetVolume(55) };
+        }
+        Self {
+            player_bundle,
+            synth,
+            voice_lang,
+            sapi_fallback,
+            mp3_cache: HashMap::new(),
+        }
+    }
+}
+
 fn run_voice_worker(
     rx: mpsc::Receiver<VoiceCmd>,
     is_speaking: Arc<AtomicBool>,
@@ -257,20 +288,26 @@ fn run_voice_worker(
     let com_hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
     let _com_guard = ComGuard(com_hr.is_ok() && com_hr != RPC_E_CHANGED_MODE);
 
-    let player_bundle = init_media_player();
-    let (synth, voice_lang) = init_winrt_synthesizer();
-    let sapi_fallback: Option<ISpVoice> = if synth.is_none() {
-        unsafe { CoCreateInstance(&SpVoice, None, CLSCTX_ALL).ok() }
-    } else {
-        None
-    };
-    if let Some(ref sp) = sapi_fallback {
-        let _ = unsafe { sp.SetVolume(55) };
-    }
+    // Lazy-initialized on first spoken line and released after 30s idle to keep RAM minimal.
+    let mut engine: Option<LazyVoiceEngine> = None;
 
-    let mut mp3_cache: HashMap<String, Vec<u8>> = HashMap::new();
-
-    while let Ok(cmd) = rx.recv() {
+    loop {
+        let cmd = match rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(c) => c,
+            Err(RecvTimeoutError::Timeout) => {
+                if engine.take().is_some() {
+                    unsafe {
+                        let _ = windows::Win32::System::Threading::SetProcessWorkingSetSize(
+                            windows::Win32::System::Threading::GetCurrentProcess(),
+                            usize::MAX,
+                            usize::MAX,
+                        );
+                    }
+                }
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
         match cmd {
             VoiceCmd::Shutdown => break,
             VoiceCmd::Speak(text) => {
@@ -282,10 +319,11 @@ fn run_voice_worker(
                 }
 
                 is_speaking.store(true, Ordering::Release);
+                let eng = engine.get_or_insert_with(LazyVoiceEngine::init);
                 let mut played_neural = false;
 
-                if let Some((ref player, ref done_signal)) = player_bundle {
-                    if let Some(mp3) = fetch_cute_voice_mp3(&text, &mut mp3_cache) {
+                if let Some((ref player, ref done_signal)) = eng.player_bundle {
+                    if let Some(mp3) = fetch_cute_voice_mp3(&text, &mut eng.mp3_cache) {
                         if !sfx_is_active(&sfx_busy_until)
                             && !is_system_audio_active(SYSTEM_AUDIO_SPEECH_THRESHOLD)
                         {
@@ -299,8 +337,8 @@ fn run_voice_worker(
                 }
 
                 if !played_neural {
-                    if let Some(ref s) = synth {
-                        if let Some(wav_bytes) = synthesize_wav(s, &voice_lang, &text) {
+                    if let Some(ref s) = eng.synth {
+                        if let Some(wav_bytes) = synthesize_wav(s, &eng.voice_lang, &text) {
                             if !sfx_is_active(&sfx_busy_until)
                                 && !is_system_audio_active(SYSTEM_AUDIO_SPEECH_THRESHOLD)
                             {
@@ -313,7 +351,7 @@ fn run_voice_worker(
                                 }
                             }
                         }
-                    } else if let Some(ref sp) = sapi_fallback {
+                    } else if let Some(ref sp) = eng.sapi_fallback {
                         let wide = HSTRING::from(text);
                         let _ = unsafe { sp.Speak(&wide, 0, None) };
                     }

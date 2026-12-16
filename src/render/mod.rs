@@ -32,9 +32,10 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, DXGI_SCALING_STRETCH,
+    IDXGIDevice, IDXGIDevice3, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, DXGI_SCALING_STRETCH,
     DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
+use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::app::{
@@ -115,7 +116,7 @@ pub struct DCompRenderer {
     center_small_format: IDWriteTextFormat,
     chess_piece_format: IDWriteTextFormat,
     swapchain: IDXGISwapChain1,
-    dcomp_device: IDCompositionDevice,
+    _dcomp_device: IDCompositionDevice,
     _dcomp_target: IDCompositionTarget,
     _dcomp_visual: IDCompositionVisual,
     target_bitmap: Option<ID2D1Bitmap1>,
@@ -184,7 +185,7 @@ impl DCompRenderer {
         let chess_piece_format = create_text_format(
             &dwrite_factory,
             DWRITE_FONT_WEIGHT_NORMAL,
-            15.5,
+            14.0,
             DWRITE_TEXT_ALIGNMENT_CENTER,
         )?;
 
@@ -252,7 +253,7 @@ impl DCompRenderer {
             center_small_format,
             chess_piece_format,
             swapchain,
-            dcomp_device,
+            _dcomp_device: dcomp_device,
             _dcomp_target: dcomp_target,
             _dcomp_visual: dcomp_visual,
             target_bitmap: None,
@@ -549,7 +550,7 @@ impl DCompRenderer {
                                 GamesSubView::Chess.label(),
                             ];
                             self.draw_sub_tabs(
-                                &layout.sys_sub_tabs,
+                                &layout.games_sub_tabs,
                                 &labels,
                                 state.games_sub_view as usize,
                                 ar,
@@ -594,8 +595,7 @@ impl DCompRenderer {
             }
 
             self.d2d_ctx.EndDraw(None, None)?;
-            self.swapchain.Present(1, Default::default()).ok()?;
-            self.dcomp_device.Commit()?;
+            self.swapchain.Present(0, Default::default()).ok()?;
         }
 
         Ok(())
@@ -613,7 +613,18 @@ impl DCompRenderer {
         // Draw privacy dots first (Mic orange, Cam green) at right edge if active.
         unsafe {
             let dot_y = (layout.pill.top + layout.pill.bottom) * 0.5;
-            let mut right_edge = layout.pill.right - 10.0;
+            let collapsed_media_showing = state.media.has_track()
+                && state.store.collapsed_style != CollapsedStyle::EyesOnly
+                && !state.has_active_notif_toast()
+                && state.active_hud_event().is_none()
+                && state.active_speech().is_none()
+                && state.active_alert_text().is_none()
+                && !state.has_volume_osd();
+            let mut right_edge = if collapsed_media_showing {
+                layout.collapsed_play_hit.left - 24.0
+            } else {
+                layout.pill.right - 10.0
+            };
             if state.privacy.cam_active {
                 let cam_dot = D2D1_ELLIPSE {
                     point: vec2(right_edge, dot_y),
@@ -846,7 +857,14 @@ impl DCompRenderer {
         }
         if state.media.has_track() {
             let mut media_rect = to_d2d_rect(layout.collapsed_media_rect);
-            media_rect.right = (media_rect.right - 18.0).max(media_rect.left + 20.0);
+            let priv_pad = if state.privacy.mic_active && state.privacy.cam_active {
+                44.0
+            } else if state.privacy.mic_active || state.privacy.cam_active {
+                34.0
+            } else {
+                24.0
+            };
+            media_rect.right = (layout.collapsed_play_hit.left - priv_pad).max(media_rect.left + 20.0);
             let (active_line, _) = state.active_lyrics();
             let (text, color) = match active_line {
                 Some(line) => (line, rgba(0.97, 0.99, 1.0, 0.96 * alpha)),
@@ -858,7 +876,7 @@ impl DCompRenderer {
             unsafe {
                 self.draw_text_utf8(text, &self.subtitle_format, &media_rect, color);
                 self.draw_equalizer(
-                    layout.pill.right - 22.0,
+                    layout.collapsed_play_hit.left - 13.0,
                     (layout.pill.top + layout.pill.bottom) * 0.5,
                     state.media.is_playing,
                     state.media_phase,
@@ -866,6 +884,13 @@ impl DCompRenderer {
                     ag,
                     ab,
                     alpha,
+                );
+                self.draw_play_pause_button(
+                    layout.collapsed_play_hit,
+                    12.0,
+                    state.media.is_playing,
+                    rgba(ar, ag, ab, 0.26 * alpha),
+                    rgba(0.97, 0.99, 1.0, 0.96 * alpha),
                 );
             }
         } else if state.focus.running {
@@ -1780,16 +1805,16 @@ impl DCompRenderer {
                     if g.piece_at(i).is_some() {
                         let ring = D2D1_ELLIPSE {
                             point: vec2(cx, cy),
-                            radiusX: 8.5,
-                            radiusY: 8.5,
+                            radiusX: 7.8,
+                            radiusY: 7.8,
                         };
                         self.brush.SetColor(&rgba(0.35, 0.96, 0.64, 0.85 * alpha));
-                        self.d2d_ctx.DrawEllipse(&ring, &self.brush, 1.5, None);
+                        self.d2d_ctx.DrawEllipse(&ring, &self.brush, 1.4, None);
                     } else {
                         let dot = D2D1_ELLIPSE {
                             point: vec2(cx, cy),
-                            radiusX: 3.1,
-                            radiusY: 3.1,
+                            radiusX: 2.8,
+                            radiusY: 2.8,
                         };
                         self.brush.SetColor(&rgba(0.35, 0.96, 0.64, 0.78 * alpha));
                         self.d2d_ctx.FillEllipse(&dot, &self.brush);
@@ -2198,14 +2223,14 @@ impl DCompRenderer {
                 );
                 let vitals_box = DipRect {
                     left: layout.home_text_rect.left,
-                    top: layout.body.top + 52.0,
+                    top: layout.body.top + 56.0,
                     right: layout.body.right,
-                    bottom: layout.body.top + 84.0,
+                    bottom: layout.body.top + 96.0,
                 };
                 self.fill_round_rect(vitals_box, 9.0, rgba(1.0, 1.0, 1.0, 0.05 * alpha));
                 let vrect = D2D_RECT_F {
                     left: vitals_box.left + 10.0,
-                    top: vitals_box.top + 9.0,
+                    top: vitals_box.top + 12.0,
                     right: vitals_box.right - 10.0,
                     bottom: vitals_box.bottom,
                 };
@@ -2216,89 +2241,28 @@ impl DCompRenderer {
                     rgba(0.84, 0.88, 0.95, 0.88 * alpha),
                 );
 
-                // Clean single 5-chip customization bar: Mode, Skin, Theme, Talk, SFX.
-                let mode_lbl = match state.store.collapsed_style {
-                    CollapsedStyle::Standard => "Std",
-                    CollapsedStyle::EyesOnly => "Eyes",
-                    CollapsedStyle::ThinBar => "Thin",
+                let (ai_streak, ai_mins, ai_pct) = state.ai_pace_summary();
+                let pace_line = format!(
+                    "AI Pace: {}m today ({}% quota)  •  {}d streak  •  Click Koko to chat",
+                    ai_mins, ai_pct, ai_streak
+                );
+                let pace_box = DipRect {
+                    left: layout.home_text_rect.left,
+                    top: layout.body.top + 104.0,
+                    right: layout.body.right,
+                    bottom: layout.body.top + 140.0,
                 };
-                self.draw_pill_button(
-                    layout.home_style_btn,
-                    mode_lbl,
-                    rgba(ar, ag, ab, 0.22 * alpha),
-                    rgba(0.95, 0.98, 1.0, alpha),
-                );
-                self.draw_pill_button(
-                    layout.home_skin_btn,
-                    state.active_skin_label(),
-                    rgba(1.0, 1.0, 1.0, 0.08 * alpha),
-                    rgba(0.94, 0.97, 1.0, alpha),
-                );
-                self.draw_pill_button(
-                    layout.home_theme_btn,
-                    state.active_theme_label(),
-                    rgba(1.0, 1.0, 1.0, 0.08 * alpha),
-                    rgba(0.94, 0.97, 1.0, alpha),
-                );
-                let talk_lbl = if state.store.koko_talk_enabled {
-                    "Talk:ON"
-                } else {
-                    "Talk:OFF"
-                };
-                self.draw_pill_button(
-                    layout.home_talk_btn,
-                    talk_lbl,
-                    if state.store.koko_talk_enabled {
-                        rgba(ar, ag, ab, 0.22 * alpha)
-                    } else {
-                        rgba(1.0, 1.0, 1.0, 0.07 * alpha)
+                self.fill_round_rect(pace_box, 9.0, rgba(ar, ag, ab, 0.09 * alpha));
+                self.draw_text_utf8(
+                    &pace_line,
+                    &self.small_format,
+                    &D2D_RECT_F {
+                        left: pace_box.left + 10.0,
+                        top: pace_box.top + 11.0,
+                        right: pace_box.right - 10.0,
+                        bottom: pace_box.bottom,
                     },
-                    rgba(0.94, 0.97, 1.0, alpha),
-                );
-                let sound_lbl = if state.store.sound_fx_enabled {
-                    "SFX:ON"
-                } else {
-                    "SFX:OFF"
-                };
-                self.draw_pill_button(
-                    layout.home_sound_btn,
-                    sound_lbl,
-                    if state.store.sound_fx_enabled {
-                        rgba(0.43, 0.91, 0.72, 0.22 * alpha)
-                    } else {
-                        rgba(1.0, 1.0, 1.0, 0.07 * alpha)
-                    },
-                    rgba(0.94, 0.97, 1.0, alpha),
-                );
-
-                // Quick shortcut buttons: Focus | Breathe | Feed | Play.
-                self.draw_pill_button(
-                    layout.home_focus_btn,
-                    if state.focus.running {
-                        "Focusing"
-                    } else {
-                        "Focus"
-                    },
-                    rgba(ar, ag, ab, 0.22 * alpha),
-                    rgba(0.96, 0.98, 1.0, alpha),
-                );
-                self.draw_pill_button(
-                    layout.home_breathe_btn,
-                    "Breathe",
-                    rgba(1.0, 1.0, 1.0, 0.08 * alpha),
-                    rgba(0.90, 0.94, 1.0, 0.92 * alpha),
-                );
-                self.draw_pill_button(
-                    layout.home_feed_btn,
-                    "Feed",
-                    rgba(0.99, 0.78, 0.36, 0.20 * alpha),
-                    rgba(0.98, 0.96, 0.90, alpha),
-                );
-                self.draw_pill_button(
-                    layout.home_game_btn,
-                    "Play",
-                    rgba(0.43, 0.91, 0.72, 0.20 * alpha),
-                    rgba(0.94, 0.99, 0.96, alpha),
+                    rgba(0.86, 0.91, 0.98, 0.88 * alpha),
                 );
             }
         }
@@ -2849,9 +2813,9 @@ impl DCompRenderer {
                 &self.small_format,
                 &D2D_RECT_F {
                     left: layout.sub_body.left,
-                    top: layout.sub_body.top + 79.0,
+                    top: layout.sub_body.top + 65.0,
                     right: layout.sub_body.left + 80.0,
-                    bottom: layout.sub_body.top + 100.0,
+                    bottom: layout.sub_body.top + 84.0,
                 },
                 rgba(0.84, 0.89, 0.96, 0.92 * alpha),
             );
@@ -2921,6 +2885,39 @@ impl DCompRenderer {
                 style_lbl,
                 rgba(1.0, 1.0, 1.0, 0.08 * alpha),
                 rgba(0.96, 0.98, 1.0, alpha),
+            );
+
+            self.draw_pill_button(
+                layout.set_focus_btn,
+                if state.focus.running {
+                    "Focusing"
+                } else {
+                    "Focus"
+                },
+                rgba(ar, ag, ab, 0.22 * alpha),
+                rgba(0.96, 0.98, 1.0, alpha),
+            );
+            self.draw_pill_button(
+                layout.set_breathe_btn,
+                if state.breathe.active {
+                    "Breathing"
+                } else {
+                    "Breathe"
+                },
+                rgba(1.0, 1.0, 1.0, 0.08 * alpha),
+                rgba(0.92, 0.96, 1.0, alpha),
+            );
+            self.draw_pill_button(
+                layout.set_feed_btn,
+                "Feed",
+                rgba(0.99, 0.78, 0.36, 0.20 * alpha),
+                rgba(0.98, 0.96, 0.90, alpha),
+            );
+            self.draw_pill_button(
+                layout.set_play_btn,
+                "Play",
+                rgba(0.43, 0.91, 0.72, 0.20 * alpha),
+                rgba(0.94, 0.99, 0.96, alpha),
             );
         }
     }
@@ -4875,48 +4872,13 @@ impl DCompRenderer {
                 &self.round_stroke,
             );
 
-            self.fill_round_rect(layout.play_pause_hit, 14.0, rgba(ar, ag, ab, 0.24 * alpha));
-            let mx = (layout.play_pause_hit.left + layout.play_pause_hit.right) * 0.5;
-            let my = (layout.play_pause_hit.top + layout.play_pause_hit.bottom) * 0.5;
-            self.brush.SetColor(&rgba(0.96, 0.98, 1.0, 0.96 * alpha));
-            if state.media.is_playing {
-                let _ = self.d2d_ctx.DrawLine(
-                    vec2(mx - 2.6, my - 4.2),
-                    vec2(mx - 2.6, my + 4.2),
-                    &self.brush,
-                    2.2,
-                    &self.round_stroke,
-                );
-                let _ = self.d2d_ctx.DrawLine(
-                    vec2(mx + 2.6, my - 4.2),
-                    vec2(mx + 2.6, my + 4.2),
-                    &self.brush,
-                    2.2,
-                    &self.round_stroke,
-                );
-            } else {
-                let _ = self.d2d_ctx.DrawLine(
-                    vec2(mx - 2.8, my - 4.4),
-                    vec2(mx - 2.8, my + 4.4),
-                    &self.brush,
-                    2.0,
-                    &self.round_stroke,
-                );
-                let _ = self.d2d_ctx.DrawLine(
-                    vec2(mx - 2.8, my - 4.4),
-                    vec2(mx + 4.2, my),
-                    &self.brush,
-                    2.0,
-                    &self.round_stroke,
-                );
-                let _ = self.d2d_ctx.DrawLine(
-                    vec2(mx + 4.2, my),
-                    vec2(mx - 2.8, my + 4.4),
-                    &self.brush,
-                    2.0,
-                    &self.round_stroke,
-                );
-            }
+            self.draw_play_pause_button(
+                layout.play_pause_hit,
+                14.0,
+                state.media.is_playing,
+                rgba(ar, ag, ab, 0.24 * alpha),
+                rgba(0.96, 0.98, 1.0, 0.96 * alpha),
+            );
 
             self.fill_round_rect(layout.next_hit, 12.0, rgba(1.0, 1.0, 1.0, 0.08 * alpha));
             let nx = (layout.next_hit.left + layout.next_hit.right) * 0.5;
@@ -4978,6 +4940,60 @@ impl DCompRenderer {
                     radiusY: 1.2,
                 };
                 self.d2d_ctx.FillRoundedRectangle(&bar, &self.brush);
+            }
+        }
+    }
+
+    unsafe fn draw_play_pause_button(
+        &self,
+        rect: DipRect,
+        radius: f32,
+        is_playing: bool,
+        bg: D2D1_COLOR_F,
+        fg: D2D1_COLOR_F,
+    ) {
+        unsafe {
+            self.fill_round_rect(rect, radius, bg);
+            let mx = (rect.left + rect.right) * 0.5;
+            let my = (rect.top + rect.bottom) * 0.5;
+            self.brush.SetColor(&fg);
+            if is_playing {
+                let _ = self.d2d_ctx.DrawLine(
+                    vec2(mx - 2.5, my - 4.0),
+                    vec2(mx - 2.5, my + 4.0),
+                    &self.brush,
+                    2.1,
+                    &self.round_stroke,
+                );
+                let _ = self.d2d_ctx.DrawLine(
+                    vec2(mx + 2.5, my - 4.0),
+                    vec2(mx + 2.5, my + 4.0),
+                    &self.brush,
+                    2.1,
+                    &self.round_stroke,
+                );
+            } else {
+                let _ = self.d2d_ctx.DrawLine(
+                    vec2(mx - 2.6, my - 4.2),
+                    vec2(mx - 2.6, my + 4.2),
+                    &self.brush,
+                    1.9,
+                    &self.round_stroke,
+                );
+                let _ = self.d2d_ctx.DrawLine(
+                    vec2(mx - 2.6, my - 4.2),
+                    vec2(mx + 4.0, my),
+                    &self.brush,
+                    1.9,
+                    &self.round_stroke,
+                );
+                let _ = self.d2d_ctx.DrawLine(
+                    vec2(mx + 4.0, my),
+                    vec2(mx - 2.6, my + 4.2),
+                    &self.brush,
+                    1.9,
+                    &self.round_stroke,
+                );
             }
         }
     }
@@ -5061,6 +5077,8 @@ fn create_d3d_device() -> Result<ID3D11Device> {
     let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
     let mut device = None;
 
+    // Use GPU hardware acceleration so animations and games run at crisp 60+ FPS;
+    // startup/idle trim_memory() releases unused driver init pages from Working Set.
     let hr = unsafe {
         D3D11CreateDevice(
             None,
@@ -5094,6 +5112,18 @@ fn create_d3d_device() -> Result<ID3D11Device> {
         )?;
     }
     device.ok_or_else(|| windows::core::Error::from_thread())
+}
+
+impl DCompRenderer {
+    /// Trims unused DXGI staging memory and prompts Windows to page out idle working-set pages.
+    pub fn trim_memory(&self) {
+        if let Ok(dxgi3) = self._d3d_device.cast::<IDXGIDevice3>() {
+            unsafe { dxgi3.Trim() };
+        }
+        unsafe {
+            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        }
+    }
 }
 
 pub fn canvas_physical_size(dpi: f32) -> (u32, u32) {
