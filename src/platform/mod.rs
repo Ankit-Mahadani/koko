@@ -348,11 +348,13 @@ impl WindowController {
             self.voice.stop_sfx();
         }
         if let Some(cue) = self.state.take_audio_cue() {
-            match cue {
-                AudioCue::HusSfx => self.voice.play_hus_sfx(),
-                AudioCue::OnboardingMusic => self.voice.play_onboarding_loop(),
-                AudioCue::Situational(sfx) => self.voice.play_situational(sfx),
-                AudioCue::Speak(text) => self.voice.speak(&text),
+            if !self.voice.is_busy() {
+                match cue {
+                    AudioCue::HusSfx => self.voice.play_hus_sfx(),
+                    AudioCue::OnboardingMusic => self.voice.play_onboarding_loop(),
+                    AudioCue::Situational(sfx) => self.voice.play_situational(sfx),
+                    AudioCue::Speak(text) => self.voice.speak(&text),
+                }
             }
         }
         let _ = self.renderer.render(&self.state, &layout);

@@ -601,11 +601,14 @@ impl AppState {
             .map(|(txt, _)| txt.as_str())
     }
 
-    /// Queues a low-volume situational SFX with tier cooldown (10m meme / 2.5m regular) and 5s cap.
+    /// Queues a low-volume situational SFX with tier cooldown and voice/audio conflict guards.
     pub fn trigger_situational_sfx(&mut self, sfx: SituationalSfx) -> bool {
         if !self.store.sound_fx_enabled
             || self.is_onboarding()
             || self.media.is_playing
+            || self.privacy.mic_active
+            || self.audio.peak >= 0.012
+            || self.sfx_stop_at.is_some()
             || self.pet.mood == Mood::Sleepy
             || self.pending_audio_cue.is_some()
         {
@@ -644,10 +647,16 @@ impl AppState {
         let msg = text.into();
         if self.store.sound_fx_enabled {
             let lower = msg.to_ascii_lowercase();
-            if lower.contains("hus") {
+            let external_voice_ongoing =
+                self.media.is_playing || self.privacy.mic_active || self.audio.peak >= 0.012;
+            if lower.contains("hus") && !self.privacy.mic_active {
                 self.pending_audio_cue = Some(AudioCue::HusSfx);
                 self.sfx_stop_at = Some(Instant::now() + MAX_AUDIO_DURATION);
-            } else if self.store.voice_tts_enabled && self.pending_audio_cue.is_none() {
+            } else if self.store.voice_tts_enabled
+                && self.pending_audio_cue.is_none()
+                && self.sfx_stop_at.is_none()
+                && !external_voice_ongoing
+            {
                 self.pending_audio_cue = Some(AudioCue::Speak(msg.clone()));
             }
         }
@@ -2763,6 +2772,9 @@ mod tests {
         state.store.user_name = Some("Ankit".to_string());
         state.store.sound_fx_enabled = true;
         state.media.is_playing = false;
+        state.privacy.mic_active = false;
+        state.audio.peak = 0.0;
+        state.sfx_stop_at = None;
         state.pet.mood = Mood::Calm;
         let _ = state.take_audio_cue();
         assert!(state.trigger_situational_sfx(SituationalSfx::Boom));

@@ -368,3 +368,26 @@ pub fn list_output_devices() -> Vec<AudioOutputDevice> {
         out
     }
 }
+
+/// Returns true when the default Windows speaker endpoint is actively playing audio/voice.
+pub fn is_system_audio_active(threshold: f32) -> bool {
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _guard = ScopedCom(hr.is_ok() && hr != RPC_E_CHANGED_MODE);
+        let Ok(enumerator): windows::core::Result<IMMDeviceEnumerator> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return false;
+        };
+        let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) else {
+            return false;
+        };
+        let Ok(meter) = device.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None) else {
+            return false;
+        };
+        meter
+            .GetPeakValue()
+            .map(|peak| peak > threshold)
+            .unwrap_or(false)
+    }
+}
