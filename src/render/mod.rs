@@ -37,17 +37,19 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows_numerics::{Matrix3x2, Vector2};
 
-use crate::app::{days_in_month, first_weekday_mon0, month_name, AppState, InputTarget};
+use crate::app::{days_in_month, first_weekday_mon0, month_name, AppState, InputTarget, ReactionPhase};
 use crate::pet::Mood;
+use crate::providers::hud::HudKind;
 use crate::providers::lyrics::{LyricsData, LyricsState};
 use crate::providers::metrics::MetricKind;
 use crate::providers::screentime::format_duration_short;
-use crate::providers::updater::{local_tag_display, UpdateState};
+use crate::providers::updater::{local_build_rev, local_tag_display, UpdateState, LOCAL_VERSION};
 use crate::providers::weather::WeatherState;
 use crate::settings::{CollapsedStyle, PetSkin, ThemePreset};
 use crate::ui::{
-    AiSubView, DipRect, DockSubView, FocusSubView, IslandLayout, IslandTab, ScreenTimeRange,
-    SystemSubView, CAL_QUICK_NOTES, CANVAS_HEIGHT_DIP, CANVAS_WIDTH_DIP, TODO_PRESETS,
+    AiSubView, DipRect, DockSubView, FocusSubView, GamesSubView, IslandLayout, IslandTab,
+    ScreenTimeRange, SystemSubView, CAL_QUICK_NOTES, CANVAS_HEIGHT_DIP, CANVAS_WIDTH_DIP,
+    TODO_PRESETS,
 };
 
 /// Damped spring for smooth UI dimension and opacity transitions.
@@ -421,10 +423,11 @@ impl DCompRenderer {
                         self.draw_collapsed_strip(state, layout, ar, ag, ab, collapsed_alpha);
                     }
 
-                    // Draw pet eyes in collapsed mode, or inside Home / Focus-Timer expanded tabs.
+                    // Draw pet eyes in collapsed mode, or inside Home / Focus-Timer / Games tabs.
                     let show_pet = layout.expand_t < 0.35
                         || state.is_update_required()
                         || state.active_tab == IslandTab::Home
+                        || state.active_tab == IslandTab::Games
                         || (state.active_tab == IslandTab::Focus
                             && state.focus_sub_view == FocusSubView::Timer);
                     if show_pet {
@@ -496,6 +499,23 @@ impl DCompRenderer {
                                     self.draw_calendar_tab(state, layout, ar, ag, ab, ui_alpha)
                                 }
                             }
+                        }
+                        IslandTab::Games => {
+                            let labels = [
+                                GamesSubView::StarCatch.label(),
+                                GamesSubView::TicTacToe.label(),
+                                GamesSubView::Reaction.label(),
+                            ];
+                            self.draw_sub_tabs(
+                                layout,
+                                &labels,
+                                state.games_sub_view as usize,
+                                ar,
+                                ag,
+                                ab,
+                                ui_alpha,
+                            );
+                            self.draw_games_tab(state, layout, ar, ag, ab, ui_alpha);
                         }
                         IslandTab::Ai => self.draw_ai_tab(state, layout, ar, ag, ab, ui_alpha),
                         IslandTab::Dock => {
@@ -573,6 +593,104 @@ impl DCompRenderer {
             }
         }
 
+        if let Some(ev) = state.active_hud_event() {
+            let area = layout.collapsed_media_rect;
+            let (badge_col, badge_txt) = match ev.kind {
+                HudKind::Wifi => (
+                    if ev.active {
+                        rgba(0.26, 0.86, 0.62, alpha)
+                    } else {
+                        rgba(0.99, 0.48, 0.42, alpha)
+                    },
+                    "WiFi",
+                ),
+                HudKind::Bluetooth => (
+                    if ev.active {
+                        rgba(0.36, 0.72, 0.99, alpha)
+                    } else {
+                        rgba(0.62, 0.66, 0.74, alpha)
+                    },
+                    "BT",
+                ),
+                HudKind::Volume => (rgba(ar, ag, ab, alpha), "Vol"),
+                HudKind::Brightness => (rgba(1.0, 0.84, 0.34, alpha), "BRI"),
+                HudKind::Power => (
+                    if ev.active {
+                        rgba(0.35, 0.90, 0.56, alpha)
+                    } else {
+                        rgba(0.99, 0.76, 0.36, alpha)
+                    },
+                    "PWR",
+                ),
+                HudKind::CapsLock => (
+                    if ev.active {
+                        rgba(0.98, 0.80, 0.38, alpha)
+                    } else {
+                        rgba(0.65, 0.70, 0.78, alpha)
+                    },
+                    "CAPS",
+                ),
+            };
+            let badge_r = DipRect {
+                left: area.left,
+                top: area.top + 1.0,
+                right: area.left + 36.0,
+                bottom: area.bottom - 1.0,
+            };
+            self.draw_pill_button(
+                badge_r,
+                badge_txt,
+                rgba(badge_col.r, badge_col.g, badge_col.b, 0.24 * alpha),
+                badge_col,
+            );
+            if matches!(ev.kind, HudKind::Volume | HudKind::Brightness) {
+                let pct = ev.level_pct.unwrap_or(0);
+                let label_r = D2D_RECT_F {
+                    left: badge_r.right + 8.0,
+                    top: area.top + 1.0,
+                    right: badge_r.right + 78.0,
+                    bottom: area.bottom,
+                };
+                let bar_x0 = badge_r.right + 82.0;
+                let bar_x1 = (area.right - 14.0).max(bar_x0 + 24.0);
+                let bar_y = (area.top + area.bottom) * 0.5;
+                let bar_bg = DipRect {
+                    left: bar_x0,
+                    top: bar_y - 3.0,
+                    right: bar_x1,
+                    bottom: bar_y + 3.0,
+                };
+                unsafe {
+                    self.draw_text_utf8(&ev.title, &self.subtitle_format, &label_r, badge_col);
+                    self.fill_round_rect(bar_bg, 3.0, rgba(1.0, 1.0, 1.0, 0.14 * alpha));
+                    if pct > 0 {
+                        let bar_fg = DipRect {
+                            left: bar_x0,
+                            top: bar_y - 3.0,
+                            right: bar_x0 + (bar_x1 - bar_x0) * (pct as f32 / 100.0),
+                            bottom: bar_y + 3.0,
+                        };
+                        self.fill_round_rect(bar_fg, 3.0, badge_col);
+                    }
+                }
+            } else {
+                let txt_r = D2D_RECT_F {
+                    left: badge_r.right + 10.0,
+                    top: area.top + 1.0,
+                    right: area.right - 12.0,
+                    bottom: area.bottom,
+                };
+                unsafe {
+                    self.draw_text_utf8(
+                        &ev.title,
+                        &self.subtitle_format,
+                        &txt_r,
+                        rgba(0.96, 0.98, 1.0, 0.98 * alpha),
+                    );
+                }
+            }
+            return;
+        }
         if let Some((toast, _)) = state.active_notif_toast.as_ref().filter(|_| state.has_active_notif_toast()) {
             let banner = format!("{}: {}", toast.app_name, toast.title);
             let rect = to_d2d_rect(layout.collapsed_media_rect);
@@ -958,6 +1076,259 @@ impl DCompRenderer {
         }
     }
 
+    unsafe fn draw_star_catch_arena(
+        &self,
+        state: &AppState,
+        arena: DipRect,
+        ar: f32,
+        ag: f32,
+        ab: f32,
+        alpha: f32,
+    ) {
+        self.fill_round_rect(arena, 10.0, rgba(1.0, 1.0, 1.0, 0.05 * alpha));
+        self.stroke_round_rect(arena, 10.0, rgba(ar, ag, ab, 0.32 * alpha), 1.0);
+        let aw = arena.right - arena.left;
+        let ah = arena.bottom - arena.top;
+
+        let sx = arena.left + 12.0 + (aw - 24.0) * state.mini_game.star_x;
+        let sy = arena.top + 8.0 + (ah - 22.0) * state.mini_game.star_y.clamp(0.0, 1.0);
+        let star_col = if state.mini_game.is_golden {
+            rgba(1.0, 0.84, 0.25, alpha)
+        } else {
+            rgba(ar, ag, ab, alpha)
+        };
+        unsafe {
+            self.brush.SetColor(&star_col);
+            let star = D2D1_ELLIPSE {
+                point: vec2(sx, sy),
+                radiusX: if state.mini_game.is_golden { 6.5 } else { 5.0 },
+                radiusY: if state.mini_game.is_golden { 6.5 } else { 5.0 },
+            };
+            self.d2d_ctx.FillEllipse(&star, &self.brush);
+        }
+
+        let px = arena.left + aw * state.mini_game.paddle_x;
+        let paddle = DipRect {
+            left: (px - 22.0).max(arena.left + 4.0),
+            top: arena.bottom - 12.0,
+            right: (px + 22.0).min(arena.right - 4.0),
+            bottom: arena.bottom - 5.0,
+        };
+        self.fill_round_rect(paddle, 3.5, rgba(0.96, 0.98, 1.0, 0.95 * alpha));
+    }
+
+    unsafe fn draw_games_tab(
+        &self,
+        state: &AppState,
+        layout: &IslandLayout,
+        ar: f32,
+        ag: f32,
+        ab: f32,
+        alpha: f32,
+    ) {
+        match state.games_sub_view {
+            GamesSubView::StarCatch => {
+                let hdr = if state.mini_game.active {
+                    format!(
+                        "Star Catcher  \u{2022}  Score {}  (Best {})  \u{2022}  {}s",
+                        state.mini_game.score,
+                        state.store.game_best,
+                        state.mini_game.remaining_s.ceil() as u32
+                    )
+                } else {
+                    format!(
+                        "Star Catcher  \u{2022}  Best: {}  \u{2022}  Energy {}%",
+                        state.store.game_best, state.store.pet_energy
+                    )
+                };
+                unsafe {
+                    self.draw_text_utf8(
+                        &hdr,
+                        &self.subtitle_format,
+                        &D2D_RECT_F {
+                            left: layout.games_arena.left,
+                            top: layout.sub_body.top,
+                            right: layout.games_arena.right,
+                            bottom: layout.sub_body.top + 20.0,
+                        },
+                        rgba(0.96, 0.98, 1.0, 0.96 * alpha),
+                    );
+                }
+                self.draw_star_catch_arena(state, layout.games_arena, ar, ag, ab, alpha);
+                if !state.mini_game.active {
+                    unsafe {
+                        self.draw_text_utf8(
+                            "Move mouse over the arena to catch stars!",
+                            &self.small_format,
+                            &D2D_RECT_F {
+                                left: layout.games_arena.left + 12.0,
+                                top: layout.games_arena.top + 36.0,
+                                right: layout.games_arena.right - 12.0,
+                                bottom: layout.games_arena.bottom - 18.0,
+                            },
+                            rgba(0.75, 0.82, 0.92, 0.80 * alpha),
+                        );
+                    }
+                }
+                self.draw_pill_button(
+                    layout.games_feed_btn,
+                    "Feed (+Energy)",
+                    rgba(0.99, 0.78, 0.36, 0.22 * alpha),
+                    rgba(0.98, 0.99, 1.0, alpha),
+                );
+                self.draw_pill_button(
+                    layout.games_start_btn,
+                    if state.mini_game.active {
+                        "Stop Game"
+                    } else {
+                        "Start Star Catcher"
+                    },
+                    rgba(ar, ag, ab, 0.30 * alpha),
+                    rgba(0.98, 0.99, 1.0, alpha),
+                );
+            }
+            GamesSubView::TicTacToe => {
+                for (i, cell_rect) in layout.ttt_cells.iter().enumerate() {
+                    let (mark, bg, fg) = match state.ttt_game.board[i] {
+                        Some(true) => (
+                            "X",
+                            rgba(0.32, 0.78, 0.98, 0.22 * alpha),
+                            rgba(0.45, 0.88, 1.0, alpha),
+                        ),
+                        Some(false) => (
+                            "O",
+                            rgba(0.99, 0.54, 0.42, 0.22 * alpha),
+                            rgba(1.0, 0.68, 0.56, alpha),
+                        ),
+                        None => (
+                            "",
+                            rgba(1.0, 1.0, 1.0, 0.08 * alpha),
+                            rgba(0.90, 0.94, 1.0, alpha),
+                        ),
+                    };
+                    self.draw_pill_button(*cell_rect, mark, bg, fg);
+                }
+
+                let info_left = layout.ttt_reset_btn.left;
+                let info_right = layout.ttt_reset_btn.right;
+                let status = if state.ttt_game.koko_think_at.is_some() {
+                    "Koko thinking..."
+                } else {
+                    match state.ttt_game.outcome {
+                        None => "Your Turn (X)",
+                        Some(Some(true)) => "You Win!! W",
+                        Some(Some(false)) => "Koko Wins! gg",
+                        Some(None) => "Draw! Run it back",
+                    }
+                };
+                let score_text = format!(
+                    "You {}  \u{2022}  Draw {}  \u{2022}  Koko {}",
+                    state.ttt_game.your_wins, state.ttt_game.draws, state.ttt_game.koko_wins
+                );
+                unsafe {
+                    self.draw_text_utf8(
+                        "Tic-Tac-Toe vs Koko",
+                        &self.subtitle_format,
+                        &D2D_RECT_F {
+                            left: info_left,
+                            top: layout.sub_body.top + 12.0,
+                            right: info_right,
+                            bottom: layout.sub_body.top + 32.0,
+                        },
+                        rgba(0.96, 0.98, 1.0, 0.96 * alpha),
+                    );
+                    self.draw_text_utf8(
+                        status,
+                        &self.subtitle_format,
+                        &D2D_RECT_F {
+                            left: info_left,
+                            top: layout.sub_body.top + 38.0,
+                            right: info_right,
+                            bottom: layout.sub_body.top + 60.0,
+                        },
+                        rgba(ar, ag, ab, 0.96 * alpha),
+                    );
+                    self.draw_text_utf8(
+                        &score_text,
+                        &self.small_format,
+                        &D2D_RECT_F {
+                            left: info_left,
+                            top: layout.sub_body.top + 66.0,
+                            right: info_right,
+                            bottom: layout.sub_body.top + 88.0,
+                        },
+                        rgba(0.80, 0.85, 0.94, 0.90 * alpha),
+                    );
+                }
+                self.draw_pill_button(
+                    layout.ttt_reset_btn,
+                    "New Round",
+                    rgba(1.0, 1.0, 1.0, 0.14 * alpha),
+                    rgba(0.98, 0.99, 1.0, alpha),
+                );
+            }
+            GamesSubView::Reaction => {
+                let best_txt = state
+                    .reaction_game
+                    .best_ms
+                    .map(|b| format!("Best: {b} ms"))
+                    .unwrap_or_else(|| "Best: --".to_string());
+                unsafe {
+                    self.draw_text_utf8(
+                        &format!("Reflex Duel vs Koko  \u{2022}  {best_txt}"),
+                        &self.subtitle_format,
+                        &D2D_RECT_F {
+                            left: layout.react_pad.left,
+                            top: layout.sub_body.top,
+                            right: layout.react_pad.right,
+                            bottom: layout.sub_body.top + 20.0,
+                        },
+                        rgba(0.96, 0.98, 1.0, 0.96 * alpha),
+                    );
+                }
+                let (label, bg, fg) = match state.reaction_game.phase {
+                    ReactionPhase::Idle => (
+                        "Click Here to Start Reflex Duel".to_string(),
+                        rgba(ar, ag, ab, 0.22 * alpha),
+                        rgba(0.98, 0.99, 1.0, alpha),
+                    ),
+                    ReactionPhase::Waiting(_) => (
+                        "Hold steady... wait for GREEN!".to_string(),
+                        rgba(0.99, 0.72, 0.24, 0.24 * alpha),
+                        rgba(1.0, 0.88, 0.56, alpha),
+                    ),
+                    ReactionPhase::Go(_) => (
+                        "CLICK NOW!!".to_string(),
+                        rgba(0.20, 0.84, 0.52, 0.52 * alpha),
+                        rgba(0.98, 1.0, 0.98, alpha),
+                    ),
+                    ReactionPhase::TooSoon => (
+                        "Too early! Click to retry".to_string(),
+                        rgba(0.98, 0.36, 0.36, 0.28 * alpha),
+                        rgba(1.0, 0.78, 0.78, alpha),
+                    ),
+                    ReactionPhase::Result {
+                        your_ms,
+                        koko_ms,
+                        won,
+                    } => (
+                        format!(
+                            "{your_ms} ms vs Koko {koko_ms} ms  \u{2022}  {}  (Click to replay)",
+                            if won { "YOU WIN!" } else { "Koko Wins" }
+                        ),
+                        if won {
+                            rgba(0.24, 0.78, 0.54, 0.30 * alpha)
+                        } else {
+                            rgba(1.0, 1.0, 1.0, 0.14 * alpha)
+                        },
+                        rgba(0.98, 0.99, 1.0, alpha),
+                    ),
+                };
+                self.draw_pill_button(layout.react_pad, &label, bg, fg);
+            }
+        }
+    }
+
     unsafe fn draw_update_gate(&self, state: &AppState, layout: &IslandLayout, alpha: f32) {
         let local_tag = local_tag_display();
         let (remote_tag, status_line, primary_label, busy) = match &state.update {
@@ -1173,37 +1544,7 @@ impl DCompRenderer {
                     &title_rect,
                     rgba(ar, ag, ab, 0.98 * alpha),
                 );
-                let arena = layout.game_arena;
-                self.fill_round_rect(arena, 10.0, rgba(1.0, 1.0, 1.0, 0.05 * alpha));
-                self.stroke_round_rect(arena, 10.0, rgba(ar, ag, ab, 0.32 * alpha), 1.0);
-                let aw = arena.right - arena.left;
-                let ah = arena.bottom - arena.top;
-
-                // Falling star target.
-                let sx = arena.left + 12.0 + (aw - 24.0) * state.mini_game.star_x;
-                let sy = arena.top + 8.0 + (ah - 22.0) * state.mini_game.star_y.clamp(0.0, 1.0);
-                let star_col = if state.mini_game.is_golden {
-                    rgba(1.0, 0.84, 0.25, alpha)
-                } else {
-                    rgba(ar, ag, ab, alpha)
-                };
-                self.brush.SetColor(&star_col);
-                let star = D2D1_ELLIPSE {
-                    point: vec2(sx, sy),
-                    radiusX: if state.mini_game.is_golden { 6.5 } else { 5.0 },
-                    radiusY: if state.mini_game.is_golden { 6.5 } else { 5.0 },
-                };
-                self.d2d_ctx.FillEllipse(&star, &self.brush);
-
-                // Mouse-steered catcher paddle.
-                let px = arena.left + aw * state.mini_game.paddle_x;
-                let paddle = DipRect {
-                    left: (px - 22.0).max(arena.left + 4.0),
-                    top: arena.bottom - 12.0,
-                    right: (px + 22.0).min(arena.right - 4.0),
-                    bottom: arena.bottom - 5.0,
-                };
-                self.fill_round_rect(paddle, 3.5, rgba(0.96, 0.98, 1.0, 0.95 * alpha));
+                self.draw_star_catch_arena(state, layout.game_arena, ar, ag, ab, alpha);
 
                 self.draw_pill_button(
                     layout.home_feed_btn,
@@ -3152,7 +3493,7 @@ impl DCompRenderer {
                 &D2D_RECT_F {
                     left: git_card.left + 10.0,
                     top: git_card.top + 6.0,
-                    right: git_card.right - 10.0,
+                    right: layout.dev_update_btn.left - 8.0,
                     bottom: git_card.top + 24.0,
                 },
                 rgba(0.97, 0.99, 1.0, alpha),
@@ -3163,7 +3504,7 @@ impl DCompRenderer {
                 &D2D_RECT_F {
                     left: git_card.left + 10.0,
                     top: git_card.top + 24.0,
-                    right: git_card.right - 10.0,
+                    right: layout.dev_update_btn.left - 8.0,
                     bottom: git_card.bottom,
                 },
                 if state.dev.active_build.is_some() {
@@ -3171,6 +3512,17 @@ impl DCompRenderer {
                 } else {
                     rgba(ar, ag, ab, 0.90 * alpha)
                 },
+            );
+            let update_btn_lbl = if matches!(state.update, UpdateState::Checking) {
+                "Checking...".to_string()
+            } else {
+                format!("Update v{LOCAL_VERSION}.{}", local_build_rev())
+            };
+            self.draw_pill_button(
+                layout.dev_update_btn,
+                &update_btn_lbl,
+                rgba(ar, ag, ab, 0.20 * alpha),
+                rgba(0.95, 0.98, 1.0, alpha),
             );
 
             // Localhost Dev Server Radar.

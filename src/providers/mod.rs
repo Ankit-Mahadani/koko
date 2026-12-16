@@ -3,6 +3,7 @@
 pub mod audio;
 pub mod clipboard;
 pub mod dev;
+pub mod hud;
 pub mod lyrics;
 pub mod metrics;
 pub mod net;

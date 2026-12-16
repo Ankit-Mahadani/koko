@@ -1,14 +1,18 @@
-//! Natural WinRT OneCore TTS (`SpeechSynthesizer` with SAPI fallback) + 16-bit PCM SFX playback.
+//! Cute non-robotic voice TTS (natural streaming MP3 + warm OneCore fallback) & 16-bit SFX playback.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows::core::{HSTRING, PCWSTR};
+use windows::Foundation::TypedEventHandler;
+use windows::Media::Core::MediaSource;
+use windows::Media::Playback::{MediaPlaybackState, MediaPlayer, MediaPlayerAudioCategory};
 use windows::Media::SpeechSynthesis::SpeechSynthesizer;
-use windows::Storage::Streams::DataReader;
+use windows::Storage::Streams::{DataReader, DataWriter, InMemoryRandomAccessStream};
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::Media::Audio::{
     PlaySoundW, SND_ASYNC, SND_FLAGS, SND_MEMORY, SND_NODEFAULT, SND_SYNC,
@@ -20,6 +24,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 
 use super::audio::is_system_audio_active;
+use super::net::{url_encode, winhttp_download_https};
 
 static HUS_WAV: &[u8] = include_bytes!("../../assets/hus.wav");
 static ONBOARDING_WAV: &[u8] = include_bytes!("../../assets/onboarding.wav");
@@ -33,7 +38,9 @@ static SFX_ERROR_WAV: &[u8] = include_bytes!("../../assets/sfx_error.wav");
 static SFX_MYSTERY_WAV: &[u8] = include_bytes!("../../assets/sfx_mystery.wav");
 static SFX_FAAAH_WAV: &[u8] = include_bytes!("../../assets/sfx_faaah.wav");
 
-const SYSTEM_AUDIO_SPEECH_THRESHOLD: f32 = 0.012;
+const SYSTEM_AUDIO_SPEECH_THRESHOLD: f32 = 0.032;
+const MAX_TTS_MP3_BYTES: usize = 256 * 1024;
+const MAX_VOICE_CACHE: usize = 32;
 
 /// Situational sound effects (`<= 4.6s`, 16-bit low volume):
 /// - Rare meme clips (10-min cooldown): `SadAwe`, `Boom`, `Win`, `Hype`, `Overload`
@@ -116,7 +123,9 @@ impl VoiceSpeaker {
     }
 
     fn play_wav_bytes(&self, wav: &[u8], secs: u64) {
-        if self.is_speaking.load(Ordering::Acquire) || is_system_audio_active(SYSTEM_AUDIO_SPEECH_THRESHOLD) {
+        if self.is_speaking.load(Ordering::Acquire)
+            || is_system_audio_active(SYSTEM_AUDIO_SPEECH_THRESHOLD)
+        {
             return;
         }
         self.mark_sfx_busy(secs);
@@ -172,7 +181,7 @@ impl VoiceSpeaker {
         }
     }
 
-    /// Speaks a short phrase naturally via OneCore voice if neither Koko nor external audio is active.
+    /// Speaks a short phrase naturally unless Koko or external audio/voice is ongoing.
     pub fn speak(&self, text: &str) {
         if self.is_busy() {
             return;
@@ -235,6 +244,7 @@ fn run_voice_worker(
     let com_hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
     let _com_guard = ComGuard(com_hr.is_ok() && com_hr != RPC_E_CHANGED_MODE);
 
+    let player_bundle = init_media_player();
     let (synth, voice_lang) = init_winrt_synthesizer();
     let sapi_fallback: Option<ISpVoice> = if synth.is_none() {
         unsafe { CoCreateInstance(&SpVoice, None, CLSCTX_ALL).ok() }
@@ -245,11 +255,12 @@ fn run_voice_worker(
         let _ = unsafe { sp.SetVolume(55) };
     }
 
+    let mut mp3_cache: HashMap<String, Vec<u8>> = HashMap::new();
+
     while let Ok(cmd) = rx.recv() {
         match cmd {
             VoiceCmd::Shutdown => break,
             VoiceCmd::Speak(text) => {
-                // Skip if another voice/audio is ongoing or Koko SFX is currently playing.
                 if is_speaking.load(Ordering::Acquire)
                     || sfx_is_active(&sfx_busy_until)
                     || is_system_audio_active(SYSTEM_AUDIO_SPEECH_THRESHOLD)
@@ -258,29 +269,178 @@ fn run_voice_worker(
                 }
 
                 is_speaking.store(true, Ordering::Release);
-                if let Some(ref s) = synth {
-                    if let Some(wav_bytes) = synthesize_wav(s, &voice_lang, &text) {
-                        // Re-check right after synthesis (~30ms) so we never interrupt newly started audio.
+                let mut played_neural = false;
+
+                if let Some((ref player, ref done_signal)) = player_bundle {
+                    if let Some(mp3) = fetch_cute_voice_mp3(&text, &mut mp3_cache) {
                         if !sfx_is_active(&sfx_busy_until)
                             && !is_system_audio_active(SYSTEM_AUDIO_SPEECH_THRESHOLD)
                         {
-                            unsafe {
-                                let _ = PlaySoundW(
-                                    PCWSTR(wav_bytes.as_ptr() as *const u16),
-                                    None,
-                                    SND_MEMORY | SND_SYNC | SND_NODEFAULT,
-                                );
-                            }
+                            played_neural = play_mp3_blocking(player, done_signal, &mp3);
+                        } else {
+                            // External voice started during fetch; abort silently.
+                            is_speaking.store(false, Ordering::Release);
+                            continue;
                         }
                     }
-                } else if let Some(ref sp) = sapi_fallback {
-                    let wide = HSTRING::from(text);
-                    let _ = unsafe { sp.Speak(&wide, 0, None) };
                 }
+
+                if !played_neural {
+                    if let Some(ref s) = synth {
+                        if let Some(wav_bytes) = synthesize_wav(s, &voice_lang, &text) {
+                            if !sfx_is_active(&sfx_busy_until)
+                                && !is_system_audio_active(SYSTEM_AUDIO_SPEECH_THRESHOLD)
+                            {
+                                unsafe {
+                                    let _ = PlaySoundW(
+                                        PCWSTR(wav_bytes.as_ptr() as *const u16),
+                                        None,
+                                        SND_MEMORY | SND_SYNC | SND_NODEFAULT,
+                                    );
+                                }
+                            }
+                        }
+                    } else if let Some(ref sp) = sapi_fallback {
+                        let wide = HSTRING::from(text);
+                        let _ = unsafe { sp.Speak(&wide, 0, None) };
+                    }
+                }
+
                 is_speaking.store(false, Ordering::Release);
             }
         }
     }
+}
+
+fn init_media_player() -> Option<(MediaPlayer, Arc<(Mutex<bool>, Condvar)>)> {
+    let player = MediaPlayer::new().ok()?;
+    if let Ok(cm) = player.CommandManager() {
+        // Never leak Koko's own spoken lines into Windows SMTC "Now Playing".
+        let _ = cm.SetIsEnabled(false);
+    }
+    let _ = player.SetAudioCategory(MediaPlayerAudioCategory::Media);
+    let _ = player.SetVolume(0.52);
+
+    let done_signal = Arc::new((Mutex::new(false), Condvar::new()));
+    let sig_end = Arc::clone(&done_signal);
+    let _ = player.MediaEnded(&TypedEventHandler::new(move |_, _| {
+        let (lock, cvar) = &*sig_end;
+        if let Ok(mut done) = lock.lock() {
+            *done = true;
+            cvar.notify_all();
+        }
+        Ok(())
+    }));
+
+    let sig_fail = Arc::clone(&done_signal);
+    let _ = player.MediaFailed(&TypedEventHandler::new(move |_, _| {
+        let (lock, cvar) = &*sig_fail;
+        if let Ok(mut done) = lock.lock() {
+            *done = true;
+            cvar.notify_all();
+        }
+        Ok(())
+    }));
+
+    Some((player, done_signal))
+}
+
+fn fetch_cute_voice_mp3(text: &str, cache: &mut HashMap<String, Vec<u8>>) -> Option<Vec<u8>> {
+    if let Some(cached) = cache.get(text) {
+        return Some(cached.clone());
+    }
+    let url = format!(
+        "https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=en-GB&q={}",
+        url_encode(text)
+    );
+    let (status, bytes) = winhttp_download_https(&url, MAX_TTS_MP3_BYTES, |_| {})?;
+    if status != 200 || bytes.len() < 512 {
+        return None;
+    }
+    if cache.len() >= MAX_VOICE_CACHE {
+        if let Some(first_key) = cache.keys().next().cloned() {
+            cache.remove(&first_key);
+        }
+    }
+    cache.insert(text.to_string(), bytes.clone());
+    Some(bytes)
+}
+
+fn play_mp3_blocking(
+    player: &MediaPlayer,
+    done_signal: &Arc<(Mutex<bool>, Condvar)>,
+    mp3: &[u8],
+) -> bool {
+    let Ok(stream) = InMemoryRandomAccessStream::new() else {
+        return false;
+    };
+    let Ok(out_stream) = stream.GetOutputStreamAt(0) else {
+        return false;
+    };
+    let Ok(writer) = DataWriter::CreateDataWriter(&out_stream) else {
+        return false;
+    };
+    if writer.WriteBytes(mp3).is_err() {
+        return false;
+    }
+    if writer.StoreAsync().ok().and_then(|op| op.join().ok()).is_none() {
+        return false;
+    }
+    let _ = stream.Seek(0);
+    let Ok(source) = MediaSource::CreateFromStream(&stream, &HSTRING::from("audio/mpeg")) else {
+        return false;
+    };
+
+    let (lock, cvar) = &**done_signal;
+    if let Ok(mut done) = lock.lock() {
+        *done = false;
+    }
+    if player.SetSource(&source).is_err() {
+        return false;
+    }
+    if player.Play().is_err() {
+        return false;
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut finished_cleanly = false;
+    if let Ok(mut done) = lock.lock() {
+        while !*done {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let wait_for = deadline.saturating_duration_since(now);
+            let res = cvar.wait_timeout(done, wait_for);
+            match res {
+                Ok((guard, timeout)) => {
+                    done = guard;
+                    if *done {
+                        finished_cleanly = true;
+                        break;
+                    }
+                    if timeout.timed_out() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    if finished_cleanly {
+        // Let the USB DAC / output buffer finish trailing consonants cleanly.
+        thread::sleep(Duration::from_millis(55));
+    }
+
+    if let Ok(session) = player.PlaybackSession() {
+        if session
+            .PlaybackState()
+            .is_ok_and(|s| s == MediaPlaybackState::Playing)
+        {
+            let _ = player.Pause();
+        }
+    }
+    true
 }
 
 fn init_winrt_synthesizer() -> (Option<SpeechSynthesizer>, String) {
@@ -291,7 +451,8 @@ fn init_winrt_synthesizer() -> (Option<SpeechSynthesizer>, String) {
 
     if let Ok(voices) = SpeechSynthesizer::AllVoices() {
         let count = voices.Size().unwrap_or(0);
-        let candidates = ["Heera", "Zira", "Mark", "Hazel", "Susan", "Ravi"];
+        // Prefer smoother Zira/Hazel/Susan voices over robotic legacy voices for offline fallback.
+        let candidates = ["Zira", "Hazel", "Susan", "Mark", "Ravi", "Heera"];
         'pick: for target in candidates {
             for idx in 0..count {
                 if let Ok(v) = voices.GetAt(idx) {
@@ -313,9 +474,9 @@ fn init_winrt_synthesizer() -> (Option<SpeechSynthesizer>, String) {
     }
 
     if let Ok(opts) = synth.Options() {
-        let _ = opts.SetAudioVolume(0.58);
-        let _ = opts.SetSpeakingRate(1.04);
-        let _ = opts.SetAudioPitch(1.04);
+        let _ = opts.SetAudioVolume(0.55);
+        let _ = opts.SetSpeakingRate(1.02);
+        let _ = opts.SetAudioPitch(1.0);
     }
 
     (Some(synth), lang)
@@ -348,7 +509,7 @@ fn synthesize_wav(synth: &SpeechSynthesizer, lang: &str, text: &str) -> Option<V
     Some(buf)
 }
 
-/// Builds light SSML with gentle rate/pitch prosody so OneCore voices sound expressive rather than flat.
+/// Builds clean SSML without pitch distortion so offline fallback stays smooth and natural.
 pub fn build_ssml(text: &str, lang: &str) -> String {
     let mut escaped = String::with_capacity(text.len() + 16);
     for ch in text.chars() {
@@ -362,11 +523,11 @@ pub fn build_ssml(text: &str, lang: &str) -> String {
         }
     }
     format!(
-        "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='{lang}'><prosody rate='1.04' pitch='+4%'>{escaped}</prosody></speak>"
+        "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='{lang}'><prosody rate='1.02'>{escaped}</prosody></speak>"
     )
 }
 
-/// Normalizes slang tokens, acronyms, and punctuation into natural conversational phrasing for TTS.
+/// Normalizes internet shorthand, units, and punctuation into natural conversational phrasing for TTS.
 pub fn normalize_for_tts(raw: &str) -> String {
     let mut out = Vec::new();
     for tok in raw.split_whitespace() {
@@ -375,30 +536,59 @@ pub fn normalize_for_tts(raw: &str) -> String {
         if trimmed.is_empty() {
             continue;
         }
+        if trimmed == "&" {
+            out.push("and".to_string());
+            continue;
+        }
         let stem = trimmed.trim_end_matches([',', '.', '!', '?']);
         let punct = &trimmed[stem.len()..];
         let lower = stem.to_ascii_lowercase();
-        let mapped = match lower.as_str() {
-            "frfr" => "for real",
-            "fr" => "for real",
-            "ngl" => "not gonna lie",
-            "tbh" => "to be honest",
-            "ong" => "seriously",
-            "rn" => "right now",
-            "af" => "as heck",
-            "iykyk" => "if you know, you know",
-            "brb" => "be right back",
-            "w" => "big win",
-            "l" => "tough loss",
-            "npc" => "robot",
-            "shiii" | "shii" => "shit",
-            _ => stem,
+        let spoken_stem = if let Some(num) = lower.strip_suffix('%') {
+            format!("{num} percent")
+        } else {
+            let mapped = match lower.as_str() {
+                "frfr" | "fr" => "for real,",
+                "ngl" => "not gonna lie,",
+                "tbh" => "to be honest,",
+                "ong" => "honestly,",
+                "rn" => "right now",
+                "af" => "super",
+                "iykyk" => "if you know, you know",
+                "brb" => "be right back",
+                "lol" | "lmao" => "haha",
+                "u" => "you",
+                "ur" => "your",
+                "ayo" => "hey!",
+                "bruh" => "hey,",
+                "fam" => "friend",
+                "lowkey" => "kinda",
+                "deadass" => "seriously",
+                "hella" => "really",
+                "corecore" => "cozy",
+                "w" => "nice",
+                "l" => "tough loss",
+                "npc" => "robot",
+                "cpu" => "C P U",
+                "ram" => "memory",
+                "wifi" => "Wi-Fi",
+                "gg" => "good game",
+                "ez" => "easy",
+                "shiii" | "shii" => "oh man",
+                _ => stem,
+            };
+            mapped.to_string()
         };
         let suffix = match punct.chars().next() {
-            Some(c @ (',' | '.' | '!' | '?')) => c.to_string(),
+            Some(c @ (',' | '.' | '!' | '?')) => {
+                if spoken_stem.ends_with(',') {
+                    String::new()
+                } else {
+                    c.to_string()
+                }
+            }
             _ => String::new(),
         };
-        out.push(format!("{mapped}{suffix}"));
+        out.push(format!("{spoken_stem}{suffix}"));
     }
     out.join(" ")
 }
@@ -409,8 +599,8 @@ mod tests {
 
     #[test]
     fn normalizes_slang_and_escapes_ssml() {
-        let norm = normalize_for_tts("W focus rn af!!");
-        assert_eq!(norm, "big win focus right now as heck!");
+        let norm = normalize_for_tts("W focus rn, u got this lol!!");
+        assert_eq!(norm, "nice focus right now, you got this haha!");
         let ssml = build_ssml("You're <locked in> & chill", "en-US");
         assert!(ssml.contains("You&apos;re &lt;locked in&gt; &amp; chill"));
     }

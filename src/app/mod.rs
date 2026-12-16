@@ -9,6 +9,7 @@ use crate::providers::audio::{
     AudioOutputDevice, MasterVolumeSnapshot,
 };
 use crate::providers::dev::DevSnapshot;
+use crate::providers::hud::{HudKind, SystemHudEvent};
 use crate::providers::lyrics::{
     active_lines_at, classify_song_sentiment, LyricsData, LyricsState, SongSentiment,
 };
@@ -16,7 +17,9 @@ use crate::providers::metrics::{MetricKind, MetricsSnapshot};
 use crate::providers::notifications::{NotificationSnapshot, ToastItem};
 use crate::providers::privacy::PrivacySnapshot;
 use crate::providers::screentime::{classify_ai_app, pretty_exe_label};
-use crate::providers::updater::{UpdateState, RELEASES_PAGE_URL};
+use crate::providers::updater::{
+    local_build_rev, UpdateState, LOCAL_VERSION, RELEASES_PAGE_URL,
+};
 use crate::providers::voice::SituationalSfx;
 use crate::providers::weather::WeatherState;
 use crate::providers::{MediaCommand, MediaSnapshot};
@@ -26,8 +29,8 @@ use crate::settings::{
     KokoStore, RingLogger, ScreenTimeEntry, TodoItem,
 };
 use crate::ui::{
-    collapsed_metrics_width, AiSubView, DockSubView, FocusSubView, HitZone, IslandLayout,
-    IslandMode, IslandTab, ScreenTimeRange, SystemSubView, CAL_QUICK_NOTES,
+    collapsed_metrics_width, AiSubView, DockSubView, FocusSubView, GamesSubView, HitZone,
+    IslandLayout, IslandMode, IslandTab, ScreenTimeRange, SystemSubView, CAL_QUICK_NOTES,
     COLLAPSED_EYES_H_DIP, COLLAPSED_EYES_RADIUS_DIP, COLLAPSED_EYES_W_DIP, COLLAPSED_FOCUS_H_DIP,
     COLLAPSED_FOCUS_RADIUS_DIP, COLLAPSED_FOCUS_W_DIP, COLLAPSED_H_DIP, COLLAPSED_MEDIA_H_DIP,
     COLLAPSED_MEDIA_RADIUS_DIP, COLLAPSED_MEDIA_W_DIP, COLLAPSED_NOTIF_W_DIP,
@@ -81,6 +84,7 @@ pub enum UiAction {
     ReorientPosition,
     OpenSoundSettings,
     InstallUpdate,
+    RecheckUpdate,
     OpenUrl(String),
 }
 
@@ -208,6 +212,211 @@ impl StarCatchGame {
         self.star_y = 0.04;
         self.star_speed = 0.48 + (u * 0.35);
         self.is_golden = (x % 5) == 0;
+    }
+}
+
+/// Interactive 3x3 Tic-Tac-Toe duel (`Player = X`, `Koko = O`).
+#[derive(Debug, Clone)]
+pub struct TicTacToeGame {
+    pub board: [Option<bool>; 9],
+    pub your_wins: u32,
+    pub koko_wins: u32,
+    pub draws: u32,
+    pub outcome: Option<Option<bool>>,
+    pub koko_think_at: Option<Instant>,
+    prng: u32,
+}
+
+impl Default for TicTacToeGame {
+    fn default() -> Self {
+        Self {
+            board: [None; 9],
+            your_wins: 0,
+            koko_wins: 0,
+            draws: 0,
+            outcome: None,
+            koko_think_at: None,
+            prng: 0x5A17_BEEF,
+        }
+    }
+}
+
+impl TicTacToeGame {
+    pub fn reset_board(&mut self) {
+        self.board = [None; 9];
+        self.outcome = None;
+        self.koko_think_at = None;
+    }
+
+    /// Plays player `X` at `cell`; returns `Some(outcome)` if finished, else schedules Koko `O`.
+    pub fn player_move(&mut self, cell: usize) -> Option<Option<bool>> {
+        if cell >= 9 || self.outcome.is_some() || self.koko_think_at.is_some() || self.board[cell].is_some() {
+            return None;
+        }
+        self.board[cell] = Some(true);
+        if let Some(res) = check_ttt_winner(&self.board) {
+            self.finish(res);
+            return Some(res);
+        }
+        self.koko_think_at = Some(Instant::now() + Duration::from_millis(320));
+        None
+    }
+
+    /// Runs Koko's `O` move once think timer elapses; returns `Some(outcome)` when finished.
+    pub fn step(&mut self, now: Instant) -> Option<Option<bool>> {
+        let due = self.koko_think_at?;
+        if now < due {
+            return None;
+        }
+        self.koko_think_at = None;
+        if self.outcome.is_some() {
+            return None;
+        }
+        if let Some(pick) = self.pick_koko_cell() {
+            self.board[pick] = Some(false);
+        }
+        if let Some(res) = check_ttt_winner(&self.board) {
+            self.finish(res);
+            return Some(res);
+        }
+        None
+    }
+
+    fn finish(&mut self, res: Option<bool>) {
+        self.outcome = Some(res);
+        match res {
+            Some(true) => self.your_wins = self.your_wins.saturating_add(1),
+            Some(false) => self.koko_wins = self.koko_wins.saturating_add(1),
+            None => self.draws = self.draws.saturating_add(1),
+        }
+    }
+
+    fn pick_koko_cell(&mut self) -> Option<usize> {
+        // Win if possible, else block player win, else take center / random open square.
+        if let Some(c) = find_winning_cell(&self.board, false) {
+            return Some(c);
+        }
+        if let Some(c) = find_winning_cell(&self.board, true) {
+            return Some(c);
+        }
+        if self.board[4].is_none() {
+            return Some(4);
+        }
+        let open: Vec<usize> = (0..9).filter(|&i| self.board[i].is_none()).collect();
+        if open.is_empty() {
+            return None;
+        }
+        self.prng ^= self.prng << 13;
+        self.prng ^= self.prng >> 17;
+        self.prng ^= self.prng << 5;
+        Some(open[(self.prng as usize) % open.len()])
+    }
+}
+
+fn check_ttt_winner(b: &[Option<bool>; 9]) -> Option<Option<bool>> {
+    const LINES: [[usize; 3]; 8] = [
+        [0, 1, 2],
+        [3, 4, 5],
+        [6, 7, 8],
+        [0, 3, 6],
+        [1, 4, 7],
+        [2, 5, 8],
+        [0, 4, 8],
+        [2, 4, 6],
+    ];
+    for [a, c, d] in LINES {
+        if b[a].is_some() && b[a] == b[c] && b[c] == b[d] {
+            return Some(b[a]);
+        }
+    }
+    if b.iter().all(|cell| cell.is_some()) {
+        Some(None)
+    } else {
+        None
+    }
+}
+
+fn find_winning_cell(b: &[Option<bool>; 9], player: bool) -> Option<usize> {
+    for idx in 0..9 {
+        if b[idx].is_none() {
+            let mut copy = *b;
+            copy[idx] = Some(player);
+            if check_ttt_winner(&copy) == Some(Some(player)) {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+/// Phase state for the Reflex Duel game against Koko.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReactionPhase {
+    Idle,
+    Waiting(Instant),
+    Go(Instant),
+    TooSoon,
+    Result {
+        your_ms: u32,
+        koko_ms: u32,
+        won: bool,
+    },
+}
+
+/// Reflex timing duel against Koko (`Ready -> Wait -> Green CLICK!`).
+#[derive(Debug, Clone)]
+pub struct ReactionGame {
+    pub phase: ReactionPhase,
+    pub best_ms: Option<u32>,
+    seed: u32,
+}
+
+impl Default for ReactionGame {
+    fn default() -> Self {
+        Self {
+            phase: ReactionPhase::Idle,
+            best_ms: None,
+            seed: 0x1337_CAFE,
+        }
+    }
+}
+
+impl ReactionGame {
+    pub fn on_click(&mut self, now: Instant) -> Option<bool> {
+        match self.phase {
+            ReactionPhase::Idle | ReactionPhase::TooSoon | ReactionPhase::Result { .. } => {
+                self.seed ^= self.seed << 13;
+                self.seed ^= self.seed >> 17;
+                self.seed ^= self.seed << 5;
+                let delay_ms = 1100 + (self.seed % 1650) as u64;
+                self.phase = ReactionPhase::Waiting(now + Duration::from_millis(delay_ms));
+                None
+            }
+            ReactionPhase::Waiting(_) => {
+                self.phase = ReactionPhase::TooSoon;
+                Some(false)
+            }
+            ReactionPhase::Go(started) => {
+                let your_ms = now.duration_since(started).as_millis().max(1) as u32;
+                let koko_ms = 235 + (self.seed % 65);
+                let won = your_ms <= koko_ms;
+                self.best_ms = Some(self.best_ms.map_or(your_ms, |b| b.min(your_ms)));
+                self.phase = ReactionPhase::Result {
+                    your_ms,
+                    koko_ms,
+                    won,
+                };
+                Some(won)
+            }
+        }
+    }
+
+    pub fn step(&mut self, now: Instant) {
+        if let ReactionPhase::Waiting(ready_at) = self.phase {
+            if now >= ready_at {
+                self.phase = ReactionPhase::Go(now);
+            }
+        }
     }
 }
 
@@ -360,6 +569,7 @@ pub struct AppState {
     pub active_tab: IslandTab,
     pub sys_sub_view: SystemSubView,
     pub focus_sub_view: FocusSubView,
+    pub games_sub_view: GamesSubView,
     pub ai_sub_view: AiSubView,
     pub dock_sub_view: DockSubView,
     pub screen_range: ScreenTimeRange,
@@ -398,7 +608,11 @@ pub struct AppState {
     pub audio_devices: Vec<AudioOutputDevice>,
     pub dev: DevSnapshot,
     pub update: UpdateState,
+    pub manual_update_check: bool,
+    pub active_hud: Option<(SystemHudEvent, Instant)>,
     pub mini_game: StarCatchGame,
+    pub ttt_game: TicTacToeGame,
+    pub reaction_game: ReactionGame,
     treat_idx: usize,
     prev_build: Option<String>,
     build_started_at: Option<Instant>,
@@ -478,6 +692,7 @@ impl AppState {
             active_tab: IslandTab::Home,
             sys_sub_view: SystemSubView::Stats,
             focus_sub_view: FocusSubView::Timer,
+            games_sub_view: GamesSubView::StarCatch,
             ai_sub_view: AiSubView::AiUsage,
             dock_sub_view: DockSubView::Apps,
             screen_range: ScreenTimeRange::Today,
@@ -520,7 +735,11 @@ impl AppState {
             audio_devices: Vec::new(),
             dev: DevSnapshot::default(),
             update: UpdateState::Idle,
+            manual_update_check: false,
+            active_hud: None,
             mini_game: StarCatchGame::default(),
+            ttt_game: TicTacToeGame::default(),
+            reaction_game: ReactionGame::default(),
             treat_idx: 0,
             prev_build: None,
             build_started_at: None,
@@ -607,7 +826,7 @@ impl AppState {
             || self.is_onboarding()
             || self.media.is_playing
             || self.privacy.mic_active
-            || self.audio.peak >= 0.012
+            || self.audio.peak >= 0.032
             || self.sfx_stop_at.is_some()
             || self.pet.mood == Mood::Sleepy
             || self.pending_audio_cue.is_some()
@@ -648,7 +867,7 @@ impl AppState {
         if self.store.sound_fx_enabled {
             let lower = msg.to_ascii_lowercase();
             let external_voice_ongoing =
-                self.media.is_playing || self.privacy.mic_active || self.audio.peak >= 0.012;
+                self.media.is_playing || self.privacy.mic_active || self.audio.peak >= 0.032;
             if lower.contains("hus") && !self.privacy.mic_active {
                 self.pending_audio_cue = Some(AudioCue::HusSfx);
                 self.sfx_stop_at = Some(Instant::now() + MAX_AUDIO_DURATION);
@@ -746,12 +965,33 @@ impl AppState {
     /// Applies an updater state snapshot; returns true when the new binary is ready for restart.
     pub fn set_update_state(&mut self, next: UpdateState) -> bool {
         let ready = matches!(next, UpdateState::ReadyToRestart);
+        let was_blocking = self.is_update_required();
+        let manual = self.manual_update_check;
+        if !matches!(next, UpdateState::Checking) {
+            self.manual_update_check = false;
+        }
         self.update = next;
         if self.is_update_required() {
             self.is_visible = true;
             self.mode = IslandMode::Expanded;
             self.active_input = None;
             self.sync_targets();
+            if !was_blocking {
+                self.say("new update dropped! click Update to continue", 5);
+            }
+        } else if manual {
+            match &self.update {
+                UpdateState::UpToDate => {
+                    self.say(
+                        format!("Up to date! (v{LOCAL_VERSION}.{})", local_build_rev()),
+                        3,
+                    );
+                }
+                UpdateState::Idle => {
+                    self.say("could not reach GitHub releases rn", 3);
+                }
+                _ => {}
+            }
         }
         self.sync_contextual_mood();
         self.reset_clock();
@@ -763,12 +1003,35 @@ impl AppState {
         self.store.user_name.is_none()
     }
 
+    /// Returns active system hardware/setting HUD banner if not yet expired.
+    pub fn active_hud_event(&self) -> Option<&SystemHudEvent> {
+        self.active_hud
+            .as_ref()
+            .filter(|(_, until)| Instant::now() < *until)
+            .map(|(ev, _)| ev)
+    }
+
+    /// Surfaces a transient Wi-Fi, Bluetooth, Volume, Power, or Caps Lock HUD event on the island.
+    pub fn set_hud_event(&mut self, ev: SystemHudEvent) {
+        if ev.kind == HudKind::Volume {
+            if let Some(pct) = ev.level_pct {
+                self.volume.percent = pct;
+                self.volume.muted = !ev.active;
+            }
+        }
+        self.active_hud = Some((ev, Instant::now() + Duration::from_secs(3)));
+        self.sync_targets();
+        self.sync_contextual_mood();
+        self.reset_clock();
+    }
+
     /// Returns true if the island is currently collapsed into the ultra-thin top bar.
     pub fn is_thin_resting(&self) -> bool {
         self.mode == IslandMode::Collapsed
             && self.store.collapsed_style == CollapsedStyle::ThinBar
             && !self.thin_peek_active
             && !self.has_active_notif_toast()
+            && self.active_hud_event().is_none()
             && self.active_speech().is_none()
             && !self.has_volume_osd()
             && !self.privacy.mic_active
@@ -783,6 +1046,7 @@ impl AppState {
         if self.mode == IslandMode::Collapsed
             && self.store.collapsed_style == CollapsedStyle::EyesOnly
             && !self.has_active_notif_toast()
+            && self.active_hud_event().is_none()
             && self.active_speech().is_none()
             && !self.has_volume_osd()
             && self.active_alert_text().is_none()
@@ -790,6 +1054,7 @@ impl AppState {
             return false;
         }
         self.has_active_notif_toast()
+            || self.active_hud_event().is_some()
             || self.has_volume_osd()
             || self.active_speech().is_some()
             || self.active_alert_text().is_some()
@@ -1075,6 +1340,28 @@ impl AppState {
                 self.sync_targets();
             }
         }
+        if let Some((_, until)) = &self.active_hud {
+            if now >= *until {
+                self.active_hud = None;
+                self.sync_targets();
+            }
+        }
+
+        self.reaction_game.step(now);
+        if let Some(ttt_result) = self.ttt_game.step(now) {
+            self.pet.on_pet();
+            match ttt_result {
+                Some(true) => {
+                    self.trigger_situational_sfx(SituationalSfx::Win);
+                    self.say("ok ok you cooked me in Tic-Tac-Toe", 4);
+                }
+                Some(false) => {
+                    self.trigger_situational_sfx(SituationalSfx::SadAwe);
+                    self.say("gg ez, Koko owns the board", 4);
+                }
+                None => self.say("stalemate fr, run it back", 4),
+            }
+        }
 
         if let Some(finished_score) = self.mini_game.step(dt) {
             let new_best = finished_score > self.store.game_best;
@@ -1150,6 +1437,9 @@ impl AppState {
                 || self.breathe.active
                 || self.mini_game.active
                 || self.has_active_notif_toast()
+                || self.active_hud_event().is_some()
+                || self.ttt_game.koko_think_at.is_some()
+                || matches!(self.reaction_game.phase, ReactionPhase::Waiting(_))
                 || self.active_speech().is_some()
                 || self.has_volume_osd()
                 || self.active_alert_text().is_some()
@@ -1579,9 +1869,18 @@ impl AppState {
         let norm_x = (x_dip - layout.pet_center_x) / 60.0;
         let norm_y = (y_dip - layout.pet_center_y) / 36.0;
         self.pet.look_toward(norm_x, norm_y);
-        if self.mini_game.active && self.active_tab == IslandTab::Home {
-            let aw = (layout.game_arena.right - layout.game_arena.left).max(1.0);
-            self.mini_game.paddle_x = ((x_dip - layout.game_arena.left) / aw).clamp(0.08, 0.92);
+        if self.mini_game.active
+            && (self.active_tab == IslandTab::Home
+                || (self.active_tab == IslandTab::Games
+                    && self.games_sub_view == GamesSubView::StarCatch))
+        {
+            let arena = if self.active_tab == IslandTab::Games {
+                layout.games_arena
+            } else {
+                layout.game_arena
+            };
+            let aw = (arena.right - arena.left).max(1.0);
+            self.mini_game.paddle_x = ((x_dip - arena.left) / aw).clamp(0.08, 0.92);
         }
         self.sync_contextual_mood();
     }
@@ -1605,6 +1904,7 @@ impl AppState {
             self.active_tab,
             self.sys_sub_view,
             self.focus_sub_view,
+            self.games_sub_view,
             self.ai_sub_view,
             self.dock_sub_view,
             self.media.has_track(),
@@ -1753,10 +2053,44 @@ impl AppState {
                 if self.mini_game.active {
                     self.mini_game.stop();
                 } else {
+                    self.active_tab = IslandTab::Games;
+                    self.games_sub_view = GamesSubView::StarCatch;
                     self.mini_game.start();
                     self.pet.on_pet();
                     self.reset_clock();
                 }
+                UiAction::None
+            }
+            HitZone::TttCell(cell) => {
+                if let Some(outcome) = self.ttt_game.player_move(cell) {
+                    self.pet.on_pet();
+                    match outcome {
+                        Some(true) => {
+                            self.trigger_situational_sfx(SituationalSfx::Win);
+                            self.say("W dubs! you beat Koko", 4);
+                        }
+                        None => self.say("draw fr, rematch!", 4),
+                        Some(false) => {}
+                    }
+                }
+                self.reset_clock();
+                UiAction::None
+            }
+            HitZone::TttReset => {
+                self.ttt_game.reset_board();
+                self.reset_clock();
+                UiAction::None
+            }
+            HitZone::ReactPad => {
+                if let Some(won) = self.reaction_game.on_click(Instant::now()) {
+                    self.pet.on_pet();
+                    if won {
+                        self.trigger_situational_sfx(SituationalSfx::Win);
+                    } else if matches!(self.reaction_game.phase, ReactionPhase::TooSoon) {
+                        self.trigger_situational_sfx(SituationalSfx::ErrorBonk);
+                    }
+                }
+                self.reset_clock();
                 UiAction::None
             }
             HitZone::Tab(tab) => {
@@ -1775,6 +2109,11 @@ impl AppState {
                     IslandTab::Focus => {
                         if let Some(&sub) = FocusSubView::ALL.get(idx) {
                             self.focus_sub_view = sub;
+                        }
+                    }
+                    IslandTab::Games => {
+                        if let Some(&sub) = GamesSubView::ALL.get(idx) {
+                            self.games_sub_view = sub;
                         }
                     }
                     IslandTab::Dock => {
@@ -2180,6 +2519,11 @@ impl AppState {
                 UiAction::RefreshDev
             }
             HitZone::DevRefresh => UiAction::RefreshDev,
+            HitZone::DevCheckUpdate => {
+                self.manual_update_check = true;
+                self.update = UpdateState::Checking;
+                UiAction::RecheckUpdate
+            }
             HitZone::DevOpenPort(idx) => {
                 if let Some(p) = self.dev.ports.get(idx) {
                     return UiAction::LaunchApp(format!("http://127.0.0.1:{}", p.port));
@@ -2473,7 +2817,10 @@ impl AppState {
             self.width.target = EXPANDED_W_DIP;
             self.height.target = EXPANDED_H_DIP;
             self.radius.target = EXPANDED_RADIUS_DIP;
-        } else if self.has_active_notif_toast() || self.has_volume_osd() || self.active_speech().is_some()
+        } else if self.has_active_notif_toast()
+            || self.active_hud_event().is_some()
+            || self.has_volume_osd()
+            || self.active_speech().is_some()
         {
             self.width.target = COLLAPSED_NOTIF_W_DIP;
             self.height.target = COLLAPSED_MEDIA_H_DIP;
@@ -2524,6 +2871,10 @@ impl AppState {
             Mood::Angry
         } else if self.malfunction_until.is_some_and(|until| now < until) {
             Mood::Angry
+        } else if self.active_hud_event().is_some() {
+            Mood::Curious
+        } else if matches!(self.reaction_game.phase, ReactionPhase::Go(_)) {
+            Mood::Excited
         } else if self.breathe.active {
             Mood::Calm
         } else if self.focus.running {
@@ -2817,5 +3168,19 @@ mod tests {
         assert!(state.is_update_required());
         state.set_mode(IslandMode::Collapsed);
         assert_eq!(state.mode, IslandMode::Expanded);
+        state.update = UpdateState::UpToDate;
+
+        // Tic-Tac-Toe & Reflex Duel + HUD Banner tests.
+        state.ttt_game.player_move(0);
+        assert_eq!(state.ttt_game.board[0], Some(true));
+        state.set_hud_event(SystemHudEvent {
+            kind: HudKind::Wifi,
+            title: "Wi-Fi ON".to_string(),
+            active: true,
+            level_pct: None,
+        });
+        assert!(state.active_hud_event().is_some());
+        state.reaction_game.on_click(Instant::now());
+        assert!(matches!(state.reaction_game.phase, ReactionPhase::Waiting(_)));
     }
 }

@@ -7,22 +7,24 @@ pub enum IslandMode {
     Expanded,
 }
 
-/// Top-level tab inside the expanded Dynamic Island (single clean row of 6 tabs).
+/// Top-level tab inside the expanded Dynamic Island (single clean row of 7 tabs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IslandTab {
     Home = 0,
     System = 1,
     Focus = 2,
-    Ai = 3,
-    Dock = 4,
-    Dev = 5,
+    Games = 3,
+    Ai = 4,
+    Dock = 5,
+    Dev = 6,
 }
 
 impl IslandTab {
-    pub const ALL: [IslandTab; 6] = [
+    pub const ALL: [IslandTab; 7] = [
         IslandTab::Home,
         IslandTab::System,
         IslandTab::Focus,
+        IslandTab::Games,
         IslandTab::Ai,
         IslandTab::Dock,
         IslandTab::Dev,
@@ -31,11 +33,36 @@ impl IslandTab {
     pub fn label(self) -> &'static str {
         match self {
             IslandTab::Home => "Home",
-            IslandTab::System => "System",
+            IslandTab::System => "Sys",
             IslandTab::Focus => "Focus",
+            IslandTab::Games => "Games",
             IslandTab::Ai => "AI",
             IslandTab::Dock => "Dock",
             IslandTab::Dev => "Dev",
+        }
+    }
+}
+
+/// Sub-view inside `Games` tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GamesSubView {
+    StarCatch = 0,
+    TicTacToe = 1,
+    Reaction = 2,
+}
+
+impl GamesSubView {
+    pub const ALL: [GamesSubView; 3] = [
+        GamesSubView::StarCatch,
+        GamesSubView::TicTacToe,
+        GamesSubView::Reaction,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            GamesSubView::StarCatch => "Star Catch",
+            GamesSubView::TicTacToe => "Tic-Tac-Toe",
+            GamesSubView::Reaction => "Reflex Duel",
         }
     }
 }
@@ -237,8 +264,12 @@ pub enum HitZone {
     DevRepoApply,
     DevRefresh,
     DevOpenPort(usize),
+    DevCheckUpdate,
     UpdateNow,
     UpdateOpenGitHub,
+    TttCell(usize),
+    TttReset,
+    ReactPad,
 }
 
 /// Simple DIP rectangle.
@@ -318,7 +349,7 @@ pub struct IslandLayout {
     pub lock_hit: DipRect,
     pub reorient_hit: DipRect,
     pub collapse_hit: DipRect,
-    pub tabs: [DipRect; 6],
+    pub tabs: [DipRect; 7],
     pub sub_tabs: [DipRect; 3],
     pub body: DipRect,
     pub sub_body: DipRect,
@@ -414,7 +445,15 @@ pub struct IslandLayout {
     pub dev_repo_input: DipRect,
     pub dev_repo_apply: DipRect,
     pub dev_refresh: DipRect,
+    pub dev_update_btn: DipRect,
     pub dev_ports: [DipRect; 6],
+    // Games tab
+    pub games_arena: DipRect,
+    pub games_start_btn: DipRect,
+    pub games_feed_btn: DipRect,
+    pub ttt_cells: [DipRect; 9],
+    pub ttt_reset_btn: DipRect,
+    pub react_pad: DipRect,
 }
 
 impl IslandLayout {
@@ -483,9 +522,9 @@ impl IslandLayout {
             right: 0.0,
             bottom: 0.0,
         };
-        let mut tabs = [dummy_rect; 6];
-        let tab_w = 52.0;
-        let tab_gap = 3.5;
+        let mut tabs = [dummy_rect; 7];
+        let tab_w = 45.0;
+        let tab_gap = 2.5;
         for (i, slot) in tabs.iter_mut().enumerate() {
             let x0 = pill.left + 14.0 + (i as f32) * (tab_w + tab_gap);
             let y0 = pill.top + 10.0;
@@ -1096,6 +1135,12 @@ impl IslandLayout {
             right: body.right,
             bottom: body.top + 22.0,
         };
+        let dev_update_btn = DipRect {
+            left: body.right - 122.0,
+            top: body.top + 36.0,
+            right: body.right - 8.0,
+            bottom: body.top + 66.0,
+        };
         let mut dev_ports = [dummy_rect; 6];
         let port_w = (body.right - body.left - 12.0) / 3.0;
         let port_h = 30.0;
@@ -1111,6 +1156,53 @@ impl IslandLayout {
                 bottom: y0 + port_h,
             };
         }
+
+        // Games tab (leaves left side `26..98` open for Koko)
+        let games_arena = DipRect {
+            left: home_text_rect.left,
+            top: sub_body.top + 22.0,
+            right: body.right,
+            bottom: body.bottom - 34.0,
+        };
+        let games_feed_btn = DipRect {
+            left: home_text_rect.left,
+            top: body.bottom - 28.0,
+            right: home_text_rect.left + 112.0,
+            bottom: body.bottom - 4.0,
+        };
+        let games_start_btn = DipRect {
+            left: games_feed_btn.right + 8.0,
+            top: body.bottom - 28.0,
+            right: body.right,
+            bottom: body.bottom - 4.0,
+        };
+        let mut ttt_cells = [dummy_rect; 9];
+        let cell_sz = 42.0;
+        let cell_gap = 5.0;
+        for i in 0..9 {
+            let col = (i % 3) as f32;
+            let row = (i / 3) as f32;
+            let x0 = home_text_rect.left + 6.0 + col * (cell_sz + cell_gap);
+            let y0 = sub_body.top + 10.0 + row * (cell_sz + cell_gap);
+            ttt_cells[i] = DipRect {
+                left: x0,
+                top: y0,
+                right: x0 + cell_sz,
+                bottom: y0 + cell_sz,
+            };
+        }
+        let ttt_reset_btn = DipRect {
+            left: home_text_rect.left + 154.0,
+            top: body.bottom - 34.0,
+            right: body.right,
+            bottom: body.bottom - 6.0,
+        };
+        let react_pad = DipRect {
+            left: home_text_rect.left,
+            top: sub_body.top + 24.0,
+            right: body.right,
+            bottom: body.bottom - 6.0,
+        };
 
         Self {
             pill,
@@ -1208,7 +1300,14 @@ impl IslandLayout {
             dev_repo_input,
             dev_repo_apply,
             dev_refresh,
+            dev_update_btn,
             dev_ports,
+            games_arena,
+            games_start_btn,
+            games_feed_btn,
+            ttt_cells,
+            ttt_reset_btn,
+            react_pad,
         }
     }
 
@@ -1301,6 +1400,7 @@ impl IslandLayout {
         tab: IslandTab,
         sys_sub_view: SystemSubView,
         focus_sub_view: FocusSubView,
+        games_sub_view: GamesSubView,
         ai_sub_view: AiSubView,
         dock_sub_view: DockSubView,
         has_media: bool,
@@ -1343,7 +1443,10 @@ impl IslandLayout {
                 return HitZone::Tab(IslandTab::ALL[idx]);
             }
         }
-        if matches!(tab, IslandTab::System | IslandTab::Focus | IslandTab::Dock) {
+        if matches!(
+            tab,
+            IslandTab::System | IslandTab::Focus | IslandTab::Games | IslandTab::Dock
+        ) {
             for (idx, rect) in self.sub_tabs.iter().enumerate() {
                 if rect.contains(x, y) {
                     return HitZone::SubTab(idx);
@@ -1632,6 +1735,36 @@ impl IslandLayout {
                     }
                 }
             },
+            IslandTab::Games => {
+                match games_sub_view {
+                    GamesSubView::StarCatch => {
+                        if self.games_start_btn.contains(x, y) {
+                            return HitZone::HomeGameToggle;
+                        }
+                        if self.games_feed_btn.contains(x, y) {
+                            return HitZone::HomeFeed;
+                        }
+                    }
+                    GamesSubView::TicTacToe => {
+                        for (i, r) in self.ttt_cells.iter().enumerate() {
+                            if r.contains(x, y) {
+                                return HitZone::TttCell(i);
+                            }
+                        }
+                        if self.ttt_reset_btn.contains(x, y) {
+                            return HitZone::TttReset;
+                        }
+                    }
+                    GamesSubView::Reaction => {
+                        if self.react_pad.contains(x, y) {
+                            return HitZone::ReactPad;
+                        }
+                    }
+                }
+                if self.pet_hit.contains(x, y) {
+                    return HitZone::Pet;
+                }
+            }
             IslandTab::Dev => {
                 if self.dev_repo_input.contains(x, y) {
                     return HitZone::DevRepoInput;
@@ -1641,6 +1774,9 @@ impl IslandLayout {
                 }
                 if self.dev_refresh.contains(x, y) {
                     return HitZone::DevRefresh;
+                }
+                if self.dev_update_btn.contains(x, y) {
+                    return HitZone::DevCheckUpdate;
                 }
                 for (i, r) in self.dev_ports.iter().enumerate() {
                     if r.contains(x, y) {

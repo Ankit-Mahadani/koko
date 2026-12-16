@@ -4,8 +4,8 @@ use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
     WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
-    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_CONTENT_LENGTH,
-    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_REFRESH, WINHTTP_FLAG_SECURE,
+    WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
 
 struct WinHttpHandle(*mut core::ffi::c_void);
@@ -80,7 +80,7 @@ fn winhttp_get_bytes<F: FnMut(usize)>(
             PCWSTR::null(),
             PCWSTR::null(),
             accept_ptr,
-            WINHTTP_FLAG_SECURE,
+            WINHTTP_FLAG_SECURE | WINHTTP_FLAG_REFRESH,
         )
     });
     if request.0.is_null() {

@@ -21,7 +21,7 @@ pub const LOCAL_GIT_SHA: &str = env!("KOKO_GIT_SHA");
 
 const MANIFEST_URL: &str =
     "https://github.com/Ankit-Mahadani/koko/releases/latest/download/manifest.json";
-const UPDATE_POLL_SECS: u64 = 900; // Check every 15 minutes for new GitHub pushes
+const UPDATE_POLL_SECS: u64 = 90; // Auto-check every 90 seconds for newly pushed GitHub releases
 const MAX_MANIFEST_BYTES: usize = 32 * 1024;
 const MAX_EXE_BYTES: usize = 24 * 1024 * 1024;
 const MIN_EXE_BYTES: usize = 200 * 1024;
@@ -240,7 +240,14 @@ fn perform_check(shared: &Arc<Mutex<UpdateState>>, hwnd_raw: isize, notify_msg: 
 }
 
 fn fetch_latest_release() -> Option<ReleaseInfo> {
-    if let Some((status, bytes)) = winhttp_download_https(MANIFEST_URL, MAX_MANIFEST_BYTES, |_| {}) {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let fresh_manifest_url = format!("{MANIFEST_URL}?ts={ts}");
+    if let Some((status, bytes)) =
+        winhttp_download_https(&fresh_manifest_url, MAX_MANIFEST_BYTES, |_| {})
+    {
         if status == 200 {
             if let Ok(text) = String::from_utf8(bytes) {
                 if let Some(info) = parse_manifest(&text) {

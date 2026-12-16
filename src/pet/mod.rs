@@ -223,7 +223,12 @@ impl PetState {
             if next_p >= 1.0 {
                 self.blink_progress = None;
                 self.blink_timer_s = 0.0;
-                self.next_blink_s = self.random_range(3.0, 6.2);
+                // Natural human rhythm: occasional quick double-blink (~20%), else 2.8s-6.0s pause.
+                self.next_blink_s = if self.next_unit() < 0.20 {
+                    0.18
+                } else {
+                    self.random_range(2.8, 6.0)
+                };
             } else {
                 self.blink_progress = Some(next_p);
             }
@@ -541,22 +546,24 @@ impl PetState {
         // Always mix in fresh situational time-of-day / active-session lines if pool is small.
         if pool.len() < 4 {
             if ctx.hour < 5 || ctx.hour >= 23 {
-                pool.push((200, "late night overthinking hours rn, don't get overcooked".into()));
+                pool.push((200, "late night hours... don't forget to rest soon".into()));
                 pool.push((201, format!("{name_comma}grinding past midnight is bold, sleep hits different though")));
             } else if ctx.hour < 12 {
-                pool.push((202, format!("morning glow up check {name_comma}ready to eat today's tasks")));
-                pool.push((203, "fresh start energy, zero brainrot allowed this morning".into()));
+                pool.push((202, format!("good morning {name_comma}ready to crush today's list?")));
+                pool.push((203, "fresh morning energy, let's ease into the day".into()));
+            } else if ctx.hour >= 17 && ctx.hour < 23 {
+                pool.push((204, format!("evening {name_comma}how's the vibe going today?")));
             }
-            pool.push((210, format!("{name_comma}locked in steady today, you understood the assignment")));
-            pool.push((211, "nah fr this workflow is clean, zero cringe detected".into()));
+            pool.push((210, format!("{name_comma}you're doing great today, keep that steady flow")));
+            pool.push((211, "everything's running nice and smooth over here".into()));
             pool.push((212, "deadass proud of this pace, say less & keep cooking".into()));
-            pool.push((213, "big moves happening quietly over here, super based".into()));
+            pool.push((213, "just hanging out right here if you need a quick timer or break".into()));
             pool.push((214, "hot take: taking a 1m breather lowkey boosts the rizz".into()));
-            pool.push((215, format!("tbh everything running smooth, peak corecore session {name_tag}")));
+            pool.push((215, format!("tbh everything running smooth, peak session {name_tag}")));
             pool.push((216, "no cap u ate that last block of work, huge W".into()));
-            pool.push((217, "in my helpful arc today ong, drag files or spin focus anytime".into()));
-            pool.push((218, "goated focus stamina rn, zero delulu purely locked in".into()));
-            pool.push((219, "if it breaks we debug it, not pressed at all frfr".into()));
+            pool.push((217, "drop files onto me or spin a quick game anytime".into()));
+            pool.push((218, "goated focus stamina rn, locked in and steady".into()));
+            pool.push((219, "if something breaks we debug it together, easy".into()));
         }
 
         // Filter out lines already spoken in the last 24 messages so nothing repeats back-to-back.

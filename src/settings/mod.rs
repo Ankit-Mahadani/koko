@@ -191,6 +191,7 @@ pub struct KokoStore {
     pub ai_budget_minutes: u32,
     pub notif_popup_enabled: bool,
     pub clipboard_capture_enabled: bool,
+    pub run_at_startup: bool,
     pub screen_daily: Vec<DailyScreenEntry>,
     pub screen_older: Vec<ScreenTimeEntry>,
     pub todos: Vec<TodoItem>,
@@ -232,6 +233,7 @@ impl Default for KokoStore {
             ai_budget_minutes: 120,
             notif_popup_enabled: true,
             clipboard_capture_enabled: true,
+            run_at_startup: true,
             screen_daily: Vec::new(),
             screen_older: Vec::new(),
             todos: vec![
@@ -296,6 +298,7 @@ impl KokoStore {
             ai_budget_minutes: 120,
             notif_popup_enabled: true,
             clipboard_capture_enabled: true,
+            run_at_startup: true,
             screen_daily: Vec::new(),
             screen_older: Vec::new(),
             todos: Vec::new(),
@@ -475,6 +478,9 @@ impl KokoStore {
                 }
                 Some("CLIP_CAP") if parts.len() >= 2 => {
                     store.clipboard_capture_enabled = parts[1] == "1";
+                }
+                Some("STARTUP") if parts.len() >= 2 => {
+                    store.run_at_startup = parts[1] == "1";
                 }
                 Some("SHELF") if parts.len() >= 2 => {
                     let path = unescape_field(parts[1]);
@@ -663,6 +669,7 @@ impl KokoStore {
             "CLIP_CAP\t{}\n",
             b01(self.clipboard_capture_enabled)
         ));
+        out.push_str(&format!("STARTUP\t{}\n", b01(self.run_at_startup)));
         for path in &self.shelf_paths {
             out.push_str(&format!("SHELF\t{}\n", escape_field(path)));
         }

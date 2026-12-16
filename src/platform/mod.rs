@@ -44,7 +44,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, GWLP_USERDATA, GWL_EXSTYLE, HICON, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION,
     IMAGE_ICON, LR_DEFAULTCOLOR, MB_OK, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
     SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE,
-    SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNORMAL, SW_SHOWNOACTIVATE,
+    SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNORMAL,
+    SW_SHOWNOACTIVATE,
     TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND,
     WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_KILLFOCUS,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_RBUTTONUP, WM_SETCURSOR,
@@ -59,6 +60,7 @@ use crate::providers::dev::poll_dev_snapshot;
 use crate::providers::lyrics::LyricsProvider;
 use crate::providers::metrics::MetricsProvider;
 use crate::providers::notifications::NotificationProvider;
+use crate::providers::hud::HudProvider;
 use crate::providers::privacy::{is_startup_enabled, poll_privacy_status, set_startup_enabled};
 use crate::providers::screentime::{read_codex_used_percent, scan_running_ai_apps};
 use crate::providers::updater::UpdateProvider;
@@ -89,6 +91,7 @@ const WM_WEATHER_UPDATED: u32 = WM_APP + 104;
 const WM_NOTIF_UPDATED: u32 = WM_APP + 105;
 const WM_AUDIO_UPDATED: u32 = WM_APP + 106;
 const WM_UPDATE_CHANGED: u32 = WM_APP + 107;
+const WM_HUD_UPDATED: u32 = WM_APP + 108;
 
 const CMD_TOGGLE_VISIBILITY: usize = 1001;
 const CMD_TOGGLE_EXPAND: usize = 1002;
@@ -155,6 +158,7 @@ struct WindowController {
     notif_provider: NotificationProvider,
     audio_provider: AudioMeterProvider,
     update_provider: UpdateProvider,
+    hud_provider: HudProvider,
     voice: VoiceSpeaker,
     heartbeat_ticks: u32,
     anim_running: bool,
@@ -175,6 +179,9 @@ impl WindowController {
     fn new(hwnd: HWND, log_enabled: bool) -> windows::core::Result<Self> {
         let dpi = unsafe { GetDpiForWindow(hwnd) as f32 }.max(96.0);
         let mut state = AppState::new(log_enabled, query_local_datetime());
+        if !cfg!(debug_assertions) && state.store.run_at_startup {
+            let _ = set_startup_enabled(true);
+        }
         state.vitals = query_system_vitals();
         state.logger.push("koko initialized");
 
@@ -197,6 +204,7 @@ impl WindowController {
         let notif_provider = NotificationProvider::start(hwnd, WM_NOTIF_UPDATED);
         let audio_provider = AudioMeterProvider::start(hwnd, WM_AUDIO_UPDATED);
         let update_provider = UpdateProvider::start(hwnd, WM_UPDATE_CHANGED);
+        let hud_provider = HudProvider::start(hwnd, WM_HUD_UPDATED);
         let initial_snap = media_provider.snapshot();
         lyrics_provider.request_for_track(initial_snap.track_query());
         state.set_media(initial_snap);
@@ -233,6 +241,7 @@ impl WindowController {
             notif_provider,
             audio_provider,
             update_provider,
+            hud_provider,
             voice,
             heartbeat_ticks: 0,
             anim_running: false,
@@ -418,6 +427,9 @@ impl WindowController {
             }
             UiAction::InstallUpdate => {
                 self.update_provider.install_now();
+            }
+            UiAction::RecheckUpdate => {
+                self.update_provider.check_now();
             }
             UiAction::OpenUrl(url) => {
                 launch_app_path(&url);
@@ -1347,6 +1359,14 @@ unsafe extern "system" fn island_wnd_proc(
             ctrl.sync_region_and_render();
             LRESULT(0)
         }
+        WM_HUD_UPDATED => {
+            let mut ctrl = cell.borrow_mut();
+            if let Some(ev) = ctrl.hud_provider.take_event() {
+                ctrl.state.set_hud_event(ev);
+                ctrl.apply_visibility();
+            }
+            LRESULT(0)
+        }
         WM_UPDATE_CHANGED => {
             let should_close = {
                 let mut ctrl = cell.borrow_mut();
@@ -1356,6 +1376,19 @@ unsafe extern "system" fn island_wnd_proc(
                     ctrl.state.store.save();
                 } else {
                     ctrl.apply_visibility();
+                    if ctrl.state.is_update_required() {
+                        unsafe {
+                            let _ = SetWindowPos(
+                                hwnd,
+                                Some(HWND_TOPMOST),
+                                0,
+                                0,
+                                0,
+                                0,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                            );
+                        }
+                    }
                 }
                 ready
             };
@@ -1426,6 +1459,8 @@ unsafe extern "system" fn island_wnd_proc(
                     let next = !is_startup_enabled();
                     let _ = set_startup_enabled(next);
                     let mut ctrl = cell.borrow_mut();
+                    ctrl.state.store.run_at_startup = next;
+                    ctrl.state.store.save();
                     ctrl.state.say(
                         if next {
                             "locked in at Windows startup"
@@ -1438,6 +1473,7 @@ unsafe extern "system" fn island_wnd_proc(
                 }
                 CMD_CHECK_UPDATES => {
                     let mut ctrl = cell.borrow_mut();
+                    ctrl.state.manual_update_check = true;
                     ctrl.update_provider.check_now();
                     ctrl.state.say("checking GitHub for updates...", 3);
                     ctrl.sync_region_and_render();
