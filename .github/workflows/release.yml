@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: write
+  id-token: write
 
 concurrency:
   group: release-${{ github.ref }}
@@ -29,17 +30,84 @@ jobs:
       - name: Run unit tests
         run: cargo test
 
-      - name: Build & sign unified koko.exe installer
+      - name: Build koko-app runtime binary
+        shell: pwsh
+        run: cargo build --release --bin koko-app
+
+      - name: Azure Login for Artifact Signing
+        if: ${{ vars.AZURE_SIGNING_ENDPOINT != '' }}
+        uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign koko-app.exe (Azure Artifact Signing)
+        if: ${{ vars.AZURE_SIGNING_ENDPOINT != '' }}
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          files: '${{ github.workspace }}/target/release/koko-app.exe'
+          file-digest: 'SHA256'
+          timestamp-rfc3161: 'http://timestamp.acs.microsoft.com'
+          timestamp-digest: 'SHA256'
+
+      - name: Sign koko-app.exe (PFX / Self-Signed fallback)
+        if: ${{ vars.AZURE_SIGNING_ENDPOINT == '' }}
         env:
           CODESIGN_PFX_BASE64: ${{ secrets.CODESIGN_PFX_BASE64 }}
           CODESIGN_PFX_PASSWORD: ${{ secrets.CODESIGN_PFX_PASSWORD }}
         shell: pwsh
         run: |
-          cargo build --release --bin koko-app
-          & ./tools/sign-exe.ps1 -ExePath "target/release/koko-app.exe"
+          $strict = [bool]($env:CODESIGN_PFX_BASE64 -and $env:CODESIGN_PFX_PASSWORD)
+          & ./tools/sign-exe.ps1 -ExePath "target/release/koko-app.exe" -RequireTrusted:$strict
+
+      - name: Build unified koko.exe installer
+        shell: pwsh
+        run: |
           cargo build --release --bin koko --features embed-setup
           Remove-Item -Force -ErrorAction SilentlyContinue "target/release/koko-app.exe"
-          & ./tools/sign-exe.ps1 -ExePath "target/release/koko.exe"
+
+      - name: Sign koko.exe (Azure Artifact Signing)
+        if: ${{ vars.AZURE_SIGNING_ENDPOINT != '' }}
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          files: '${{ github.workspace }}/target/release/koko.exe'
+          file-digest: 'SHA256'
+          timestamp-rfc3161: 'http://timestamp.acs.microsoft.com'
+          timestamp-digest: 'SHA256'
+
+      - name: Sign koko.exe (PFX / Self-Signed fallback)
+        if: ${{ vars.AZURE_SIGNING_ENDPOINT == '' }}
+        env:
+          CODESIGN_PFX_BASE64: ${{ secrets.CODESIGN_PFX_BASE64 }}
+          CODESIGN_PFX_PASSWORD: ${{ secrets.CODESIGN_PFX_PASSWORD }}
+        shell: pwsh
+        run: |
+          $strict = [bool]($env:CODESIGN_PFX_BASE64 -and $env:CODESIGN_PFX_PASSWORD)
+          & ./tools/sign-exe.ps1 -ExePath "target/release/koko.exe" -RequireTrusted:$strict
+
+      - name: Verify release code signature
+        env:
+          USING_AZURE: ${{ vars.AZURE_SIGNING_ENDPOINT != '' }}
+          USING_PFX: ${{ secrets.CODESIGN_PFX_BASE64 != '' && secrets.CODESIGN_PFX_PASSWORD != '' }}
+        shell: pwsh
+        run: |
+          $sig = Get-AuthenticodeSignature "target/release/koko.exe"
+          Write-Output "Authenticode Status: $($sig.Status)"
+          Write-Output "Subject: $($sig.SignerCertificate.Subject)"
+          Write-Output "Issuer:  $($sig.SignerCertificate.Issuer)"
+          if (($env:USING_AZURE -eq 'true' -or $env:USING_PFX -eq 'true') -and $sig.Status -ne 'Valid') {
+            throw "Expected Valid CA signature on target/release/koko.exe, got $($sig.Status): $($sig.StatusMessage)"
+          }
+          if ($sig.Status -ne 'Valid') {
+            Write-Output "::warning::koko.exe is self-signed ($($sig.Status)). Configure Azure Artifact Signing or CODESIGN_PFX_BASE64 secrets (see docs/CODESIGNING.md) so Smart App Control & SmartScreen trust it."
+          }
 
       - name: Prepare release artifacts & manifest
         id: meta
