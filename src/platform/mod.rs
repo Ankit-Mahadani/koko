@@ -42,7 +42,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
     SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
     GWLP_USERDATA, GWL_EXSTYLE, HICON, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION, MB_OK,
-    MF_SEPARATOR, MF_STRING, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
     SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
     SW_SHOWNORMAL, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP,
     WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
@@ -52,6 +53,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::app::{AppState, LocalDateTime, SystemVitals, UiAction};
+use crate::providers::audio::AudioMeterProvider;
 use crate::providers::clipboard::{read_clipboard_text, write_clipboard_text};
 use crate::providers::lyrics::LyricsProvider;
 use crate::providers::metrics::MetricsProvider;
@@ -60,14 +62,17 @@ use crate::providers::screentime::{read_codex_used_percent, scan_running_ai_apps
 use crate::providers::weather::WeatherProvider;
 use crate::providers::MediaProvider;
 use crate::render::{canvas_physical_size, DCompRenderer};
+use crate::settings::CollapsedStyle;
 use crate::ui::{IslandLayout, IslandMode, CANVAS_HEIGHT_DIP, CANVAS_WIDTH_DIP, TOP_MARGIN_DIP};
 
 const ANIM_TIMER_ID: usize = 1;
 const IDLE_TIMER_ID: usize = 2;
 const OUTSIDE_CLICK_TIMER_ID: usize = 3;
+const THIN_PROXIMITY_TIMER_ID: usize = 4;
 const ANIM_INTERVAL_MS: u32 = 16;
 const IDLE_INTERVAL_MS: u32 = 2200;
 const OUTSIDE_CLICK_INTERVAL_MS: u32 = 35;
+const THIN_PROXIMITY_INTERVAL_MS: u32 = 55;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_CLIPBOARDUPDATE: u32 = 0x031D;
@@ -77,12 +82,18 @@ const WM_LYRICS_UPDATED: u32 = WM_APP + 102;
 const WM_METRICS_UPDATED: u32 = WM_APP + 103;
 const WM_WEATHER_UPDATED: u32 = WM_APP + 104;
 const WM_NOTIF_UPDATED: u32 = WM_APP + 105;
+const WM_AUDIO_UPDATED: u32 = WM_APP + 106;
 
 const CMD_TOGGLE_VISIBILITY: usize = 1001;
 const CMD_TOGGLE_EXPAND: usize = 1002;
 const CMD_PET_KOKO: usize = 1003;
 const CMD_RESET_POSITION: usize = 1004;
-const CMD_EXIT: usize = 1005;
+const CMD_TOGGLE_LOCK: usize = 1005;
+const CMD_STYLE_STANDARD: usize = 1006;
+const CMD_STYLE_EYES: usize = 1007;
+const CMD_STYLE_THIN: usize = 1008;
+const CMD_TOGGLE_AMBIENT: usize = 1009;
+const CMD_EXIT: usize = 1010;
 
 /// Owns the named single-instance mutex for the lifetime of the process.
 pub struct SingleInstanceGuard {
@@ -134,9 +145,11 @@ struct WindowController {
     metrics_provider: MetricsProvider,
     weather_provider: WeatherProvider,
     notif_provider: NotificationProvider,
+    audio_provider: AudioMeterProvider,
     heartbeat_ticks: u32,
     anim_running: bool,
     outside_watch_running: bool,
+    thin_watch_running: bool,
     prev_mouse_down: bool,
     in_context_menu: Cell<bool>,
     tracking_leave: bool,
@@ -172,6 +185,7 @@ impl WindowController {
             state.store.weather_city.clone(),
         );
         let notif_provider = NotificationProvider::start(hwnd, WM_NOTIF_UPDATED);
+        let audio_provider = AudioMeterProvider::start(hwnd, WM_AUDIO_UPDATED);
         let initial_snap = media_provider.snapshot();
         lyrics_provider.request_for_track(initial_snap.track_query());
         state.set_media(initial_snap);
@@ -196,9 +210,11 @@ impl WindowController {
             metrics_provider,
             weather_provider,
             notif_provider,
+            audio_provider,
             heartbeat_ticks: 0,
             anim_running: false,
             outside_watch_running: false,
+            thin_watch_running: false,
             prev_mouse_down: false,
             in_context_menu: Cell::new(false),
             tracking_leave: false,
@@ -251,6 +267,26 @@ impl WindowController {
             }
             self.outside_watch_running = false;
         }
+
+        let should_thin_watch = self.state.is_visible
+            && self.state.mode == IslandMode::Collapsed
+            && self.state.store.collapsed_style == CollapsedStyle::ThinBar;
+        if should_thin_watch && !self.thin_watch_running {
+            unsafe {
+                SetTimer(
+                    Some(self.hwnd),
+                    THIN_PROXIMITY_TIMER_ID,
+                    THIN_PROXIMITY_INTERVAL_MS,
+                    None,
+                );
+            }
+            self.thin_watch_running = true;
+        } else if !should_thin_watch && self.thin_watch_running {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), THIN_PROXIMITY_TIMER_ID);
+            }
+            self.thin_watch_running = false;
+        }
     }
 
     fn sync_region_and_render(&mut self) {
@@ -284,6 +320,8 @@ impl WindowController {
         let _ = self.renderer.render(&self.state, &layout);
         self.metrics_provider
             .set_active(self.state.wants_metrics_polling());
+        self.audio_provider
+            .set_active(self.state.wants_audio_metering());
         self.sync_animation_timer();
     }
 
@@ -328,6 +366,9 @@ impl WindowController {
             UiAction::CopyClipboard(text) => {
                 let _ = write_clipboard_text(self.hwnd, &text);
             }
+            UiAction::ReorientPosition => {
+                position_window_top_center(self.hwnd, self.dpi);
+            }
         }
     }
 
@@ -339,7 +380,14 @@ impl WindowController {
     }
 }
 
-fn show_popup_menu(hwnd: HWND, is_collapsed: bool, is_visible: bool) {
+fn show_popup_menu(
+    hwnd: HWND,
+    is_collapsed: bool,
+    is_visible: bool,
+    is_locked: bool,
+    ambient_on: bool,
+    style: CollapsedStyle,
+) {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else {
             return;
@@ -354,9 +402,42 @@ fn show_popup_menu(hwnd: HWND, is_collapsed: bool, is_visible: bool) {
         } else {
             w!("Show Island")
         };
+        let lock_flags = if is_locked {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING | MF_UNCHECKED
+        };
+        let amb_flags = if ambient_on {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING | MF_UNCHECKED
+        };
+        let std_flags = if style == CollapsedStyle::Standard {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        let eyes_flags = if style == CollapsedStyle::EyesOnly {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        let thin_flags = if style == CollapsedStyle::ThinBar {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+
         let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE_EXPAND, expand_label);
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(menu, std_flags, CMD_STYLE_STANDARD, w!("Mode: Standard"));
+        let _ = AppendMenuW(menu, eyes_flags, CMD_STYLE_EYES, w!("Mode: Eyes Only (Compact)"));
+        let _ = AppendMenuW(menu, thin_flags, CMD_STYLE_THIN, w!("Mode: Thin Top Bar"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(menu, amb_flags, CMD_TOGGLE_AMBIENT, w!("Ambient Light"));
+        let _ = AppendMenuW(menu, lock_flags, CMD_TOGGLE_LOCK, w!("Lock Position"));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_RESET_POSITION, w!("Reorient (Top Center)"));
         let _ = AppendMenuW(menu, MF_STRING, CMD_PET_KOKO, w!("Pet Koko"));
-        let _ = AppendMenuW(menu, MF_STRING, CMD_RESET_POSITION, w!("Snap to Top Center"));
         let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE_VISIBILITY, vis_label);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT, w!("Exit Koko"));
@@ -386,7 +467,13 @@ fn any_mouse_button_down() -> bool {
     }
 }
 
-fn cursor_inside_pill(hwnd: HWND, dpi: f32, layout: &IslandLayout) -> bool {
+fn cursor_near_pill(
+    hwnd: HWND,
+    dpi: f32,
+    layout: &IslandLayout,
+    pad_x: f32,
+    pad_y: f32,
+) -> bool {
     let mut pt = POINT::default();
     let mut rect = RECT::default();
     unsafe {
@@ -397,7 +484,14 @@ fn cursor_inside_pill(hwnd: HWND, dpi: f32, layout: &IslandLayout) -> bool {
     let scale = (dpi / 96.0).max(1.0);
     let x_dip = (pt.x - rect.left) as f32 / scale;
     let y_dip = (pt.y - rect.top) as f32 / scale;
-    layout.pill.contains(x_dip, y_dip)
+    x_dip >= layout.pill.left - pad_x
+        && x_dip <= layout.pill.right + pad_x
+        && y_dip >= layout.pill.top - pad_y
+        && y_dip <= layout.pill.bottom + pad_y
+}
+
+fn cursor_inside_pill(hwnd: HWND, dpi: f32, layout: &IslandLayout) -> bool {
+    cursor_near_pill(hwnd, dpi, layout, 0.0, 0.0)
 }
 
 impl Drop for WindowController {
@@ -879,6 +973,19 @@ unsafe extern "system" fn island_wnd_proc(
                         ctrl.sync_region_and_render();
                     }
                 }
+                THIN_PROXIMITY_TIMER_ID => {
+                    if !ctrl.in_context_menu.get() {
+                        let layout = ctrl.state.layout();
+                        let (px, py) = if ctrl.state.thin_peek_active {
+                            (18.0, 16.0)
+                        } else {
+                            (24.0, 18.0)
+                        };
+                        let near = cursor_near_pill(hwnd, ctrl.dpi, &layout, px, py);
+                        ctrl.state.on_thin_proximity(near);
+                        ctrl.sync_region_and_render();
+                    }
+                }
                 _ => {}
             }
             LRESULT(0)
@@ -902,7 +1009,7 @@ unsafe extern "system" fn island_wnd_proc(
         }
         WM_MOUSEMOVE => {
             let mut ctrl = cell.borrow_mut();
-            if ctrl.pointer_down {
+            if ctrl.pointer_down && !ctrl.state.store.is_locked {
                 let mut pt = POINT::default();
                 unsafe {
                     let _ = GetCursorPos(&mut pt);
@@ -1009,12 +1116,18 @@ unsafe extern "system" fn island_wnd_proc(
             LRESULT(0)
         }
         WM_RBUTTONUP => {
-            let (is_collapsed, is_visible) = {
+            let (is_collapsed, is_visible, is_locked, ambient_on, style) = {
                 let ctrl = cell.borrow();
                 ctrl.in_context_menu.set(true);
-                (ctrl.state.mode == IslandMode::Collapsed, ctrl.state.is_visible)
+                (
+                    ctrl.state.mode == IslandMode::Collapsed,
+                    ctrl.state.is_visible,
+                    ctrl.state.store.is_locked,
+                    ctrl.state.store.ambient_light_enabled,
+                    ctrl.state.store.collapsed_style,
+                )
             };
-            show_popup_menu(hwnd, is_collapsed, is_visible);
+            show_popup_menu(hwnd, is_collapsed, is_visible, is_locked, ambient_on, style);
             let ctrl = cell.borrow();
             ctrl.in_context_menu.set(false);
             LRESULT(0)
@@ -1028,12 +1141,18 @@ unsafe extern "system" fn island_wnd_proc(
                     ctrl.apply_visibility();
                 }
                 WM_RBUTTONUP => {
-                    let (is_collapsed, is_visible) = {
+                    let (is_collapsed, is_visible, is_locked, ambient_on, style) = {
                         let ctrl = cell.borrow();
                         ctrl.in_context_menu.set(true);
-                        (ctrl.state.mode == IslandMode::Collapsed, ctrl.state.is_visible)
+                        (
+                            ctrl.state.mode == IslandMode::Collapsed,
+                            ctrl.state.is_visible,
+                            ctrl.state.store.is_locked,
+                            ctrl.state.store.ambient_light_enabled,
+                            ctrl.state.store.collapsed_style,
+                        )
                     };
-                    show_popup_menu(hwnd, is_collapsed, is_visible);
+                    show_popup_menu(hwnd, is_collapsed, is_visible, is_locked, ambient_on, style);
                     let ctrl = cell.borrow();
                     ctrl.in_context_menu.set(false);
                 }
@@ -1079,6 +1198,13 @@ unsafe extern "system" fn island_wnd_proc(
             ctrl.sync_region_and_render();
             LRESULT(0)
         }
+        WM_AUDIO_UPDATED => {
+            let mut ctrl = cell.borrow_mut();
+            let level = ctrl.audio_provider.snapshot();
+            ctrl.state.set_audio_level(level);
+            ctrl.sync_region_and_render();
+            LRESULT(0)
+        }
         WM_CLIPBOARDUPDATE => {
             let mut ctrl = cell.borrow_mut();
             if let Some(text) = read_clipboard_text(hwnd) {
@@ -1110,6 +1236,31 @@ unsafe extern "system" fn island_wnd_proc(
                     let mut ctrl = cell.borrow_mut();
                     ctrl.state.reset_saved_position();
                     position_window_top_center(hwnd, ctrl.dpi);
+                    ctrl.sync_region_and_render();
+                }
+                CMD_TOGGLE_LOCK => {
+                    let mut ctrl = cell.borrow_mut();
+                    ctrl.state.toggle_lock();
+                    ctrl.sync_region_and_render();
+                }
+                CMD_STYLE_STANDARD => {
+                    let mut ctrl = cell.borrow_mut();
+                    ctrl.state.set_collapsed_style(CollapsedStyle::Standard);
+                    ctrl.sync_region_and_render();
+                }
+                CMD_STYLE_EYES => {
+                    let mut ctrl = cell.borrow_mut();
+                    ctrl.state.set_collapsed_style(CollapsedStyle::EyesOnly);
+                    ctrl.sync_region_and_render();
+                }
+                CMD_STYLE_THIN => {
+                    let mut ctrl = cell.borrow_mut();
+                    ctrl.state.set_collapsed_style(CollapsedStyle::ThinBar);
+                    ctrl.sync_region_and_render();
+                }
+                CMD_TOGGLE_AMBIENT => {
+                    let mut ctrl = cell.borrow_mut();
+                    ctrl.state.toggle_ambient_light();
                     ctrl.sync_region_and_render();
                 }
                 CMD_EXIT => {
@@ -1153,6 +1304,7 @@ unsafe extern "system" fn island_wnd_proc(
                 let _ = KillTimer(Some(hwnd), ANIM_TIMER_ID);
                 let _ = KillTimer(Some(hwnd), IDLE_TIMER_ID);
                 let _ = KillTimer(Some(hwnd), OUTSIDE_CLICK_TIMER_ID);
+                let _ = KillTimer(Some(hwnd), THIN_PROXIMITY_TIMER_ID);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 drop(Box::from_raw(ptr));
                 PostQuitMessage(0);

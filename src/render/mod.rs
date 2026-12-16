@@ -43,6 +43,7 @@ use crate::providers::lyrics::{LyricsData, LyricsState};
 use crate::providers::metrics::MetricKind;
 use crate::providers::screentime::format_duration_short;
 use crate::providers::weather::WeatherState;
+use crate::settings::CollapsedStyle;
 use crate::ui::{
     AiSubView, DipRect, IslandLayout, IslandTab, CAL_QUICK_NOTES, CANVAS_HEIGHT_DIP,
     CANVAS_WIDTH_DIP, TODO_PRESETS,
@@ -309,13 +310,60 @@ impl DCompRenderer {
                 self.brush.SetColor(&rgba(0.047, 0.055, 0.082, 0.94));
                 self.d2d_ctx.FillRoundedRectangle(&pill_rounded, &self.brush);
 
+                // Audio-reactive dual-tone ambient light bloom inside the pill.
+                if let Some(((r1, g1, b1), (r2, g2, b2), intensity)) = state.ambient_light() {
+                    let pill_h = layout.pill.bottom - layout.pill.top;
+                    if pill_h >= 14.0 {
+                        // Soft ambient wash inside pill.
+                        self.brush.SetColor(&rgba(r1, g1, b1, 0.08 * intensity));
+                        self.d2d_ctx.FillRoundedRectangle(&pill_rounded, &self.brush);
+
+                        // Inner diffused bloom rings (never spill outside pill corners).
+                        let bloom_outer = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: layout.pill.left + 3.0,
+                                top: layout.pill.top + 3.0,
+                                right: layout.pill.right - 3.0,
+                                bottom: layout.pill.bottom - 3.0,
+                            },
+                            radiusX: (layout.radius - 3.0).max(1.0),
+                            radiusY: (layout.radius - 3.0).max(1.0),
+                        };
+                        self.brush.SetColor(&rgba(r2, g2, b2, 0.16 * intensity));
+                        self.d2d_ctx.DrawRoundedRectangle(
+                            &bloom_outer,
+                            &self.brush,
+                            4.5 + 3.0 * intensity,
+                            None,
+                        );
+
+                        let bloom_mid = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: layout.pill.left + 1.5,
+                                top: layout.pill.top + 1.5,
+                                right: layout.pill.right - 1.5,
+                                bottom: layout.pill.bottom - 1.5,
+                            },
+                            radiusX: (layout.radius - 1.5).max(1.0),
+                            radiusY: (layout.radius - 1.5).max(1.0),
+                        };
+                        self.brush.SetColor(&rgba(r1, g1, b1, 0.34 * intensity));
+                        self.d2d_ctx.DrawRoundedRectangle(
+                            &bloom_mid,
+                            &self.brush,
+                            2.2 + 1.2 * intensity,
+                            None,
+                        );
+                    }
+                }
+
                 if hover_boost > 0.01 {
                     self.brush
                         .SetColor(&rgba(ar, ag, ab, 0.055 * hover_boost));
                     self.d2d_ctx.FillRoundedRectangle(&pill_rounded, &self.brush);
                 }
 
-                // Crisp 1 DIP rim highlight.
+                // Crisp 1 DIP rim highlight (tinted by reactive ambient light when enabled).
                 let rim_rounded = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: layout.pill.left + 0.5,
@@ -326,21 +374,47 @@ impl DCompRenderer {
                     radiusX: (layout.radius - 0.5).max(1.0),
                     radiusY: (layout.radius - 0.5).max(1.0),
                 };
-                self.brush
-                    .SetColor(&rgba(1.0, 1.0, 1.0, 0.12 + 0.10 * hover_boost));
-                self.d2d_ctx.DrawRoundedRectangle(&rim_rounded, &self.brush, 1.0, None);
-
-                // Collapsed mode strip.
-                let collapsed_alpha = (1.0 - layout.expand_t * 2.4).clamp(0.0, 1.0);
-                if collapsed_alpha > 0.02 {
-                    self.draw_collapsed_strip(state, layout, ar, ag, ab, collapsed_alpha);
+                if let Some(((r1, g1, b1), _, intensity)) = state.ambient_light() {
+                    self.brush
+                        .SetColor(&rgba(r1, g1, b1, (0.35 + 0.58 * intensity).min(0.95)));
+                    self.d2d_ctx.DrawRoundedRectangle(
+                        &rim_rounded,
+                        &self.brush,
+                        1.0 + 0.8 * intensity,
+                        None,
+                    );
+                } else {
+                    self.brush
+                        .SetColor(&rgba(1.0, 1.0, 1.0, 0.12 + 0.10 * hover_boost));
+                    self.d2d_ctx.DrawRoundedRectangle(&rim_rounded, &self.brush, 1.0, None);
                 }
 
-                // Draw pet eyes in collapsed mode, or inside Home / Focus expanded tabs.
-                let show_pet = layout.expand_t < 0.35
-                    || matches!(state.active_tab, IslandTab::Home | IslandTab::Focus);
-                if show_pet {
-                    self.draw_pet_eyes(state, layout, &eye_frame, ar, ag, ab);
+                // Collapsed mode strip (skipped in ultra-thin bar resting state).
+                let pill_h = layout.pill.bottom - layout.pill.top;
+                if pill_h < 14.0 {
+                    let bar_line = DipRect {
+                        left: layout.pill.left + 16.0,
+                        top: layout.pill.top + (pill_h - 2.2) * 0.5,
+                        right: layout.pill.right - 16.0,
+                        bottom: layout.pill.top + (pill_h + 2.2) * 0.5,
+                    };
+                    if let Some(((r1, g1, b1), _, intensity)) = state.ambient_light() {
+                        self.fill_round_rect(bar_line, 1.1, rgba(r1, g1, b1, 0.45 + 0.55 * intensity));
+                    } else {
+                        self.fill_round_rect(bar_line, 1.1, rgba(ar, ag, ab, 0.80));
+                    }
+                } else {
+                    let collapsed_alpha = (1.0 - layout.expand_t * 2.4).clamp(0.0, 1.0);
+                    if collapsed_alpha > 0.02 {
+                        self.draw_collapsed_strip(state, layout, ar, ag, ab, collapsed_alpha);
+                    }
+
+                    // Draw pet eyes in collapsed mode, or inside Home / Focus expanded tabs.
+                    let show_pet = layout.expand_t < 0.35
+                        || matches!(state.active_tab, IslandTab::Home | IslandTab::Focus);
+                    if show_pet {
+                        self.draw_pet_eyes(state, layout, &eye_frame, ar, ag, ab);
+                    }
                 }
 
                 // Expanded mode header tabs and body content.
@@ -408,8 +482,26 @@ impl DCompRenderer {
             }
             return;
         }
+        if state.store.collapsed_style == CollapsedStyle::EyesOnly
+            && !state.has_active_notif_toast()
+        {
+            unsafe {
+                self.brush.SetColor(&rgba(ar, ag, ab, 0.85 * alpha));
+                let dot = D2D1_ELLIPSE {
+                    point: vec2(
+                        layout.pill.right - 13.0,
+                        (layout.pill.top + layout.pill.bottom) * 0.5,
+                    ),
+                    radiusX: 2.5,
+                    radiusY: 2.5,
+                };
+                self.d2d_ctx.FillEllipse(&dot, &self.brush);
+            }
+            return;
+        }
         if state.media.has_track() {
-            let media_rect = to_d2d_rect(layout.collapsed_media_rect);
+            let mut media_rect = to_d2d_rect(layout.collapsed_media_rect);
+            media_rect.right = (media_rect.right - 18.0).max(media_rect.left + 20.0);
             let (active_line, _) = state.active_lyrics();
             let (text, color) = match active_line {
                 Some(line) => (line, rgba(0.97, 0.99, 1.0, 0.96 * alpha)),
@@ -556,13 +648,110 @@ impl DCompRenderer {
                 }
             }
 
+            // Ambient light toggle button (glowing sun/halo icon).
+            let ax = (layout.ambient_hit.left + layout.ambient_hit.right) * 0.5;
+            let ay = (layout.ambient_hit.top + layout.ambient_hit.bottom) * 0.5;
+            let (amb_bg, amb_fg) = if let Some(((r1, g1, b1), _, intensity)) = state.ambient_light() {
+                (
+                    rgba(r1, g1, b1, (0.20 + 0.25 * intensity) * alpha),
+                    rgba(r1, g1, b1, alpha),
+                )
+            } else {
+                (
+                    rgba(1.0, 1.0, 1.0, 0.08 * alpha),
+                    rgba(0.62, 0.68, 0.78, 0.78 * alpha),
+                )
+            };
+            self.fill_round_rect(layout.ambient_hit, 10.0, amb_bg);
+            self.brush.SetColor(&amb_fg);
+            let amb_ring = D2D1_ELLIPSE {
+                point: vec2(ax, ay),
+                radiusX: 4.5,
+                radiusY: 4.5,
+            };
+            self.d2d_ctx.DrawEllipse(&amb_ring, &self.brush, 1.4, None);
+            let amb_core = D2D1_ELLIPSE {
+                point: vec2(ax, ay),
+                radiusX: 1.9,
+                radiusY: 1.9,
+            };
+            self.d2d_ctx.FillEllipse(&amb_core, &self.brush);
+
+            // Lock button (padlock icon).
+            let lx = (layout.lock_hit.left + layout.lock_hit.right) * 0.5;
+            let ly = (layout.lock_hit.top + layout.lock_hit.bottom) * 0.5;
+            let lock_bg = if state.store.is_locked {
+                rgba(0.99, 0.78, 0.35, 0.25 * alpha)
+            } else {
+                rgba(1.0, 1.0, 1.0, 0.08 * alpha)
+            };
+            self.fill_round_rect(layout.lock_hit, 10.0, lock_bg);
+            let lock_fg = if state.store.is_locked {
+                rgba(0.99, 0.82, 0.40, 0.96 * alpha)
+            } else {
+                rgba(0.84, 0.88, 0.96, 0.85 * alpha)
+            };
+            let body_r = DipRect {
+                left: lx - 4.0,
+                top: ly - 0.5,
+                right: lx + 4.0,
+                bottom: ly + 5.0,
+            };
+            self.fill_round_rect(body_r, 1.5, lock_fg);
+            self.brush.SetColor(&lock_fg);
+            let _ = self.d2d_ctx.DrawLine(
+                vec2(lx - 2.5, ly - 0.5),
+                vec2(lx - 2.5, ly - 3.5),
+                &self.brush,
+                1.4,
+                &self.round_stroke,
+            );
+            let _ = self.d2d_ctx.DrawLine(
+                vec2(lx - 2.5, ly - 3.5),
+                vec2(lx + 2.5, ly - 3.5),
+                &self.brush,
+                1.4,
+                &self.round_stroke,
+            );
+            if state.store.is_locked {
+                let _ = self.d2d_ctx.DrawLine(
+                    vec2(lx + 2.5, ly - 3.5),
+                    vec2(lx + 2.5, ly - 0.5),
+                    &self.brush,
+                    1.4,
+                    &self.round_stroke,
+                );
+            }
+
+            // Reorient button (snap back to top-center target icon).
+            let rx = (layout.reorient_hit.left + layout.reorient_hit.right) * 0.5;
+            let ry = (layout.reorient_hit.top + layout.reorient_hit.bottom) * 0.5;
+            self.fill_round_rect(
+                layout.reorient_hit,
+                10.0,
+                rgba(1.0, 1.0, 1.0, 0.08 * alpha),
+            );
+            self.brush.SetColor(&rgba(0.86, 0.90, 0.98, 0.88 * alpha));
+            let ring = D2D1_ELLIPSE {
+                point: vec2(rx, ry),
+                radiusX: 4.0,
+                radiusY: 4.0,
+            };
+            self.d2d_ctx.DrawEllipse(&ring, &self.brush, 1.3, None);
+            let dot = D2D1_ELLIPSE {
+                point: vec2(rx, ry),
+                radiusX: 1.3,
+                radiusY: 1.3,
+            };
+            self.d2d_ctx.FillEllipse(&dot, &self.brush);
+
             // Collapse chevron ("^").
             let cx = (layout.collapse_hit.left + layout.collapse_hit.right) * 0.5;
             let cy = (layout.collapse_hit.top + layout.collapse_hit.bottom) * 0.5;
             let btn = D2D1_ELLIPSE {
                 point: vec2(cx, cy),
-                radiusX: 10.5,
-                radiusY: 10.5,
+                radiusX: 10.0,
+                radiusY: 10.0,
             };
             self.brush.SetColor(&rgba(1.0, 1.0, 1.0, 0.08 * alpha));
             self.d2d_ctx.FillEllipse(&btn, &self.brush);
@@ -670,14 +859,14 @@ impl DCompRenderer {
                 );
                 let vitals_box = DipRect {
                     left: layout.home_text_rect.left,
-                    top: layout.body.top + 46.0,
+                    top: layout.body.top + 42.0,
                     right: layout.body.right,
-                    bottom: layout.body.top + 86.0,
+                    bottom: layout.body.top + 78.0,
                 };
                 self.fill_round_rect(vitals_box, 10.0, rgba(1.0, 1.0, 1.0, 0.05 * alpha));
                 let vrect = D2D_RECT_F {
                     left: vitals_box.left + 10.0,
-                    top: vitals_box.top + 11.0,
+                    top: vitals_box.top + 10.0,
                     right: vitals_box.right - 10.0,
                     bottom: vitals_box.bottom,
                 };
@@ -687,6 +876,27 @@ impl DCompRenderer {
                     &vrect,
                     rgba(0.84, 0.88, 0.95, 0.88 * alpha),
                 );
+
+                // Collapsed style switcher: Standard / Eyes Only / Thin Bar.
+                let style_labels = ["Standard", "Eyes Only", "Thin Bar"];
+                let styles = [
+                    CollapsedStyle::Standard,
+                    CollapsedStyle::EyesOnly,
+                    CollapsedStyle::ThinBar,
+                ];
+                for (i, rect) in layout.home_style_btns.iter().enumerate() {
+                    let active = state.store.collapsed_style == styles[i];
+                    self.draw_pill_button(
+                        *rect,
+                        style_labels[i],
+                        if active {
+                            rgba(ar, ag, ab, 0.24 * alpha)
+                        } else {
+                            rgba(1.0, 1.0, 1.0, 0.07 * alpha)
+                        },
+                        rgba(0.95, 0.98, 1.0, alpha),
+                    );
+                }
 
                 // Quick shortcut buttons.
                 self.draw_pill_button(

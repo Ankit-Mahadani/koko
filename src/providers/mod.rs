@@ -1,5 +1,6 @@
 //! Event-driven Windows SMTC media provider and LRCLIB lyrics integration.
 
+pub mod audio;
 pub mod clipboard;
 pub mod lyrics;
 pub mod metrics;

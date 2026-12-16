@@ -84,10 +84,21 @@ pub struct ScreenTimeEntry {
     pub is_ai: bool,
 }
 
+/// Collapsed appearance preset for the Dynamic Island.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CollapsedStyle {
+    Standard,
+    EyesOnly,
+    ThinBar,
+}
+
 /// Persistent user state stored in `%LOCALAPPDATA%\Koko\state.txt`.
 #[derive(Debug, Clone)]
 pub struct KokoStore {
     pub window_pos: Option<(i32, i32)>,
+    pub is_locked: bool,
+    pub collapsed_style: CollapsedStyle,
+    pub ambient_light_enabled: bool,
     pub recent_capture_enabled: bool,
     pub focus_minutes: u32,
     pub metrics_enabled: [bool; 5],
@@ -108,6 +119,9 @@ impl Default for KokoStore {
     fn default() -> Self {
         Self {
             window_pos: None,
+            is_locked: false,
+            collapsed_style: CollapsedStyle::Standard,
+            ambient_light_enabled: true,
             recent_capture_enabled: false,
             focus_minutes: 25,
             metrics_enabled: [true, true, true, true, true],
@@ -147,6 +161,9 @@ impl KokoStore {
 
         let mut store = Self {
             window_pos: None,
+            is_locked: false,
+            collapsed_style: CollapsedStyle::Standard,
+            ambient_light_enabled: true,
             recent_capture_enabled: false,
             focus_minutes: 25,
             metrics_enabled: [true, true, true, true, true],
@@ -170,6 +187,19 @@ impl KokoStore {
                     if let (Ok(x), Ok(y)) = (parts[1].parse::<i32>(), parts[2].parse::<i32>()) {
                         store.window_pos = Some((x, y));
                     }
+                }
+                Some("LOCK") if parts.len() >= 2 => {
+                    store.is_locked = parts[1] == "1";
+                }
+                Some("STYLE") if parts.len() >= 2 => {
+                    store.collapsed_style = match parts[1] {
+                        "eyes" => CollapsedStyle::EyesOnly,
+                        "thin" => CollapsedStyle::ThinBar,
+                        _ => CollapsedStyle::Standard,
+                    };
+                }
+                Some("AMBIENT") if parts.len() >= 2 => {
+                    store.ambient_light_enabled = parts[1] == "1";
                 }
                 Some("RECENT_OPT_IN") if parts.len() >= 2 => {
                     store.recent_capture_enabled = parts[1] == "1";
@@ -266,6 +296,16 @@ impl KokoStore {
         if let Some((x, y)) = self.window_pos {
             out.push_str(&format!("POS\t{x}\t{y}\n"));
         }
+        out.push_str(&format!("LOCK\t{}\n", b01(self.is_locked)));
+        out.push_str(&format!(
+            "STYLE\t{}\n",
+            match self.collapsed_style {
+                CollapsedStyle::Standard => "std",
+                CollapsedStyle::EyesOnly => "eyes",
+                CollapsedStyle::ThinBar => "thin",
+            }
+        ));
+        out.push_str(&format!("AMBIENT\t{}\n", b01(self.ambient_light_enabled)));
         out.push_str(&format!(
             "RECENT_OPT_IN\t{}\n",
             if self.recent_capture_enabled { "1" } else { "0" }

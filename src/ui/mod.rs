@@ -65,11 +65,15 @@ pub enum HitZone {
     None,
     Island,
     Pet,
+    AmbientButton,
+    LockButton,
+    ReorientButton,
     CollapseButton,
     Tab(IslandTab),
     MediaPrev,
     MediaPlayPause,
     MediaNext,
+    HomeStyle(usize),
     HomeStartFocus,
     HomeBreathe,
     StatToggle(usize),
@@ -132,7 +136,7 @@ impl DipRect {
 }
 
 /// Fixed canvas bounds in DIPs used to keep the swapchain constant without resize jitter.
-pub const CANVAS_WIDTH_DIP: f32 = 468.0;
+pub const CANVAS_WIDTH_DIP: f32 = 476.0;
 pub const CANVAS_HEIGHT_DIP: f32 = 264.0;
 pub const TOP_MARGIN_DIP: f32 = 8.0;
 pub const PILL_TOP_INSET_DIP: f32 = 2.0;
@@ -140,6 +144,14 @@ pub const PILL_TOP_INSET_DIP: f32 = 2.0;
 pub const COLLAPSED_W_DIP: f32 = 152.0;
 pub const COLLAPSED_H_DIP: f32 = 36.0;
 pub const COLLAPSED_RADIUS_DIP: f32 = 18.0;
+
+pub const COLLAPSED_EYES_W_DIP: f32 = 112.0;
+pub const COLLAPSED_EYES_H_DIP: f32 = 32.0;
+pub const COLLAPSED_EYES_RADIUS_DIP: f32 = 16.0;
+
+pub const THIN_BAR_W_DIP: f32 = 116.0;
+pub const THIN_BAR_H_DIP: f32 = 7.0;
+pub const THIN_BAR_RADIUS_DIP: f32 = 3.5;
 
 pub const COLLAPSED_FOCUS_W_DIP: f32 = 216.0;
 pub const COLLAPSED_FOCUS_H_DIP: f32 = 38.0;
@@ -151,7 +163,7 @@ pub const COLLAPSED_NOTIF_W_DIP: f32 = 344.0;
 pub const COLLAPSED_MEDIA_H_DIP: f32 = 38.0;
 pub const COLLAPSED_MEDIA_RADIUS_DIP: f32 = 19.0;
 
-pub const EXPANDED_W_DIP: f32 = 448.0;
+pub const EXPANDED_W_DIP: f32 = 456.0;
 pub const EXPANDED_H_DIP: f32 = 248.0;
 pub const EXPANDED_RADIUS_DIP: f32 = 26.0;
 
@@ -180,6 +192,9 @@ pub struct IslandLayout {
     pub pet_center_y: f32,
     pub pet_scale: f32,
     pub pet_hit: DipRect,
+    pub ambient_hit: DipRect,
+    pub lock_hit: DipRect,
+    pub reorient_hit: DipRect,
     pub collapse_hit: DipRect,
     pub tabs: [DipRect; 10],
     pub body: DipRect,
@@ -190,6 +205,7 @@ pub struct IslandLayout {
     pub prev_hit: DipRect,
     pub play_pause_hit: DipRect,
     pub next_hit: DipRect,
+    pub home_style_btns: [DipRect; 3],
     pub home_focus_btn: DipRect,
     pub home_breathe_btn: DipRect,
     // Stats tab
@@ -286,10 +302,28 @@ impl IslandLayout {
         };
 
         let collapse_hit = DipRect {
-            left: pill.right - 34.0,
+            left: pill.right - 32.0,
             top: pill.top + 10.0,
-            right: pill.right - 10.0,
-            bottom: pill.top + 32.0,
+            right: pill.right - 12.0,
+            bottom: pill.top + 30.0,
+        };
+        let reorient_hit = DipRect {
+            left: collapse_hit.left - 24.0,
+            top: pill.top + 10.0,
+            right: collapse_hit.left - 4.0,
+            bottom: pill.top + 30.0,
+        };
+        let lock_hit = DipRect {
+            left: reorient_hit.left - 24.0,
+            top: pill.top + 10.0,
+            right: reorient_hit.left - 4.0,
+            bottom: pill.top + 30.0,
+        };
+        let ambient_hit = DipRect {
+            left: lock_hit.left - 24.0,
+            top: pill.top + 10.0,
+            right: lock_hit.left - 4.0,
+            bottom: pill.top + 30.0,
         };
 
         let dummy_rect = DipRect {
@@ -299,12 +333,12 @@ impl IslandLayout {
             bottom: 0.0,
         };
         let mut tabs = [dummy_rect; 10];
-        let tab_w = 74.0;
-        let tab_gap = 5.0;
+        let tab_w = 63.0;
+        let tab_gap = 4.0;
         for (i, slot) in tabs.iter_mut().enumerate() {
             let row = (i / 5) as f32;
             let col = (i % 5) as f32;
-            let x0 = pill.left + 16.0 + col * (tab_w + tab_gap);
+            let x0 = pill.left + 14.0 + col * (tab_w + tab_gap);
             let y0 = pill.top + 10.0 + row * 24.0;
             *slot = DipRect {
                 left: x0,
@@ -361,6 +395,17 @@ impl IslandLayout {
             right: play_pause_hit.right + 40.0,
             bottom: controls_bottom,
         };
+        let mut home_style_btns = [dummy_rect; 3];
+        let style_w = (body.right - home_text_rect.left - 10.0) / 3.0;
+        for (i, slot) in home_style_btns.iter_mut().enumerate() {
+            let x0 = home_text_rect.left + (i as f32) * (style_w + 5.0);
+            *slot = DipRect {
+                left: x0,
+                top: body.bottom - 62.0,
+                right: x0 + style_w,
+                bottom: body.bottom - 42.0,
+            };
+        }
         let home_focus_btn = DipRect {
             left: home_text_rect.left,
             top: body.bottom - 34.0,
@@ -735,6 +780,9 @@ impl IslandLayout {
             pet_center_y,
             pet_scale,
             pet_hit,
+            ambient_hit,
+            lock_hit,
+            reorient_hit,
             collapse_hit,
             tabs,
             body,
@@ -744,6 +792,7 @@ impl IslandLayout {
             prev_hit,
             play_pause_hit,
             next_hit,
+            home_style_btns,
             home_focus_btn,
             home_breathe_btn,
             stat_toggles,
@@ -884,6 +933,15 @@ impl IslandLayout {
         if self.collapse_hit.contains(x, y) {
             return HitZone::CollapseButton;
         }
+        if self.reorient_hit.contains(x, y) {
+            return HitZone::ReorientButton;
+        }
+        if self.lock_hit.contains(x, y) {
+            return HitZone::LockButton;
+        }
+        if self.ambient_hit.contains(x, y) {
+            return HitZone::AmbientButton;
+        }
         for (idx, rect) in self.tabs.iter().enumerate() {
             if rect.contains(x, y) {
                 return HitZone::Tab(IslandTab::ALL[idx]);
@@ -903,6 +961,11 @@ impl IslandLayout {
                         return HitZone::MediaNext;
                     }
                 } else {
+                    for (i, r) in self.home_style_btns.iter().enumerate() {
+                        if r.contains(x, y) {
+                            return HitZone::HomeStyle(i);
+                        }
+                    }
                     if self.home_focus_btn.contains(x, y) {
                         return HitZone::HomeStartFocus;
                     }

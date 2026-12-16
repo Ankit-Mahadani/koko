@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use crate::pet::{Mood, PetState};
+use crate::providers::audio::AudioLevelSnapshot;
 use crate::providers::lyrics::{
     active_lines_at, classify_song_sentiment, LyricsData, LyricsState, SongSentiment,
 };
@@ -13,13 +14,17 @@ use crate::providers::screentime::{classify_ai_app, pretty_exe_label};
 use crate::providers::weather::WeatherState;
 use crate::providers::{MediaCommand, MediaSnapshot};
 use crate::render::Spring;
-use crate::settings::{AppShortcut, CalEvent, KokoStore, RingLogger, ScreenTimeEntry, TodoItem};
+use crate::settings::{
+    AppShortcut, CalEvent, CollapsedStyle, KokoStore, RingLogger, ScreenTimeEntry, TodoItem,
+};
 use crate::ui::{
     collapsed_metrics_width, AiSubView, HitZone, IslandLayout, IslandMode, IslandTab,
-    CAL_QUICK_NOTES, COLLAPSED_FOCUS_H_DIP, COLLAPSED_FOCUS_RADIUS_DIP, COLLAPSED_FOCUS_W_DIP,
-    COLLAPSED_H_DIP, COLLAPSED_MEDIA_H_DIP, COLLAPSED_MEDIA_RADIUS_DIP, COLLAPSED_MEDIA_W_DIP,
+    CAL_QUICK_NOTES, COLLAPSED_EYES_H_DIP, COLLAPSED_EYES_RADIUS_DIP, COLLAPSED_EYES_W_DIP,
+    COLLAPSED_FOCUS_H_DIP, COLLAPSED_FOCUS_RADIUS_DIP, COLLAPSED_FOCUS_W_DIP, COLLAPSED_H_DIP,
+    COLLAPSED_MEDIA_H_DIP, COLLAPSED_MEDIA_RADIUS_DIP, COLLAPSED_MEDIA_W_DIP,
     COLLAPSED_NOTIF_W_DIP, COLLAPSED_RADIUS_DIP, COLLAPSED_W_DIP, COLLAPSED_WEATHER_W_DIP,
-    EXPANDED_H_DIP, EXPANDED_RADIUS_DIP, EXPANDED_W_DIP, TODO_PRESETS,
+    EXPANDED_H_DIP, EXPANDED_RADIUS_DIP, EXPANDED_W_DIP, THIN_BAR_H_DIP, THIN_BAR_RADIUS_DIP,
+    THIN_BAR_W_DIP, TODO_PRESETS,
 };
 
 const BORED_IDLE_MS: u32 = 18_000;
@@ -48,6 +53,7 @@ pub enum UiAction {
     DismissNotification(u32),
     ClearNotifications,
     CopyClipboard(String),
+    ReorientPosition,
 }
 
 /// Snapshot of local date/time from Windows `GetLocalTime`.
@@ -243,6 +249,11 @@ pub struct AppState {
     pub ai_sub_view: AiSubView,
     pub is_visible: bool,
     pub is_hovered: bool,
+    pub thin_peek_active: bool,
+    thin_leave_at: Option<Instant>,
+    pub audio: AudioLevelSnapshot,
+    pub ambient_energy: f32,
+    pub ambient_hue: f32,
     pub pet: PetState,
     pub media: MediaSnapshot,
     pub lyrics: LyricsState,
@@ -302,6 +313,11 @@ impl AppState {
             ai_sub_view: AiSubView::AiUsage,
             is_visible: true,
             is_hovered: false,
+            thin_peek_active: false,
+            thin_leave_at: None,
+            audio: AudioLevelSnapshot::default(),
+            ambient_energy: 0.0,
+            ambient_hue: 195.0,
             pet: PetState::new(),
             media: MediaSnapshot::default(),
             lyrics: LyricsState::Idle,
@@ -369,8 +385,25 @@ impl AppState {
             .is_some_and(|(_, until)| Instant::now() < *until)
     }
 
+    /// Returns true if the island is currently collapsed into the ultra-thin top bar.
+    pub fn is_thin_resting(&self) -> bool {
+        self.mode == IslandMode::Collapsed
+            && self.store.collapsed_style == CollapsedStyle::ThinBar
+            && !self.thin_peek_active
+            && !self.has_active_notif_toast()
+    }
+
     /// Returns true if the collapsed pill currently displays text/stats beside Koko's eyes.
     pub fn has_collapsed_content(&self) -> bool {
+        if self.is_thin_resting() {
+            return false;
+        }
+        if self.mode == IslandMode::Collapsed
+            && self.store.collapsed_style == CollapsedStyle::EyesOnly
+            && !self.has_active_notif_toast()
+        {
+            return false;
+        }
         self.has_active_notif_toast()
             || self.media.has_track()
             || self.focus.running
@@ -386,6 +419,23 @@ impl AppState {
             && (self.store.stats_in_pill
                 || (self.mode == IslandMode::Expanded
                     && matches!(self.active_tab, IslandTab::Stats | IslandTab::Home)))
+    }
+
+    /// Returns true when the Core Audio peak meter should sample system audio.
+    pub fn wants_audio_metering(&self) -> bool {
+        self.is_visible && self.store.ambient_light_enabled
+    }
+
+    /// Computes primary and secondary reactive ambient light colors plus intensity `0..1`.
+    pub fn ambient_light(&self) -> Option<((f32, f32, f32), (f32, f32, f32), f32)> {
+        if !self.store.ambient_light_enabled {
+            return None;
+        }
+        let intensity = (0.12 + self.ambient_energy * 0.88).clamp(0.12, 1.0);
+        let c1 = hsl_to_rgb(self.ambient_hue, 0.86, 0.58);
+        let stereo_shift = 44.0 + (self.audio.right - self.audio.left).abs() * 70.0;
+        let c2 = hsl_to_rgb((self.ambient_hue + stereo_shift) % 360.0, 0.88, 0.60);
+        Some((c1, c2, intensity))
     }
 
     /// Computes the current animated layout in DIPs.
@@ -560,6 +610,13 @@ impl AppState {
                 self.sync_targets();
             }
         }
+        if let Some(leave_at) = self.thin_leave_at {
+            if now >= leave_at {
+                self.thin_leave_at = None;
+                self.thin_peek_active = false;
+                self.sync_targets();
+            }
+        }
         if let Some(until) = self.clip_copied_flash_until {
             if now >= until {
                 self.clip_copied_flash_until = None;
@@ -585,6 +642,26 @@ impl AppState {
         if self.media.is_playing {
             self.media_phase = (self.media_phase + dt * 5.2) % std::f32::consts::TAU;
         }
+
+        if self.store.ambient_light_enabled {
+            let target_e = (self.audio.peak * 1.25 + self.audio.beat * 0.45).clamp(0.0, 1.0);
+            let rate = if target_e > self.ambient_energy {
+                20.0
+            } else {
+                5.5
+            };
+            let alpha = 1.0 - (-rate * dt).exp();
+            self.ambient_energy += (target_e - self.ambient_energy) * alpha;
+            if self.ambient_energy < 0.005 && target_e == 0.0 {
+                self.ambient_energy = 0.0;
+            }
+            if self.ambient_energy > 0.01 {
+                let speed = 22.0 + self.ambient_energy * 170.0 + self.audio.beat * 260.0;
+                self.ambient_hue = (self.ambient_hue + dt * speed) % 360.0;
+            }
+        } else {
+            self.ambient_energy = 0.0;
+        }
         action
     }
 
@@ -595,6 +672,8 @@ impl AppState {
                 || self.focus.running
                 || self.breathe.active
                 || self.has_active_notif_toast()
+                || self.thin_leave_at.is_some()
+                || (self.store.ambient_light_enabled && self.ambient_energy > 0.01)
                 || !self.width.is_settled()
                 || !self.height.is_settled()
                 || !self.radius.is_settled()
@@ -629,6 +708,21 @@ impl AppState {
     /// Updates real-time telemetry metrics snapshot.
     pub fn set_metrics(&mut self, next: MetricsSnapshot) {
         self.metrics = next;
+    }
+
+    /// Updates real-time system audio peak levels for reactive ambient light.
+    pub fn set_audio_level(&mut self, next: AudioLevelSnapshot) {
+        self.audio = next;
+    }
+
+    /// Toggles audio-reactive ambient light on or off.
+    pub fn toggle_ambient_light(&mut self) {
+        self.store.ambient_light_enabled = !self.store.ambient_light_enabled;
+        if !self.store.ambient_light_enabled {
+            self.ambient_energy = 0.0;
+        }
+        self.store.save();
+        self.reset_clock();
     }
 
     /// Updates `wttr.in` weather state and triggers angry mood on weather fetch error.
@@ -869,10 +963,32 @@ impl AppState {
                 self.reset_clock();
                 UiAction::None
             }
+            HitZone::AmbientButton => {
+                self.toggle_ambient_light();
+                UiAction::None
+            }
+            HitZone::LockButton => {
+                self.toggle_lock();
+                UiAction::None
+            }
+            HitZone::ReorientButton => {
+                self.reset_saved_position();
+                self.pet.on_pet();
+                UiAction::ReorientPosition
+            }
             HitZone::CollapseButton => {
                 self.active_input = None;
                 self.set_mode(IslandMode::Collapsed);
                 UiAction::EnableKeyboardInput(false)
+            }
+            HitZone::HomeStyle(idx) => {
+                let style = match idx {
+                    1 => CollapsedStyle::EyesOnly,
+                    2 => CollapsedStyle::ThinBar,
+                    _ => CollapsedStyle::Standard,
+                };
+                self.set_collapsed_style(style);
+                UiAction::None
             }
             HitZone::Tab(tab) => {
                 self.active_tab = tab;
@@ -1355,8 +1471,48 @@ impl AppState {
         self.set_mode(next);
     }
 
+    /// Updates collapsed appearance style (`Standard`, `EyesOnly`, `ThinBar`).
+    pub fn set_collapsed_style(&mut self, style: CollapsedStyle) {
+        self.store.collapsed_style = style;
+        self.thin_peek_active = false;
+        self.thin_leave_at = None;
+        self.store.save();
+        self.sync_targets();
+        self.reset_clock();
+    }
+
+    /// Toggles drag-lock state.
+    pub fn toggle_lock(&mut self) {
+        self.store.is_locked = !self.store.is_locked;
+        self.store.save();
+        self.pet.on_pet();
+        self.reset_clock();
+    }
+
+    /// Handles cursor proximity when in `ThinBar` minimized mode.
+    pub fn on_thin_proximity(&mut self, near: bool) {
+        if self.mode != IslandMode::Collapsed || self.store.collapsed_style != CollapsedStyle::ThinBar {
+            return;
+        }
+        if near {
+            self.thin_leave_at = None;
+            if !self.thin_peek_active {
+                self.thin_peek_active = true;
+                self.sync_targets();
+                self.reset_clock();
+            }
+        } else if self.thin_peek_active && self.thin_leave_at.is_none() {
+            self.thin_leave_at = Some(Instant::now() + Duration::from_millis(380));
+            self.reset_clock();
+        }
+    }
+
     pub fn set_mode(&mut self, mode: IslandMode) {
         self.mode = mode;
+        if mode == IslandMode::Collapsed {
+            self.thin_peek_active = false;
+            self.thin_leave_at = None;
+        }
         self.sync_targets();
         self.logger.push(match mode {
             IslandMode::Collapsed => "island collapsed",
@@ -1374,6 +1530,14 @@ impl AppState {
             self.width.target = COLLAPSED_NOTIF_W_DIP;
             self.height.target = COLLAPSED_MEDIA_H_DIP;
             self.radius.target = COLLAPSED_MEDIA_RADIUS_DIP;
+        } else if self.store.collapsed_style == CollapsedStyle::ThinBar && !self.thin_peek_active {
+            self.width.target = THIN_BAR_W_DIP;
+            self.height.target = THIN_BAR_H_DIP;
+            self.radius.target = THIN_BAR_RADIUS_DIP;
+        } else if self.store.collapsed_style == CollapsedStyle::EyesOnly {
+            self.width.target = COLLAPSED_EYES_W_DIP;
+            self.height.target = COLLAPSED_EYES_H_DIP;
+            self.radius.target = COLLAPSED_EYES_RADIUS_DIP;
         } else if self.media.has_track() {
             self.width.target = COLLAPSED_MEDIA_W_DIP;
             self.height.target = COLLAPSED_MEDIA_H_DIP;
@@ -1495,6 +1659,22 @@ pub fn month_name(month: u8) -> &'static str {
         12 => "Dec",
         _ => "---",
     }
+}
+
+fn hsl_to_rgb(h_deg: f32, s: f32, l: f32) -> (f32, f32, f32) {
+    let h = ((h_deg % 360.0) + 360.0) % 360.0;
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = l - c * 0.5;
+    let (r1, g1, b1) = match h {
+        h if h < 60.0 => (c, x, 0.0),
+        h if h < 120.0 => (x, c, 0.0),
+        h if h < 180.0 => (0.0, c, x),
+        h if h < 240.0 => (0.0, x, c),
+        h if h < 300.0 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    (r1 + m, g1 + m, b1 + m)
 }
 
 #[cfg(test)]
