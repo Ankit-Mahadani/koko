@@ -1,20 +1,36 @@
 //! Screen time tracking, running AI app detection, and Codex local rate-limit inspection.
 
 use std::collections::HashSet;
+use std::ffi::{CStr, CString};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::CloseHandle;
+use windows::core::w;
+use windows::Win32::Foundation::{CloseHandle, FreeLibrary};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 use super::net::find_json_value_start;
+
+fn is_background_helper_stem(lower: &str) -> bool {
+    lower.contains("sandbox")
+        || lower.contains("crashpad")
+        || lower.contains("updater")
+        || lower.contains("-service")
+        || lower.contains("_service")
+        || lower.ends_with("service")
+        || lower.ends_with("helper")
+}
 
 /// Recognizes known AI model apps, coding agents, and local LLM runners by executable stem.
 pub fn classify_ai_app(exe_stem: &str) -> Option<&'static str> {
     let lower = exe_stem.to_ascii_lowercase();
+    if is_background_helper_stem(&lower) {
+        return None;
+    }
     if lower.contains("antigravity") {
         Some("Antigravity")
     } else if lower.contains("codex") {
@@ -159,40 +175,53 @@ pub fn format_duration_short(secs: u32) -> String {
     }
 }
 
-/// Checks `~/.codex/sessions` for the newest `rate_limits.primary.used_percent` reported by Codex CLI.
+/// Checks `~/.codex/sessions` (and `archived_sessions`) for the newest `rate_limits.primary.used_percent`.
 pub fn read_codex_used_percent() -> Option<u8> {
     let home = std::env::var_os("USERPROFILE").map(PathBuf::from)?;
-    let sessions_dir = home.join(".codex").join("sessions");
-    if !sessions_dir.is_dir() {
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for folder in ["sessions", "archived_sessions"] {
+        let dir = home.join(".codex").join(folder);
+        if dir.is_dir() {
+            collect_nonempty_jsonl(&dir, 4, &mut files);
+        }
+    }
+    if files.is_empty() {
         return None;
     }
+    files.sort_by(|a, b| b.0.cmp(&a.0));
 
-    let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
-    collect_newest_jsonl(&sessions_dir, 3, &mut newest);
-    let (_, path) = newest?;
-
-    let mut file = File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    let tail_start = len.saturating_sub(32 * 1024);
-    file.seek(SeekFrom::Start(tail_start)).ok()?;
-    let mut buf = String::new();
-    file.read_to_string(&mut buf).ok()?;
-
-    for line in buf.lines().rev() {
-        if let Some(rl) = find_json_value_start(line, "rate_limits") {
-            let scope = find_json_value_start(rl, "primary").unwrap_or(rl);
-            if let Some(pct_val) = parse_json_number_u8(scope, "used_percent") {
-                return Some(pct_val.min(100));
+    for (_, path) in files.into_iter().take(5) {
+        let Ok(mut file) = File::open(path) else {
+            continue;
+        };
+        let Ok(meta) = file.metadata() else {
+            continue;
+        };
+        let len = meta.len();
+        let tail_start = len.saturating_sub(64 * 1024);
+        if file.seek(SeekFrom::Start(tail_start)).is_err() {
+            continue;
+        }
+        let mut buf = String::new();
+        if file.read_to_string(&mut buf).is_err() {
+            continue;
+        }
+        for line in buf.lines().rev() {
+            if let Some(rl) = find_json_value_start(line, "rate_limits") {
+                let scope = find_json_value_start(rl, "primary").unwrap_or(rl);
+                if let Some(pct_val) = parse_json_number_u8(scope, "used_percent") {
+                    return Some(pct_val.min(100));
+                }
             }
         }
     }
     None
 }
 
-fn collect_newest_jsonl(
+fn collect_nonempty_jsonl(
     dir: &Path,
     depth: u8,
-    newest: &mut Option<(std::time::SystemTime, PathBuf)>,
+    out: &mut Vec<(std::time::SystemTime, PathBuf)>,
 ) {
     if depth == 0 {
         return;
@@ -203,17 +232,182 @@ fn collect_newest_jsonl(
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            collect_newest_jsonl(&path, depth - 1, newest);
+            collect_nonempty_jsonl(&path, depth - 1, out);
         } else if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
             if let Ok(meta) = entry.metadata() {
-                if let Ok(mtime) = meta.modified() {
-                    if newest.as_ref().is_none_or(|(t, _)| mtime > *t) {
-                        *newest = Some((mtime, path));
+                if meta.len() > 0 {
+                    if let Ok(mtime) = meta.modified() {
+                        out.push((mtime, path));
                     }
                 }
             }
         }
     }
+}
+
+/// Formats token counts compactly (`1.4M`, `42K`, or `850`).
+pub fn format_tokens_short(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}M", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{}K", tokens / 1_000)
+    } else {
+        format!("{tokens}")
+    }
+}
+
+/// Aggregated today's AI assistant generation stats from OpenCode's local SQLite store.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OpenCodeTodayStats {
+    pub active_secs: u32,
+    pub assistant_turns: u32,
+    pub total_tokens: u64,
+}
+
+/// Reads today's assistant turn count, active generation seconds, and tokens from `~/.local/share/opencode/opencode.db`
+/// using Windows' built-in `winsqlite3.dll` (zero external dependencies, read-only).
+pub fn read_opencode_today_stats() -> Option<OpenCodeTodayStats> {
+    let home = std::env::var_os("USERPROFILE").map(PathBuf::from)?;
+    let db_path = home
+        .join(".local")
+        .join("share")
+        .join("opencode")
+        .join("opencode.db");
+    if !db_path.is_file() {
+        return None;
+    }
+    let db_cstr = CString::new(db_path.to_string_lossy().as_bytes()).ok()?;
+
+    type SqliteOpenV2 = unsafe extern "C" fn(
+        *const std::ffi::c_char,
+        *mut *mut std::ffi::c_void,
+        i32,
+        *const std::ffi::c_char,
+    ) -> i32;
+    type SqliteBusyTimeout = unsafe extern "C" fn(*mut std::ffi::c_void, i32) -> i32;
+    type SqlitePrepareV2 = unsafe extern "C" fn(
+        *mut std::ffi::c_void,
+        *const std::ffi::c_char,
+        i32,
+        *mut *mut std::ffi::c_void,
+        *mut *const std::ffi::c_char,
+    ) -> i32;
+    type SqliteStep = unsafe extern "C" fn(*mut std::ffi::c_void) -> i32;
+    type SqliteColumnText =
+        unsafe extern "C" fn(*mut std::ffi::c_void, i32) -> *const std::ffi::c_char;
+    type SqliteFinalize = unsafe extern "C" fn(*mut std::ffi::c_void) -> i32;
+    type SqliteClose = unsafe extern "C" fn(*mut std::ffi::c_void) -> i32;
+
+    unsafe {
+        let hmod = LoadLibraryW(w!("winsqlite3.dll")).ok()?;
+        macro_rules! load_fn {
+            ($name:literal, $ty:ty) => {{
+                match GetProcAddress(hmod, windows::core::PCSTR($name.as_ptr())) {
+                    Some(f) => std::mem::transmute::<_, $ty>(f),
+                    None => {
+                        let _ = FreeLibrary(hmod);
+                        return None;
+                    }
+                }
+            }};
+        }
+
+        let open_v2 = load_fn!(b"sqlite3_open_v2\0", SqliteOpenV2);
+        let busy_timeout = load_fn!(b"sqlite3_busy_timeout\0", SqliteBusyTimeout);
+        let prepare_v2 = load_fn!(b"sqlite3_prepare_v2\0", SqlitePrepareV2);
+        let step = load_fn!(b"sqlite3_step\0", SqliteStep);
+        let col_text = load_fn!(b"sqlite3_column_text\0", SqliteColumnText);
+        let finalize = load_fn!(b"sqlite3_finalize\0", SqliteFinalize);
+        let close = load_fn!(b"sqlite3_close\0", SqliteClose);
+
+        let mut db: *mut std::ffi::c_void = std::ptr::null_mut();
+        const SQLITE_OPEN_READONLY: i32 = 1;
+        const SQLITE_ROW: i32 = 100;
+        if open_v2(db_cstr.as_ptr(), &mut db, SQLITE_OPEN_READONLY, std::ptr::null()) != 0
+            || db.is_null()
+        {
+            if !db.is_null() {
+                close(db);
+            }
+            let _ = FreeLibrary(hmod);
+            return None;
+        }
+        busy_timeout(db, 120);
+
+        let sql = CString::new(
+            "SELECT data FROM session_message WHERE type = 'assistant' \
+             AND time_created >= (strftime('%s','now','localtime','start of day','utc') * 1000)",
+        )
+        .ok();
+        let mut out = OpenCodeTodayStats::default();
+        let mut ok = false;
+        if let Some(sql_c) = sql {
+            let mut stmt: *mut std::ffi::c_void = std::ptr::null_mut();
+            if prepare_v2(db, sql_c.as_ptr(), -1, &mut stmt, std::ptr::null_mut()) == 0
+                && !stmt.is_null()
+            {
+                ok = true;
+                let mut total_ms: u64 = 0;
+                while step(stmt) == SQLITE_ROW {
+                    let ptr = col_text(stmt, 0);
+                    if ptr.is_null() {
+                        continue;
+                    }
+                    if let Ok(json) = CStr::from_ptr(ptr).to_str() {
+                        let (dur_ms, toks) = parse_opencode_message_json(json);
+                        out.assistant_turns = out.assistant_turns.saturating_add(1);
+                        total_ms = total_ms.saturating_add(dur_ms);
+                        out.total_tokens = out.total_tokens.saturating_add(toks);
+                    }
+                }
+                out.active_secs = (total_ms / 1000).min(u32::MAX as u64) as u32;
+                finalize(stmt);
+            }
+        }
+        close(db);
+        let _ = FreeLibrary(hmod);
+        if ok {
+            Some(out)
+        } else {
+            None
+        }
+    }
+}
+
+/// Extracts `(active_duration_ms, total_tokens)` from an OpenCode `session_message.data` JSON row.
+pub fn parse_opencode_message_json(json: &str) -> (u64, u64) {
+    let dur_ms = if let Some(time_obj) = find_json_value_start(json, "time") {
+        let created = parse_json_u64(time_obj, "created").unwrap_or(0);
+        let completed = parse_json_u64(time_obj, "completed").unwrap_or(0);
+        if completed > created && created > 0 {
+            // Cap a single turn at 30m in case system slept mid-turn.
+            (completed - created).min(1_800_000)
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    let tokens = if let Some(tok_obj) = find_json_value_start(json, "tokens") {
+        let inp = parse_json_u64(tok_obj, "input").unwrap_or(0);
+        let out = parse_json_u64(tok_obj, "output").unwrap_or(0);
+        let reas = parse_json_u64(tok_obj, "reasoning").unwrap_or(0);
+        inp.saturating_add(out).saturating_add(reas)
+    } else {
+        0
+    };
+    (dur_ms, tokens)
+}
+
+fn parse_json_u64(json: &str, key: &str) -> Option<u64> {
+    let rest = find_json_value_start(json, key)?;
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if end == 0 {
+        return None;
+    }
+    rest[..end].parse::<u64>().ok()
 }
 
 fn parse_json_number_u8(json: &str, key: &str) -> Option<u8> {
@@ -233,11 +427,14 @@ mod tests {
     fn recognizes_ai_apps_and_formats_duration() {
         assert_eq!(classify_ai_app("Antigravity"), Some("Antigravity"));
         assert_eq!(classify_ai_app("codex"), Some("Codex"));
+        assert_eq!(classify_ai_app("codex-windows-sandbox-service"), None);
         assert_eq!(classify_ai_app("opencode-cli"), Some("OpenCode"));
         assert_eq!(classify_ai_app("notepad"), None);
         assert_eq!(format_duration_short(45), "45s");
         assert_eq!(format_duration_short(780), "13m");
         assert_eq!(format_duration_short(4500), "1h 15m");
+        assert_eq!(format_tokens_short(1_450_000), "1.5M");
+        assert_eq!(format_tokens_short(42_500), "42K");
     }
 
     #[test]
@@ -246,5 +443,11 @@ mod tests {
         let rl = find_json_value_start(line, "rate_limits").unwrap();
         let primary = find_json_value_start(rl, "primary").unwrap();
         assert_eq!(parse_json_number_u8(primary, "used_percent"), Some(43));
+    }
+
+    #[test]
+    fn parses_opencode_message_duration_and_tokens() {
+        let row = r#"{"time":{"created":10000,"completed":75000},"tokens":{"input":1200,"output":300,"reasoning":500,"cache":{"read":9000,"write":0}}}"#;
+        assert_eq!(parse_opencode_message_json(row), (65_000, 2_000));
     }
 }

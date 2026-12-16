@@ -4,6 +4,7 @@ use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use crate::chess::{ChessGame, ChessOutcome};
+use crate::games::{Game2048, GridDir, SnakeGame, SnakeSummary};
 use crate::pet::{Mood, PetState, SpeechContext};
 use crate::providers::audio::{
     adjust_system_volume, list_output_devices, toggle_system_mute, AudioLevelSnapshot,
@@ -17,7 +18,9 @@ use crate::providers::lyrics::{
 use crate::providers::metrics::{MetricKind, MetricsSnapshot};
 use crate::providers::notifications::{NotificationSnapshot, ToastItem};
 use crate::providers::privacy::PrivacySnapshot;
-use crate::providers::screentime::{classify_ai_app, classify_game_app, pretty_exe_label};
+use crate::providers::screentime::{
+    classify_ai_app, classify_game_app, format_tokens_short, pretty_exe_label, OpenCodeTodayStats,
+};
 use crate::providers::updater::{
     local_build_rev, UpdateState, LOCAL_VERSION, RELEASES_PAGE_URL,
 };
@@ -733,6 +736,18 @@ pub struct AiUsageRow {
     pub secs: u32,
     pub used_pct: u8,
     pub is_quota: bool,
+    pub detail: Option<String>,
+}
+
+fn pct_of_budget(secs: u32, budget_secs: u64, force_nonzero_when_active: bool) -> u8 {
+    if secs == 0 || budget_secs == 0 {
+        return 0;
+    }
+    let mut pct = ((secs as u64 * 100 + budget_secs / 2) / budget_secs).min(100) as u8;
+    if force_nonzero_when_active && pct == 0 {
+        pct = 1;
+    }
+    pct
 }
 
 /// Pomodoro / Focus countdown timer.
@@ -898,6 +913,7 @@ pub struct AppState {
     pub clip_copied_flash_until: Option<Instant>,
     pub running_ai_apps: HashSet<String>,
     pub codex_quota_pct: Option<u8>,
+    pub opencode_today: Option<OpenCodeTodayStats>,
     pub media_phase: f32,
     pub focus: FocusTimer,
     pub breathe: BreatheSession,
@@ -920,6 +936,8 @@ pub struct AppState {
     pub reaction_game: ReactionGame,
     pub runner_game: CatRunnerGame,
     pub chess_game: ChessGame,
+    pub snake_game: SnakeGame,
+    pub g2048_game: Game2048,
     treat_idx: usize,
     prev_build: Option<String>,
     build_started_at: Option<Instant>,
@@ -1043,6 +1061,7 @@ impl AppState {
             clip_copied_flash_until: None,
             running_ai_apps: HashSet::new(),
             codex_quota_pct: None,
+            opencode_today: None,
             media_phase: 0.0,
             focus,
             breathe: BreatheSession::default(),
@@ -1065,6 +1084,8 @@ impl AppState {
             reaction_game: ReactionGame::default(),
             runner_game: CatRunnerGame::default(),
             chess_game: ChessGame::default(),
+            snake_game: SnakeGame::default(),
+            g2048_game: Game2048::default(),
             treat_idx: 0,
             prev_build: None,
             build_started_at: None,
@@ -1394,17 +1415,29 @@ impl AppState {
         self.say(msg, 4);
     }
 
+    /// Wall-clock active AI seconds for today without double-counting concurrent AI apps.
+    pub fn today_ai_wall_secs(&self) -> u32 {
+        let today = self.now_local.date_key();
+        let persisted_wall = if self.store.ai_wall_date == today {
+            self.store.ai_wall_secs
+        } else {
+            0
+        };
+        let max_row = self
+            .ai_usage_rows()
+            .into_iter()
+            .map(|r| r.secs)
+            .max()
+            .unwrap_or(0);
+        persisted_wall.max(max_row)
+    }
+
     /// Returns `(ai_streak_days, today_ai_mins, budget_pct)` for the AI & Session Pace summary.
     pub fn ai_pace_summary(&self) -> (u32, u32, u8) {
-        let today_ai_secs: u32 = self
-            .screen_time_rows(ScreenTimeRange::Today)
-            .into_iter()
-            .filter(|e| e.is_ai)
-            .map(|e| e.secs)
-            .sum();
-        let mins = today_ai_secs / 60;
-        let budget = self.store.ai_budget_minutes.max(30);
-        let pct = ((mins * 100) / budget).min(100) as u8;
+        let wall_secs = self.today_ai_wall_secs();
+        let mins = wall_secs / 60;
+        let budget_secs = (self.store.ai_budget_minutes.max(30) * 60) as u64;
+        let pct = pct_of_budget(wall_secs, budget_secs, wall_secs >= 15);
         (self.store.ai_streak_days, mins, pct)
     }
 
@@ -1685,18 +1718,38 @@ impl AppState {
             .into_iter()
             .map(|name| {
                 let is_live = self.running_ai_apps.iter().any(|n| n.eq_ignore_ascii_case(&name));
-                let secs = today_rows
+                let tracked_secs = today_rows
                     .iter()
                     .find(|s| s.name.eq_ignore_ascii_case(&name))
                     .map(|s| s.secs)
                     .unwrap_or(0);
+                let (secs, detail) = if name.eq_ignore_ascii_case("OpenCode") {
+                    if let Some(oc) = self.opencode_today {
+                        let d = if oc.assistant_turns > 0 || oc.total_tokens > 0 {
+                            Some(format!(
+                                "{}t \u{2022} {} tok",
+                                oc.assistant_turns,
+                                format_tokens_short(oc.total_tokens)
+                            ))
+                        } else {
+                            None
+                        };
+                        (tracked_secs.max(oc.active_secs), d)
+                    } else {
+                        (tracked_secs, None)
+                    }
+                } else {
+                    (tracked_secs, None)
+                };
 
                 let (used_pct, is_quota) =
                     if name.eq_ignore_ascii_case("Codex") && self.codex_quota_pct.is_some() {
                         (self.codex_quota_pct.unwrap_or(0), true)
                     } else {
-                        let pct = ((secs as u64 * 100) / budget_secs).min(100) as u8;
-                        (pct, false)
+                        (
+                            pct_of_budget(secs, budget_secs, (is_live && secs > 0) || secs >= 15),
+                            false,
+                        )
                     };
 
                 AiUsageRow {
@@ -1705,6 +1758,7 @@ impl AppState {
                     secs,
                     used_pct,
                     is_quota,
+                    detail,
                 }
             })
             .collect();
@@ -1873,6 +1927,8 @@ impl AppState {
             if new_best {
                 self.store.runner_best = summary.score;
             }
+            let today = self.now_local.date_key();
+            self.store.record_leaderboard("Koko Run", summary.score, &today);
             self.store.pet_energy = self.store.pet_energy.saturating_add(6).min(100);
             self.store.save();
             if !roasted {
@@ -1911,6 +1967,8 @@ impl AppState {
             if new_best {
                 self.store.game_best = finished_score;
             }
+            let today = self.now_local.date_key();
+            self.store.record_leaderboard("Star Catch", finished_score, &today);
             self.store.pet_energy = self.store.pet_energy.saturating_add(10).min(100);
             self.store.save();
             if !roasted {
@@ -1938,6 +1996,20 @@ impl AppState {
                     format!("clutch! scored {finished_score} (best {})", self.store.game_best),
                     4,
                 );
+            }
+        }
+
+        if let Some(snake_end) = self.snake_game.step(dt) {
+            self.on_snake_finished(snake_end);
+        }
+
+        if self.mode == IslandMode::Expanded && self.active_tab == IslandTab::Games && !self.is_hovered {
+            if self.games_sub_view == GamesSubView::Snake && self.snake_game.active {
+                let (nx, ny) = self.snake_game.head_norm_xy();
+                self.pet.look_toward(nx, ny);
+            } else if self.games_sub_view == GamesSubView::Game2048 && self.g2048_game.score > 0 {
+                let (nx, ny) = self.g2048_game.focus_norm_xy();
+                self.pet.look_toward(nx, ny);
             }
         }
 
@@ -1998,6 +2070,7 @@ impl AppState {
                 || self.breathe.active
                 || self.mini_game.active
                 || self.runner_game.active
+                || self.snake_game.active
                 || self.has_active_notif_toast()
                 || self.active_hud_event().is_some()
                 || self.ttt_game.koko_think_at.is_some()
@@ -2335,6 +2408,7 @@ impl AppState {
         foreground_exe: Option<&str>,
         running_ai: HashSet<String>,
         codex_quota_pct: Option<u8>,
+        opencode_today: Option<OpenCodeTodayStats>,
     ) {
         let now = Instant::now();
         let elapsed_s = now.duration_since(self.last_screen_tick).as_secs().min(10) as u32;
@@ -2350,8 +2424,13 @@ impl AppState {
         if codex_quota_pct.is_some() {
             self.codex_quota_pct = codex_quota_pct;
         }
+        if opencode_today.is_some() {
+            self.opencode_today = opencode_today;
+        }
 
         if idle_ms < SLEEP_IDLE_MS && elapsed_s > 0 {
+            let mut fg_label: Option<String> = None;
+            let mut fg_is_ai = false;
             if let Some(path) = foreground_exe {
                 let stem = std::path::Path::new(path)
                     .file_stem()
@@ -2360,7 +2439,9 @@ impl AppState {
                 if !stem.is_empty() && !stem.eq_ignore_ascii_case("koko") {
                     let label = pretty_exe_label(stem);
                     let is_ai = classify_ai_app(stem).is_some();
+                    fg_is_ai = is_ai;
                     self.add_screen_time(&today, &label, elapsed_s, is_ai);
+                    fg_label = Some(label);
                     if let Some(game_name) = classify_game_app(stem) {
                         self.game_active_secs = self.game_active_secs.saturating_add(elapsed_s);
                         if self.game_active_secs >= 1800 {
@@ -2369,16 +2450,30 @@ impl AppState {
                     }
                 }
             }
-            // Also credit running CLI/background AI tools if user is active in Terminal/IDE.
+            // Credit ongoing active runtime to live background/CLI AI tools (e.g. Codex, OpenCode)
+            // when another editor or terminal is the foreground window.
             for ai_name in &self.running_ai_apps.clone() {
-                if !self
-                    .store
-                    .screen_daily
-                    .iter()
-                    .any(|e| e.date == today && e.name.eq_ignore_ascii_case(ai_name))
+                if !fg_label
+                    .as_deref()
+                    .is_some_and(|fg| fg.eq_ignore_ascii_case(ai_name))
                 {
                     self.add_screen_time(&today, ai_name, elapsed_s, true);
                 }
+            }
+            if fg_is_ai || !self.running_ai_apps.is_empty() {
+                if self.store.ai_wall_date != today {
+                    // Seed today's wall-clock baseline from highest recorded AI row on upgrade.
+                    let max_existing = self
+                        .screen_time_rows(ScreenTimeRange::Today)
+                        .into_iter()
+                        .filter(|e| e.is_ai)
+                        .map(|e| e.secs)
+                        .max()
+                        .unwrap_or(0);
+                    self.store.ai_wall_date = today.clone();
+                    self.store.ai_wall_secs = max_existing;
+                }
+                self.store.ai_wall_secs = self.store.ai_wall_secs.saturating_add(elapsed_s);
             }
             if self.mode == IslandMode::Expanded && self.active_tab == IslandTab::Games {
                 self.game_active_secs = self.game_active_secs.saturating_add(elapsed_s);
@@ -2592,6 +2687,7 @@ impl AppState {
             self.is_onboarding(),
             self.is_update_required(),
             self.mini_game.active,
+            self.chess_game.started,
             self.creator_mode.is_some(),
             x_dip,
             y_dip,
@@ -2833,6 +2929,8 @@ impl AppState {
                 if let Some(outcome) = self.ttt_game.player_move(cell) {
                     match outcome {
                         Some(true) => {
+                            self.store.ttt_wins = self.store.ttt_wins.saturating_add(1);
+                            self.store.save();
                             self.pet.express_mood(Mood::Sad);
                             self.trigger_situational_sfx(SituationalSfx::Win);
                             self.say("W dubs! you beat Koko", 4);
@@ -2853,6 +2951,14 @@ impl AppState {
             }
             HitZone::ReactPad => {
                 if let Some(won) = self.reaction_game.on_click(Instant::now()) {
+                    if won {
+                        if let Some(ms) = self.reaction_game.best_ms {
+                            if self.store.reflex_best_ms == 0 || ms < self.store.reflex_best_ms {
+                                self.store.reflex_best_ms = ms;
+                                self.store.save();
+                            }
+                        }
+                    }
                     if !self.record_game_round(Some("Reflex")) {
                         self.pet.on_pet();
                         if won {
@@ -2882,6 +2988,24 @@ impl AppState {
                 self.reset_clock();
                 UiAction::None
             }
+            HitZone::ChessEloSet(elo) => {
+                self.chess_game.set_elo(elo);
+                self.reset_clock();
+                UiAction::None
+            }
+            HitZone::ChessEloDelta(delta) => {
+                self.chess_game.adjust_elo(delta);
+                self.reset_clock();
+                UiAction::None
+            }
+            HitZone::ChessStart => {
+                self.chess_game.start_match();
+                if self.chess_game.elo >= 2900 {
+                    self.say("3000 ELO locked in, good luck surviving this", 3);
+                }
+                self.reset_clock();
+                UiAction::None
+            }
             HitZone::ChessCell(sq) => {
                 let was_check = self.chess_game.in_check;
                 if let Some(outcome) = self.chess_game.click_square(sq) {
@@ -2894,6 +3018,38 @@ impl AppState {
             }
             HitZone::ChessReset => {
                 self.chess_game.reset_board();
+                self.reset_clock();
+                UiAction::None
+            }
+            HitZone::SnakeDir(dir) => {
+                self.snake_game.set_dir(dir);
+                self.reset_clock();
+                UiAction::EnableKeyboardInput(true)
+            }
+            HitZone::SnakeToggle => {
+                if self.snake_game.active {
+                    self.snake_game.stop();
+                } else {
+                    self.snake_game.start();
+                    self.pet.on_pet();
+                }
+                self.reset_clock();
+                UiAction::EnableKeyboardInput(self.snake_game.active)
+            }
+            HitZone::G2048Dir(dir) => {
+                self.slide_2048(dir);
+                self.reset_clock();
+                UiAction::EnableKeyboardInput(true)
+            }
+            HitZone::G2048Reset => {
+                self.g2048_game.reset();
+                self.reset_clock();
+                UiAction::EnableKeyboardInput(true)
+            }
+            HitZone::LeaderboardClear => {
+                self.store.leaderboard.clear();
+                self.store.save();
+                self.say("leaderboard wiped, fresh season!", 3);
                 self.reset_clock();
                 UiAction::None
             }
@@ -2918,6 +3074,11 @@ impl AppState {
                     IslandTab::Games => {
                         if let Some(&sub) = GamesSubView::ALL.get(idx) {
                             self.games_sub_view = sub;
+                            if matches!(sub, GamesSubView::Snake | GamesSubView::Game2048) {
+                                self.active_input = None;
+                                self.reset_clock();
+                                return UiAction::EnableKeyboardInput(true);
+                            }
                         }
                     }
                     IslandTab::Dock => {
@@ -3383,18 +3544,38 @@ impl AppState {
         }
     }
 
-    /// Handles Backspace, Enter, and Escape during inline text entry.
+    /// Handles keyboard input for active text fields, Koko Run, Snake, and 2048.
     pub fn on_key_action(&mut self, vk: u16) -> UiAction {
         let Some(target) = self.active_input else {
-            if self.mode == IslandMode::Expanded
-                && self.active_tab == IslandTab::Games
-                && self.games_sub_view == GamesSubView::KokoRun
-                && matches!(vk, 0x20 | 0x26 | 0x57)
-            {
-                if self.runner_game.jump_or_start() {
-                    self.pet.on_pet();
+            if self.mode == IslandMode::Expanded && self.active_tab == IslandTab::Games {
+                let grid_dir = match vk {
+                    0x26 | 0x57 => Some(GridDir::Up),    // Up / W
+                    0x27 | 0x44 => Some(GridDir::Right), // Right / D
+                    0x28 | 0x53 => Some(GridDir::Down),  // Down / S
+                    0x25 | 0x41 => Some(GridDir::Left),  // Left / A
+                    _ => None,
+                };
+                match self.games_sub_view {
+                    GamesSubView::KokoRun if matches!(vk, 0x20 | 0x26 | 0x57) => {
+                        if self.runner_game.jump_or_start() {
+                            self.pet.on_pet();
+                        }
+                        self.reset_clock();
+                    }
+                    GamesSubView::Snake => {
+                        if let Some(d) = grid_dir {
+                            self.snake_game.set_dir(d);
+                            self.reset_clock();
+                        }
+                    }
+                    GamesSubView::Game2048 => {
+                        if let Some(d) = grid_dir {
+                            self.slide_2048(d);
+                            self.reset_clock();
+                        }
+                    }
+                    _ => {}
                 }
-                self.reset_clock();
             }
             return UiAction::None;
         };
@@ -3536,9 +3717,85 @@ impl AppState {
         true
     }
 
+    fn on_snake_finished(&mut self, summary: SnakeSummary) {
+        let roasted = self.record_game_round(Some("Snake"));
+        let new_best = summary.score > self.store.snake_best;
+        if new_best {
+            self.store.snake_best = summary.score;
+        }
+        let today = self.now_local.date_key();
+        self.store.record_leaderboard("Snake", summary.score, &today);
+        self.store.pet_energy = self.store.pet_energy.saturating_add(6).min(100);
+        self.store.save();
+        if !roasted {
+            if new_best && summary.score >= 30 {
+                self.pet.on_celebrate();
+                self.trigger_cycled_sfx(&[
+                    SituationalSfx::Win,
+                    SituationalSfx::Hype,
+                    SituationalSfx::Boom,
+                ]);
+                self.say(
+                    format!("NEW PR! Snake {} pts ({} apples)!", summary.score, summary.apples),
+                    4,
+                );
+            } else {
+                self.pet.express_mood(Mood::Sad);
+                self.trigger_cycled_sfx(&[
+                    SituationalSfx::ErrorBonk,
+                    SituationalSfx::Faaah,
+                    SituationalSfx::SadAwe,
+                ]);
+                self.say(
+                    format!("snake bonked at {} pts (best {})", summary.score, self.store.snake_best),
+                    4,
+                );
+            }
+        }
+    }
+
+    fn slide_2048(&mut self, dir: GridDir) {
+        let res = self.g2048_game.slide(dir);
+        if !res.moved {
+            return;
+        }
+        let score = self.g2048_game.score;
+        if score > self.store.g2048_best {
+            self.store.g2048_best = score;
+        }
+        if res.newly_won_2048 {
+            self.pet.on_celebrate();
+            self.trigger_cycled_sfx(&[
+                SituationalSfx::Win,
+                SituationalSfx::Hype,
+                SituationalSfx::Boom,
+            ]);
+            self.say("2048 UNLOCKED!! legendary brain energy", 4);
+        } else if res.merged_max >= 128 {
+            self.pet.on_pet();
+        }
+        if res.game_over {
+            let today = self.now_local.date_key();
+            self.store.record_leaderboard("2048", score, &today);
+            self.store.save();
+            if !self.record_game_round(Some("2048")) {
+                self.pet.express_mood(Mood::Sad);
+                self.say(
+                    format!("2048 game over: {score} pts (best {})", self.store.g2048_best),
+                    4,
+                );
+            }
+        }
+    }
+
     fn on_chess_outcome(&mut self, outcome: ChessOutcome) {
         match outcome {
             ChessOutcome::WhiteWins => {
+                self.store.chess_wins = self.store.chess_wins.saturating_add(1);
+                let today = self.now_local.date_key();
+                self.store
+                    .record_leaderboard(&format!("Chess {}", self.chess_game.elo), self.chess_game.elo as u32, &today);
+                self.store.save();
                 self.pet.express_mood(Mood::Sad);
                 self.trigger_cycled_sfx(&[
                     SituationalSfx::Win,
@@ -3865,8 +4122,23 @@ impl AppState {
             || (viewing_games
                 && self.games_sub_view == GamesSubView::KokoRun
                 && self.runner_game.active)
+            || (viewing_games
+                && self.games_sub_view == GamesSubView::Snake
+                && self.snake_game.active)
+            || (viewing_games
+                && self.games_sub_view == GamesSubView::Game2048
+                && self.g2048_game.won_2048
+                && !self.g2048_game.game_over)
         {
             Mood::Excited
+        } else if (viewing_games
+            && self.games_sub_view == GamesSubView::Snake
+            && self.snake_game.game_over)
+            || (viewing_games
+                && self.games_sub_view == GamesSubView::Game2048
+                && self.g2048_game.game_over)
+        {
+            Mood::Sad
         } else if viewing_games && self.games_sub_view == GamesSubView::Chess {
             match self.chess_game.outcome {
                 Some(ChessOutcome::WhiteWins) => Mood::Sad,
@@ -4099,6 +4371,7 @@ mod tests {
             None,
             HashSet::new(),
             None,
+            None,
         );
         assert_eq!(state.pet.mood, Mood::Sleepy);
 
@@ -4113,6 +4386,7 @@ mod tests {
             None,
             None,
             HashSet::new(),
+            None,
             None,
         );
         assert_eq!(state.pet.mood, Mood::Scared);
@@ -4354,5 +4628,62 @@ mod tests {
         assert_eq!(act, UiAction::Media(MediaCommand::TogglePlayPause));
         assert_eq!(state.mode, IslandMode::Collapsed);
         assert!(!state.media.is_playing);
+
+        // Background live AI apps keep accumulating runtime across heartbeats (not stuck at 2s).
+        let mut live_ai = HashSet::new();
+        live_ai.insert("Codex".to_string());
+        live_ai.insert("Antigravity".to_string());
+        state.last_screen_tick = Instant::now() - Duration::from_secs(3);
+        state.on_heartbeat(
+            100,
+            now,
+            SystemVitals::default(),
+            PrivacySnapshot::default(),
+            None,
+            None,
+            None,
+            Some("C:\\Program Files\\Antigravity\\Antigravity.exe"),
+            live_ai.clone(),
+            None,
+            None,
+        );
+        state.last_screen_tick = Instant::now() - Duration::from_secs(4);
+        state.on_heartbeat(
+            100,
+            now,
+            SystemVitals::default(),
+            PrivacySnapshot::default(),
+            None,
+            None,
+            None,
+            Some("C:\\Program Files\\Antigravity\\Antigravity.exe"),
+            live_ai,
+            None,
+            None,
+        );
+        let codex_secs = state
+            .ai_usage_rows()
+            .into_iter()
+            .find(|r| r.name == "Codex")
+            .map(|r| r.secs)
+            .unwrap_or(0);
+        assert!(codex_secs >= 7);
+
+        // Concurrent AI apps don't double-count wall-clock today secs, and active 1m never shows 0% on 4h budget.
+        assert_eq!(state.today_ai_wall_secs(), codex_secs);
+        state.store.ai_budget_minutes = 240;
+        let oc_stats = OpenCodeTodayStats {
+            active_secs: 65,
+            assistant_turns: 4,
+            total_tokens: 15_000,
+        };
+        state.opencode_today = Some(oc_stats);
+        let rows = state.ai_usage_rows();
+        let oc_row = rows.iter().find(|r| r.name == "OpenCode").unwrap();
+        assert_eq!(oc_row.secs, 65);
+        assert_eq!(oc_row.used_pct, 1);
+        assert_eq!(oc_row.detail.as_deref(), Some("4t \u{2022} 15K tok"));
+        let (_, _, pace_pct) = state.ai_pace_summary();
+        assert!(pace_pct >= 1);
     }
 }

@@ -65,6 +65,77 @@ struct Position {
     en_passant: Option<u8>,
 }
 
+const PST_PAWN: [i32; 64] = [
+     0,  0,  0,  0,  0,  0,  0,  0,
+    50, 50, 50, 50, 50, 50, 50, 50,
+    12, 14, 22, 32, 32, 22, 14, 12,
+     6,  8, 14, 28, 28, 14,  8,  6,
+     2,  2,  6, 22, 22,  6,  2,  2,
+     4, -4,-10,  0,  0,-10, -4,  4,
+     6, 10, 10,-22,-22, 10, 10,  6,
+     0,  0,  0,  0,  0,  0,  0,  0,
+];
+const PST_KNIGHT: [i32; 64] = [
+    -50,-40,-30,-30,-30,-30,-40,-50,
+    -40,-20,  0,  4,  4,  0,-20,-40,
+    -30,  4, 12, 16, 16, 12,  4,-30,
+    -30,  6, 16, 22, 22, 16,  6,-30,
+    -30,  2, 16, 22, 22, 16,  2,-30,
+    -30,  6, 12, 16, 16, 12,  6,-30,
+    -40,-20,  0,  6,  6,  0,-20,-40,
+    -50,-40,-30,-30,-30,-30,-40,-50,
+];
+const PST_BISHOP: [i32; 64] = [
+    -20,-10,-10,-10,-10,-10,-10,-20,
+    -10,  0,  0,  0,  0,  0,  0,-10,
+    -10,  0,  8, 12, 12,  8,  0,-10,
+    -10,  6,  6, 12, 12,  6,  6,-10,
+    -10,  0, 12, 12, 12, 12,  0,-10,
+    -10, 10, 10, 10, 10, 10, 10,-10,
+    -10,  8,  0,  0,  0,  0,  8,-10,
+    -20,-10,-10,-10,-10,-10,-10,-20,
+];
+const PST_ROOK: [i32; 64] = [
+     0,  0,  2,  6,  6,  2,  0,  0,
+     8, 14, 14, 14, 14, 14, 14,  8,
+    -5,  0,  0,  0,  0,  0,  0, -5,
+    -5,  0,  0,  0,  0,  0,  0, -5,
+    -5,  0,  0,  0,  0,  0,  0, -5,
+    -5,  0,  0,  0,  0,  0,  0, -5,
+    -5,  0,  0,  0,  0,  0,  0, -5,
+     0,  0,  4,  8,  8,  4,  0,  0,
+];
+const PST_QUEEN: [i32; 64] = [
+    -20,-10,-10, -5, -5,-10,-10,-20,
+    -10,  0,  0,  0,  0,  0,  0,-10,
+    -10,  0,  6,  6,  6,  6,  0,-10,
+     -5,  0,  6,  6,  6,  6,  0, -5,
+      0,  0,  6,  6,  6,  6,  0, -5,
+    -10,  6,  6,  6,  6,  6,  0,-10,
+    -10,  0,  6,  0,  0,  0,  0,-10,
+    -20,-10,-10, -5, -5,-10,-10,-20,
+];
+const PST_KING_MG: [i32; 64] = [
+    -30,-40,-40,-50,-50,-40,-40,-30,
+    -30,-40,-40,-50,-50,-40,-40,-30,
+    -30,-40,-40,-50,-50,-40,-40,-30,
+    -30,-40,-40,-50,-50,-40,-40,-30,
+    -20,-30,-30,-40,-40,-30,-30,-20,
+    -10,-20,-20,-20,-20,-20,-20,-10,
+     20, 20,  0,  0,  0,  0, 20, 20,
+     20, 32, 12,  0,  0, 12, 32, 20,
+];
+const PST_KING_EG: [i32; 64] = [
+    -50,-40,-30,-20,-20,-30,-40,-50,
+    -30,-20,-10,  0,  0,-10,-20,-30,
+    -30,-10, 20, 30, 30, 20,-10,-30,
+    -30,-10, 30, 40, 40, 30,-10,-30,
+    -30,-10, 30, 40, 40, 30,-10,-30,
+    -30,-10, 20, 30, 30, 20,-10,-30,
+    -30,-30,  0,  0,  0,  0,-30,-30,
+    -50,-30,-30,-30,-30,-30,-30,-50,
+];
+
 impl Position {
     fn initial() -> Self {
         let mut board = [None; 64];
@@ -422,21 +493,51 @@ impl Position {
 
     fn evaluate_for_black(&self) -> i32 {
         let mut score = 0i32;
+        let mut phase = 0i32;
+        let mut w_bishops = 0u8;
+        let mut b_bishops = 0u8;
+        let mut w_pawns_file = [0u8; 8];
+        let mut b_pawns_file = [0u8; 8];
+
+        for cell in self.board.iter().flatten() {
+            match cell.kind {
+                ChessKind::Knight | ChessKind::Bishop => phase += 1,
+                ChessKind::Rook => phase += 2,
+                ChessKind::Queen => phase += 4,
+                _ => {}
+            }
+        }
+        let mg_weight = phase.min(24);
+        let eg_weight = 24 - mg_weight;
+
         for (sq, cell) in self.board.iter().enumerate() {
             let Some(pc) = cell else {
                 continue;
             };
-            let r = (sq / 8) as i32;
-            let c = (sq % 8) as i32;
-            let center_dist = ((r - 3).abs() + (c - 3).abs()).min((r - 4).abs() + (c - 4).abs());
+            let r = sq / 8;
+            let c = sq % 8;
+            let idx = if pc.white { sq } else { (7 - r) * 8 + c };
             let pos_bonus = match pc.kind {
                 ChessKind::Pawn => {
-                    let adv = if pc.white { 6 - r } else { r - 1 };
-                    adv * 12 + (4 - center_dist).max(0) * 6
+                    if pc.white {
+                        w_pawns_file[c] += 1;
+                    } else {
+                        b_pawns_file[c] += 1;
+                    }
+                    PST_PAWN[idx]
                 }
-                ChessKind::Knight | ChessKind::Bishop => (5 - center_dist).max(0) * 10,
-                ChessKind::Queen => (4 - center_dist).max(0) * 4,
-                _ => 0,
+                ChessKind::Knight => PST_KNIGHT[idx],
+                ChessKind::Bishop => {
+                    if pc.white {
+                        w_bishops += 1;
+                    } else {
+                        b_bishops += 1;
+                    }
+                    PST_BISHOP[idx]
+                }
+                ChessKind::Rook => PST_ROOK[idx],
+                ChessKind::Queen => PST_QUEEN[idx],
+                ChessKind::King => (PST_KING_MG[idx] * mg_weight + PST_KING_EG[idx] * eg_weight) / 24,
             };
             let v = pc.value() + pos_bonus;
             if pc.white {
@@ -445,28 +546,241 @@ impl Position {
                 score += v;
             }
         }
+
+        // Bishop pair + doubled pawn structure + open files for rooks
+        if b_bishops >= 2 {
+            score += 45;
+        }
+        if w_bishops >= 2 {
+            score -= 45;
+        }
+        for c in 0..8 {
+            if b_pawns_file[c] > 1 {
+                score -= 14 * (b_pawns_file[c] as i32 - 1);
+            }
+            if w_pawns_file[c] > 1 {
+                score += 14 * (w_pawns_file[c] as i32 - 1);
+            }
+        }
+        for (sq, cell) in self.board.iter().enumerate() {
+            let Some(pc) = cell else {
+                continue;
+            };
+            let c = sq % 8;
+            if pc.kind == ChessKind::Rook {
+                let own = if pc.white { w_pawns_file[c] } else { b_pawns_file[c] };
+                let opp = if pc.white { b_pawns_file[c] } else { w_pawns_file[c] };
+                let bonus = if own == 0 && opp == 0 {
+                    20
+                } else if own == 0 {
+                    10
+                } else {
+                    0
+                };
+                if pc.white {
+                    score -= bonus;
+                } else {
+                    score += bonus;
+                }
+            } else if pc.kind == ChessKind::Pawn {
+                let r = sq / 8;
+                let mut passed = true;
+                let adj_start = c.saturating_sub(1);
+                let adj_end = (c + 1).min(7);
+                if pc.white {
+                    'w_chk: for rr in 0..r {
+                        for cc in adj_start..=adj_end {
+                            if matches!(self.board[rr * 8 + cc], Some(p) if !p.white && p.kind == ChessKind::Pawn) {
+                                passed = false;
+                                break 'w_chk;
+                            }
+                        }
+                    }
+                    if passed {
+                        score -= 15 + (6 - r as i32) * 10;
+                    }
+                } else {
+                    'b_chk: for rr in (r + 1)..8 {
+                        for cc in adj_start..=adj_end {
+                            if matches!(self.board[rr * 8 + cc], Some(p) if p.white && p.kind == ChessKind::Pawn) {
+                                passed = false;
+                                break 'b_chk;
+                            }
+                        }
+                    }
+                    if passed {
+                        score += 15 + (r as i32 - 1) * 10;
+                    }
+                }
+            }
+        }
         score
     }
 }
 
-fn minimax_black(pos: &Position, depth: u8, mut alpha: i32, mut beta: i32) -> i32 {
-    let moves = pos.legal_moves();
+fn move_order_score(pos: &Position, mv: ChessMove) -> i32 {
+    let mut s = 0i32;
+    if let Some(victim) = pos.board[mv.to as usize] {
+        let attacker = pos.board[mv.from as usize].map_or(100, |p| p.value());
+        s += 10_000 + victim.value() * 10 - attacker;
+    } else if pos.board[mv.from as usize].is_some_and(|p| p.kind == ChessKind::Pawn)
+        && Some(mv.to) == pos.en_passant
+    {
+        s += 10_900;
+    }
+    if let Some(promo) = mv.promo {
+        s += match promo {
+            ChessKind::Queen => 9_000,
+            _ => 3_000,
+        };
+    }
+    if pos.board[mv.from as usize].is_some_and(|p| p.kind == ChessKind::King)
+        && (mv.from as usize).abs_diff(mv.to as usize) == 2
+    {
+        s += 250;
+    }
+    let to_r = (mv.to / 8) as i32;
+    let to_c = (mv.to % 8) as i32;
+    s += (4 - ((to_r - 3).abs().min((to_r - 4).abs()) + (to_c - 3).abs().min((to_c - 4).abs()))) * 6;
+    s
+}
+
+fn order_moves(pos: &Position, moves: &mut [ChessMove]) {
+    moves.sort_by_cached_key(|&mv| std::cmp::Reverse(move_order_score(pos, mv)));
+}
+
+fn quiesce_black(
+    pos: &Position,
+    mut alpha: i32,
+    mut beta: i32,
+    q_depth: u8,
+    nodes: &mut u32,
+    deadline: Option<Instant>,
+) -> Option<i32> {
+    *nodes = nodes.wrapping_add(1);
+    if (*nodes & 1023) == 0 && deadline.is_some_and(|d| Instant::now() >= d) {
+        return None;
+    }
+    let stand = pos.evaluate_for_black();
+    if q_depth == 0 {
+        return Some(stand);
+    }
+
+    let maximizing = !pos.white_turn;
+    if maximizing {
+        if stand >= beta {
+            return Some(beta);
+        }
+        if stand > alpha {
+            alpha = stand;
+        }
+        let mut caps: Vec<ChessMove> = pos
+            .legal_moves()
+            .into_iter()
+            .filter(|m| {
+                pos.board[m.to as usize].is_some()
+                    || m.promo.is_some()
+                    || (pos.board[m.from as usize].is_some_and(|p| p.kind == ChessKind::Pawn)
+                        && Some(m.to) == pos.en_passant)
+            })
+            .collect();
+        order_moves(pos, &mut caps);
+        for mv in caps {
+            let child = pos.apply_move(mv);
+            let score = quiesce_black(&child, alpha, beta, q_depth - 1, nodes, deadline)?;
+            if score >= beta {
+                return Some(beta);
+            }
+            if score > alpha {
+                alpha = score;
+            }
+        }
+        Some(alpha)
+    } else {
+        if stand <= alpha {
+            return Some(alpha);
+        }
+        if stand < beta {
+            beta = stand;
+        }
+        let mut caps: Vec<ChessMove> = pos
+            .legal_moves()
+            .into_iter()
+            .filter(|m| {
+                pos.board[m.to as usize].is_some()
+                    || m.promo.is_some()
+                    || (pos.board[m.from as usize].is_some_and(|p| p.kind == ChessKind::Pawn)
+                        && Some(m.to) == pos.en_passant)
+            })
+            .collect();
+        order_moves(pos, &mut caps);
+        for mv in caps {
+            let child = pos.apply_move(mv);
+            let score = quiesce_black(&child, alpha, beta, q_depth - 1, nodes, deadline)?;
+            if score <= alpha {
+                return Some(alpha);
+            }
+            if score < beta {
+                beta = score;
+            }
+        }
+        Some(beta)
+    }
+}
+
+fn search_black(
+    pos: &Position,
+    depth: u8,
+    ext_left: u8,
+    mut alpha: i32,
+    mut beta: i32,
+    use_quiesce: bool,
+    nodes: &mut u32,
+    deadline: Option<Instant>,
+) -> Option<i32> {
+    *nodes = nodes.wrapping_add(1);
+    if (*nodes & 1023) == 0 && deadline.is_some_and(|d| Instant::now() >= d) {
+        return None;
+    }
+
+    let mut moves = pos.legal_moves();
+    let in_check = pos.in_check(pos.white_turn);
     if moves.is_empty() {
-        return if pos.in_check(pos.white_turn) {
+        return Some(if in_check {
             if pos.white_turn { 30_000 + depth as i32 } else { -30_000 - depth as i32 }
         } else {
             0
+        });
+    }
+    if pos.is_insufficient_material() {
+        return Some(0);
+    }
+
+    let next_depth = if depth == 0 && in_check && ext_left > 0 {
+        1
+    } else {
+        depth
+    };
+    if next_depth == 0 {
+        return if use_quiesce {
+            quiesce_black(pos, alpha, beta, 5, nodes, deadline)
+        } else {
+            Some(pos.evaluate_for_black())
         };
     }
-    if depth == 0 || pos.is_insufficient_material() {
-        return pos.evaluate_for_black();
-    }
+
+    order_moves(pos, &mut moves);
+    let next_ext = if in_check && depth == 0 {
+        ext_left.saturating_sub(1)
+    } else {
+        ext_left
+    };
 
     if !pos.white_turn {
         let mut best = i32::MIN + 1;
         for mv in moves {
             let child = pos.apply_move(mv);
-            let val = minimax_black(&child, depth - 1, alpha, beta);
+            let val = search_black(&child, next_depth - 1, next_ext, alpha, beta, use_quiesce, nodes, deadline)?;
             if val > best {
                 best = val;
             }
@@ -477,12 +791,12 @@ fn minimax_black(pos: &Position, depth: u8, mut alpha: i32, mut beta: i32) -> i3
                 break;
             }
         }
-        best
+        Some(best)
     } else {
         let mut best = i32::MAX - 1;
         for mv in moves {
             let child = pos.apply_move(mv);
-            let val = minimax_black(&child, depth - 1, alpha, beta);
+            let val = search_black(&child, next_depth - 1, next_ext, alpha, beta, use_quiesce, nodes, deadline)?;
             if val < best {
                 best = val;
             }
@@ -493,14 +807,52 @@ fn minimax_black(pos: &Position, depth: u8, mut alpha: i32, mut beta: i32) -> i3
                 break;
             }
         }
-        best
+        Some(best)
     }
+}
+
+fn opening_book_reply(pos: &Position, ply: u16, legal: &[ChessMove]) -> Option<ChessMove> {
+    if ply > 4 || pos.white_turn {
+        return None;
+    }
+    let has = |from: u8, to: u8| legal.iter().copied().find(|m| m.from == from && m.to == to);
+    let is_piece = |sq: usize, white: bool, kind: ChessKind| {
+        matches!(pos.board[sq], Some(p) if p.white == white && p.kind == kind)
+    };
+    if ply == 1 {
+        // 1. e4 -> c5 (Sicilian Defense), 1. d4 -> Nf6, 1. c4 -> e5
+        if is_piece(36, true, ChessKind::Pawn) && pos.board[52].is_none() {
+            return has(10, 26); // c7-c5
+        }
+        if is_piece(35, true, ChessKind::Pawn) && pos.board[51].is_none() {
+            return has(6, 21); // Ng8-f6
+        }
+        if is_piece(34, true, ChessKind::Pawn) && pos.board[50].is_none() {
+            return has(12, 28); // e7-e5
+        }
+        return has(11, 27); // d7-d5 solid fallback
+    }
+    if ply == 3 {
+        // After 1.e4 c5 2.Nf3 -> d6 or Nc6
+        if is_piece(26, false, ChessKind::Pawn) && is_piece(45, true, ChessKind::Knight) {
+            return has(11, 19).or_else(|| has(1, 18));
+        }
+        // After 1.d4 Nf6 2.c4 -> e6
+        if is_piece(21, false, ChessKind::Knight) && is_piece(34, true, ChessKind::Pawn) {
+            return has(12, 20);
+        }
+    }
+    None
 }
 
 /// Interactive Chess game (`Player = White`, `Koko = Black`).
 #[derive(Debug, Clone)]
 pub struct ChessGame {
     pos: Position,
+    pub started: bool,
+    pub elo: u16,
+    ply_count: u16,
+    prng: u32,
     pub selected: Option<u8>,
     pub legal_targets: Vec<u8>,
     pub last_move: Option<(u8, u8)>,
@@ -516,6 +868,10 @@ impl Default for ChessGame {
     fn default() -> Self {
         Self {
             pos: Position::initial(),
+            started: false,
+            elo: 1200,
+            ply_count: 0,
+            prng: 0xC4E5_3000,
             selected: None,
             legal_targets: Vec::new(),
             last_move: None,
@@ -538,8 +894,33 @@ impl ChessGame {
         self.pos.white_turn
     }
 
-    pub fn reset_board(&mut self) {
+    pub fn set_elo(&mut self, elo: u16) {
+        if !self.started {
+            let snapped = ((elo.clamp(200, 3000) + 50) / 100) * 100;
+            self.elo = snapped.clamp(200, 3000);
+        }
+    }
+
+    pub fn adjust_elo(&mut self, delta: i16) {
+        let next = (self.elo as i32 + delta as i32).clamp(200, 3000) as u16;
+        self.set_elo(next);
+    }
+
+    pub fn elo_tier_label(&self) -> &'static str {
+        match self.elo {
+            ..=500 => "Easy",
+            600..=1100 => "Club",
+            1200..=1700 => "Sharp",
+            1800..=2300 => "Master",
+            2400..=2800 => "Grandmaster",
+            _ => "3000 Unbeatable",
+        }
+    }
+
+    pub fn start_match(&mut self) {
         self.pos = Position::initial();
+        self.started = true;
+        self.ply_count = 0;
         self.selected = None;
         self.legal_targets.clear();
         self.last_move = None;
@@ -548,9 +929,30 @@ impl ChessGame {
         self.koko_think_at = None;
     }
 
+    pub fn reset_board(&mut self) {
+        self.pos = Position::initial();
+        self.started = false;
+        self.ply_count = 0;
+        self.selected = None;
+        self.legal_targets.clear();
+        self.last_move = None;
+        self.outcome = None;
+        self.in_check = false;
+        self.koko_think_at = None;
+    }
+
+    fn next_rand(&mut self) -> u32 {
+        let mut x = self.prng;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.prng = x;
+        x
+    }
+
     /// Handles clicking square `0..64`. Returns `Some(outcome)` if the player's move ends the game.
     pub fn click_square(&mut self, sq: usize) -> Option<ChessOutcome> {
-        if self.outcome.is_some() || !self.pos.white_turn || sq >= 64 {
+        if !self.started || self.outcome.is_some() || !self.pos.white_turn || sq >= 64 {
             return None;
         }
 
@@ -559,6 +961,7 @@ impl ChessGame {
                 let legal = self.pos.legal_moves();
                 if let Some(mv) = legal.into_iter().find(|m| m.from == from && m.to == sq as u8) {
                     self.pos = self.pos.apply_move(mv);
+                    self.ply_count = self.ply_count.saturating_add(1);
                     self.last_move = Some((mv.from, mv.to));
                     self.selected = None;
                     self.legal_targets.clear();
@@ -591,10 +994,10 @@ impl ChessGame {
         None
     }
 
-    /// Executes Koko's Black reply once the short thinking delay elapses.
+    /// Executes Koko's Black reply scaled cleanly from `200` (Easy) to `3000` (Hardest).
     pub fn step(&mut self, now: Instant) -> Option<ChessOutcome> {
         let ready_at = self.koko_think_at?;
-        if now < ready_at || self.outcome.is_some() || self.pos.white_turn {
+        if !self.started || now < ready_at || self.outcome.is_some() || self.pos.white_turn {
             return None;
         }
         self.koko_think_at = None;
@@ -604,26 +1007,106 @@ impl ChessGame {
             return self.finish_turn(true);
         }
 
-        // Order captures first to sharpen alpha-beta pruning.
-        moves.sort_by_key(|m| {
-            let cap = self.pos.board[m.to as usize].map_or(0, |p| p.value());
-            std::cmp::Reverse(cap + if m.promo.is_some() { 800 } else { 0 })
-        });
+        let chosen = self.pick_black_move(&mut moves);
+        self.pos = self.pos.apply_move(chosen);
+        self.ply_count = self.ply_count.saturating_add(1);
+        self.last_move = Some((chosen.from, chosen.to));
+        self.finish_turn(true)
+    }
 
-        let mut best_mv = moves[0];
-        let mut best_val = i32::MIN + 1;
-        for mv in moves {
-            let child = self.pos.apply_move(mv);
-            let val = minimax_black(&child, 1, best_val, i32::MAX - 1);
-            if val > best_val {
-                best_val = val;
-                best_mv = mv;
+    fn pick_black_move(&mut self, moves: &mut [ChessMove]) -> ChessMove {
+        if self.elo >= 1800 {
+            if let Some(book_mv) = opening_book_reply(&self.pos, self.ply_count, moves) {
+                return book_mv;
             }
         }
 
-        self.pos = self.pos.apply_move(best_mv);
-        self.last_move = Some((best_mv.from, best_mv.to));
-        self.finish_turn(true)
+        order_moves(&self.pos, moves);
+
+        let pieces_left = self.pos.board.iter().flatten().count();
+        let (max_depth, use_quiesce, ext, slack_cp, max_pool) = match self.elo {
+            ..=400 => {
+                let cp = 130 - ((self.elo.saturating_sub(200) as i32) * 30 / 100);
+                (0u8, false, 0u8, cp.max(60), 4usize)
+            }
+            500..=1100 => {
+                let cp = 50 - (((self.elo - 500) as i32) * 6 / 100);
+                (1, false, 0, cp.max(12), 2)
+            }
+            1200..=1700 => (if self.elo >= 1500 { 2 } else { 1 }, true, 1, 0, 1),
+            1800..=2400 => (if self.elo >= 2200 { 3 } else { 2 }, true, 1, 0, 1),
+            _ => {
+                let target = if pieces_left <= 10 { 5 } else { 4 };
+                (target, true, 2, 0, 1)
+            }
+        };
+
+        let mut scored: Vec<(ChessMove, i32)> = Vec::with_capacity(moves.len());
+        let mut nodes = 0u32;
+
+        // First baseline pass (guaranteed completion: 1-ply for low ELO, depth 2..3 otherwise).
+        let base_depth = max_depth.min(2);
+        for &mv in moves.iter() {
+            let child = self.pos.apply_move(mv);
+            let val = search_black(
+                &child,
+                base_depth,
+                ext,
+                i32::MIN + 1,
+                i32::MAX - 1,
+                use_quiesce,
+                &mut nodes,
+                None,
+            )
+            .unwrap_or(0);
+            scored.push((mv, val));
+        }
+
+        if max_depth > base_depth {
+            let deadline = Some(Instant::now() + Duration::from_millis(if self.elo >= 2900 { 180 } else { 90 }));
+            'id_loop: for d in (base_depth + 1)..=max_depth {
+                // Re-order root moves by previous iteration score for optimal alpha-beta cutoffs.
+                scored.sort_by_key(|&(_, s)| std::cmp::Reverse(s));
+                let mut iter_scores: Vec<(ChessMove, i32)> = Vec::with_capacity(scored.len());
+                let mut alpha = i32::MIN + 1;
+                for &(mv, _) in &scored {
+                    let child = self.pos.apply_move(mv);
+                    let Some(val) = search_black(
+                        &child,
+                        d,
+                        ext,
+                        alpha,
+                        i32::MAX - 1,
+                        use_quiesce,
+                        &mut nodes,
+                        deadline,
+                    ) else {
+                        break 'id_loop;
+                    };
+                    if val > alpha {
+                        alpha = val;
+                    }
+                    iter_scores.push((mv, val));
+                }
+                scored = iter_scores;
+            }
+        }
+
+        scored.sort_by_key(|&(_, s)| std::cmp::Reverse(s));
+        let best_score = scored[0].1;
+        if slack_cp > 0 && scored.len() > 1 {
+            let eligible: Vec<ChessMove> = scored
+                .iter()
+                .take(max_pool)
+                .filter(|&&(_, s)| best_score - s <= slack_cp)
+                .map(|&(m, _)| m)
+                .collect();
+            if eligible.len() > 1 {
+                let idx = (self.next_rand() as usize) % eligible.len();
+                return eligible[idx];
+            }
+        }
+        scored[0].0
     }
 
     fn finish_turn(&mut self, schedule_none: bool) -> Option<ChessOutcome> {
@@ -664,7 +1147,21 @@ mod tests {
     #[test]
     fn generates_20_opening_moves_and_responds() {
         let mut g = ChessGame::default();
+        assert!(!g.started);
         assert_eq!(g.pos.legal_moves().len(), 20);
+        // Must pick ELO / start match before moving
+        assert_eq!(g.click_square(52), None);
+        assert_eq!(g.selected, None);
+
+        g.set_elo(200);
+        assert_eq!(g.elo, 200);
+        assert_eq!(g.elo_tier_label(), "Easy");
+        g.set_elo(3000);
+        assert_eq!(g.elo, 3000);
+        assert_eq!(g.elo_tier_label(), "3000 Unbeatable");
+
+        g.start_match();
+        assert!(g.started);
         // Click e2 (52) -> highlights e3 (44) & e4 (36), play e2-e4
         g.click_square(52);
         assert_eq!(g.legal_targets.len(), 2);
@@ -673,9 +1170,13 @@ mod tests {
         assert!(!g.is_white_turn());
         assert!(g.koko_think_at.is_some());
 
-        // Trigger AI reply
+        // Trigger 3000 ELO reply (Sicilian Defense 1...c5 from GM book)
         let _ = g.step(Instant::now() + Duration::from_secs(1));
         assert!(g.is_white_turn());
-        assert!(g.last_move.is_some());
+        assert_eq!(g.last_move, Some((10, 26)));
+
+        // Reset returns cleanly to pre-game ELO selector
+        g.reset_board();
+        assert!(!g.started);
     }
 }

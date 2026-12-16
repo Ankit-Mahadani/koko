@@ -65,7 +65,9 @@ use crate::providers::metrics::MetricsProvider;
 use crate::providers::notifications::NotificationProvider;
 use crate::providers::hud::HudProvider;
 use crate::providers::privacy::{is_startup_enabled, poll_privacy_status, set_startup_enabled};
-use crate::providers::screentime::{read_codex_used_percent, scan_running_ai_apps};
+use crate::providers::screentime::{
+    read_codex_used_percent, read_opencode_today_stats, scan_running_ai_apps,
+};
 use crate::providers::updater::UpdateProvider;
 use crate::providers::voice::VoiceSpeaker;
 use crate::providers::weather::WeatherProvider;
@@ -218,6 +220,7 @@ impl WindowController {
         state.set_notifications(notif_provider.snapshot());
         state.running_ai_apps = scan_running_ai_apps();
         state.codex_quota_pct = read_codex_used_percent();
+        state.opencode_today = read_opencode_today_stats();
         state.privacy = poll_privacy_status();
         if let Some(vol) = poll_master_volume() {
             state.volume = vol;
@@ -1053,27 +1056,39 @@ unsafe extern "system" fn island_wnd_proc(
                             ctrl.state.record_recent_exe(exe.clone());
                         }
                     }
-                    let busy_ui = ctrl.anim_running
+                    let game_busy = ctrl.state.mini_game.active
+                        || ctrl.state.runner_game.active
                         || (ctrl.state.mode == IslandMode::Expanded
                             && ctrl.state.active_tab == IslandTab::Games);
-                    let running_ai = if !busy_ui && ctrl.heartbeat_ticks % 2 == 0 {
+                    let running_ai = if !game_busy
+                        && (ctrl.heartbeat_ticks == 1 || ctrl.heartbeat_ticks % 2 == 0)
+                    {
                         scan_running_ai_apps()
                     } else {
                         ctrl.state.running_ai_apps.clone()
                     };
-                    let codex_quota = if !busy_ui && ctrl.heartbeat_ticks % 10 == 0 {
+                    let codex_quota = if !game_busy
+                        && (ctrl.heartbeat_ticks == 1 || ctrl.heartbeat_ticks % 10 == 0)
+                    {
                         read_codex_used_percent()
+                    } else {
+                        None
+                    };
+                    let opencode_today = if !game_busy
+                        && (ctrl.heartbeat_ticks == 1 || ctrl.heartbeat_ticks % 10 == 0)
+                    {
+                        read_opencode_today_stats()
                     } else {
                         None
                     };
                     let privacy = poll_privacy_status();
                     let vol = poll_master_volume();
-                    let devs = if !busy_ui && ctrl.heartbeat_ticks % 5 == 0 {
+                    let devs = if !game_busy && ctrl.heartbeat_ticks % 5 == 0 {
                         Some(list_output_devices())
                     } else {
                         None
                     };
-                    let dev = if !busy_ui && ctrl.heartbeat_ticks % 2 == 0 {
+                    let dev = if !game_busy && ctrl.heartbeat_ticks % 2 == 0 {
                         Some(poll_dev_snapshot(
                             &ctrl.state.store.watched_repo,
                             ctrl.heartbeat_ticks % 6 == 0,
@@ -1092,6 +1107,7 @@ unsafe extern "system" fn island_wnd_proc(
                         fg_exe.as_deref(),
                         running_ai,
                         codex_quota,
+                        opencode_today,
                     );
                     if ctrl.state.pet.wants_global_cursor() {
                         if let Some((nx, ny)) = sample_global_cursor_norm(hwnd) {

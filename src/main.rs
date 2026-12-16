@@ -4,6 +4,7 @@
 
 mod app;
 mod chess;
+mod games;
 mod pet;
 mod platform;
 mod providers;

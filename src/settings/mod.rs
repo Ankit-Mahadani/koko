@@ -265,6 +265,14 @@ impl ThemePreset {
     }
 }
 
+/// Single persisted local leaderboard record across Koko mini-games.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaderboardEntry {
+    pub game: String,
+    pub score: u32,
+    pub date: String,
+}
+
 /// Persistent user state stored in `%LOCALAPPDATA%\Koko\state.txt`.
 #[derive(Debug, Clone)]
 pub struct KokoStore {
@@ -286,9 +294,17 @@ pub struct KokoStore {
     pub pet_energy: u8,
     pub game_best: u32,
     pub runner_best: u32,
+    pub snake_best: u32,
+    pub g2048_best: u32,
+    pub chess_wins: u32,
+    pub ttt_wins: u32,
+    pub reflex_best_ms: u32,
+    pub leaderboard: Vec<LeaderboardEntry>,
     pub watched_repo: String,
     pub ai_streak_days: u32,
     pub last_ai_date: String,
+    pub ai_wall_date: String,
+    pub ai_wall_secs: u32,
     pub recent_capture_enabled: bool,
     pub focus_minutes: u32,
     pub focus_streak_days: u32,
@@ -334,9 +350,17 @@ impl Default for KokoStore {
             pet_energy: 85,
             game_best: 0,
             runner_best: 0,
+            snake_best: 0,
+            g2048_best: 0,
+            chess_wins: 0,
+            ttt_wins: 0,
+            reflex_best_ms: 0,
+            leaderboard: Vec::new(),
             watched_repo: String::new(),
             ai_streak_days: 0,
             last_ai_date: String::new(),
+            ai_wall_date: String::new(),
+            ai_wall_secs: 0,
             recent_capture_enabled: false,
             focus_minutes: 25,
             focus_streak_days: 0,
@@ -405,9 +429,17 @@ impl KokoStore {
             pet_energy: 85,
             game_best: 0,
             runner_best: 0,
+            snake_best: 0,
+            g2048_best: 0,
+            chess_wins: 0,
+            ttt_wins: 0,
+            reflex_best_ms: 0,
+            leaderboard: Vec::new(),
             watched_repo: String::new(),
             ai_streak_days: 0,
             last_ai_date: String::new(),
+            ai_wall_date: String::new(),
+            ai_wall_secs: 0,
             recent_capture_enabled: false,
             focus_minutes: 25,
             focus_streak_days: 0,
@@ -530,12 +562,32 @@ impl KokoStore {
                 Some("RUNNER_BEST") if parts.len() >= 2 => {
                     store.runner_best = parts[1].parse::<u32>().unwrap_or(0);
                 }
+                Some("GAME_STATS") if parts.len() >= 6 => {
+                    store.snake_best = parts[1].parse::<u32>().unwrap_or(0);
+                    store.g2048_best = parts[2].parse::<u32>().unwrap_or(0);
+                    store.chess_wins = parts[3].parse::<u32>().unwrap_or(0);
+                    store.ttt_wins = parts[4].parse::<u32>().unwrap_or(0);
+                    store.reflex_best_ms = parts[5].parse::<u32>().unwrap_or(0);
+                }
+                Some("LB_ROW") if parts.len() >= 4 => {
+                    if let Ok(score) = parts[2].parse::<u32>() {
+                        store.leaderboard.push(LeaderboardEntry {
+                            game: unescape_field(parts[1]),
+                            score,
+                            date: unescape_field(parts[3]),
+                        });
+                    }
+                }
                 Some("WATCH_REPO") if parts.len() >= 2 => {
                     store.watched_repo = unescape_field(parts[1]);
                 }
                 Some("AI_STREAK") if parts.len() >= 3 => {
                     store.ai_streak_days = parts[1].parse::<u32>().unwrap_or(0);
                     store.last_ai_date = unescape_field(parts[2]);
+                }
+                Some("AI_WALL") if parts.len() >= 3 => {
+                    store.ai_wall_date = unescape_field(parts[1]);
+                    store.ai_wall_secs = parts[2].parse::<u32>().unwrap_or(0);
                 }
                 Some("FOCUS_STREAK") if parts.len() >= 4 => {
                     store.focus_streak_days = parts[1].parse::<u32>().unwrap_or(0);
@@ -727,6 +779,22 @@ impl KokoStore {
         self.screen_daily = kept;
     }
 
+    /// Records a ranked score run onto the local leaderboard (keeps top 12 highest scores).
+    pub fn record_leaderboard(&mut self, game: &str, score: u32, date: &str) {
+        if score == 0 {
+            return;
+        }
+        self.leaderboard.push(LeaderboardEntry {
+            game: game.to_string(),
+            score,
+            date: date.to_string(),
+        });
+        self.leaderboard.sort_by(|a, b| b.score.cmp(&a.score));
+        if self.leaderboard.len() > 12 {
+            self.leaderboard.truncate(12);
+        }
+    }
+
     /// Serializes store fields into tab-delimited `state.txt` lines.
     pub fn to_storage_string(&self) -> String {
         let mut out = String::new();
@@ -814,6 +882,18 @@ impl KokoStore {
         ));
         out.push_str(&format!("PET_CARE\t{}\t{}\n", self.pet_energy, self.game_best));
         out.push_str(&format!("RUNNER_BEST\t{}\n", self.runner_best));
+        out.push_str(&format!(
+            "GAME_STATS\t{}\t{}\t{}\t{}\t{}\n",
+            self.snake_best, self.g2048_best, self.chess_wins, self.ttt_wins, self.reflex_best_ms
+        ));
+        for row in self.leaderboard.iter().take(12) {
+            out.push_str(&format!(
+                "LB_ROW\t{}\t{}\t{}\n",
+                escape_field(&row.game),
+                row.score,
+                escape_field(&row.date)
+            ));
+        }
         if !self.watched_repo.is_empty() {
             out.push_str(&format!("WATCH_REPO\t{}\n", escape_field(&self.watched_repo)));
         }
@@ -822,6 +902,13 @@ impl KokoStore {
             self.ai_streak_days,
             escape_field(&self.last_ai_date)
         ));
+        if !self.ai_wall_date.is_empty() && self.ai_wall_secs > 0 {
+            out.push_str(&format!(
+                "AI_WALL\t{}\t{}\n",
+                escape_field(&self.ai_wall_date),
+                self.ai_wall_secs
+            ));
+        }
         out.push_str(&format!(
             "RECENT_OPT_IN\t{}\n",
             if self.recent_capture_enabled { "1" } else { "0" }

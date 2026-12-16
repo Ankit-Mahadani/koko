@@ -1,4 +1,4 @@
-//! Island layout views, 6-tab single-row bar + sub-views, dynamic stats sizing, and hit-testing.
+use crate::games::GridDir;
 
 /// Display mode of the Dynamic Island pill.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,24 +51,33 @@ pub enum GamesSubView {
     Reaction = 2,
     KokoRun = 3,
     Chess = 4,
+    Snake = 5,
+    Game2048 = 6,
+    Leaderboard = 7,
 }
 
 impl GamesSubView {
-    pub const ALL: [GamesSubView; 5] = [
+    pub const ALL: [GamesSubView; 8] = [
         GamesSubView::StarCatch,
         GamesSubView::TicTacToe,
         GamesSubView::Reaction,
         GamesSubView::KokoRun,
         GamesSubView::Chess,
+        GamesSubView::Snake,
+        GamesSubView::Game2048,
+        GamesSubView::Leaderboard,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
-            GamesSubView::StarCatch => "Star Catch",
-            GamesSubView::TicTacToe => "TicTacToe",
+            GamesSubView::StarCatch => "Stars",
+            GamesSubView::TicTacToe => "TTT",
             GamesSubView::Reaction => "Reflex",
-            GamesSubView::KokoRun => "Koko Run",
+            GamesSubView::KokoRun => "Run",
             GamesSubView::Chess => "Chess",
+            GamesSubView::Snake => "Snake",
+            GamesSubView::Game2048 => "2048",
+            GamesSubView::Leaderboard => "Ranks",
         }
     }
 }
@@ -293,7 +302,15 @@ pub enum HitZone {
     SetVoiceToggle,
     SetSfxToggle,
     ChessCell(usize),
+    ChessEloSet(u16),
+    ChessEloDelta(i16),
+    ChessStart,
     ChessReset,
+    SnakeDir(GridDir),
+    SnakeToggle,
+    G2048Dir(GridDir),
+    G2048Reset,
+    LeaderboardClear,
 }
 
 /// Simple DIP rectangle.
@@ -376,7 +393,7 @@ pub struct IslandLayout {
     pub tabs: [DipRect; 7],
     pub sub_tabs: [DipRect; 3],
     pub sys_sub_tabs: [DipRect; 4],
-    pub games_sub_tabs: [DipRect; 5],
+    pub games_sub_tabs: [DipRect; 8],
     pub body: DipRect,
     pub sub_body: DipRect,
     pub collapsed_media_rect: DipRect,
@@ -477,7 +494,16 @@ pub struct IslandLayout {
     pub runner_arena: DipRect,
     pub runner_btn: DipRect,
     pub chess_cells: [DipRect; 64],
+    pub chess_elo_bar: DipRect,
+    pub chess_elo_minus: DipRect,
+    pub chess_elo_plus: DipRect,
+    pub chess_elo_presets: [DipRect; 3],
     pub chess_reset_btn: DipRect,
+    pub snake_board: DipRect,
+    pub g2048_board: DipRect,
+    pub game_dpad: [DipRect; 4],
+    pub game_side_btn: DipRect,
+    pub lb_clear_btn: DipRect,
     // Settings sub-tab (under System)
     pub set_skin_cycle: DipRect,
     pub set_skin_add: DipRect,
@@ -610,10 +636,10 @@ impl IslandLayout {
                 bottom: body.top + 20.0,
             };
         }
-        let mut games_sub_tabs = [dummy_rect; 5];
-        let gsub_w = (body.right - body.left - 16.0) / 5.0;
+        let mut games_sub_tabs = [dummy_rect; 8];
+        let gsub_w = (body.right - body.left - 21.0) / 8.0;
         for (i, slot) in games_sub_tabs.iter_mut().enumerate() {
-            let x0 = body.left + (i as f32) * (gsub_w + 4.0);
+            let x0 = body.left + (i as f32) * (gsub_w + 3.0);
             *slot = DipRect {
                 left: x0,
                 top: body.top,
@@ -635,10 +661,10 @@ impl IslandLayout {
             bottom: pill.bottom - 8.0,
         };
         let collapsed_play_hit = DipRect {
-            left: (pill.right - 32.0).max(pill.left + 58.0),
-            top: pill.top + 7.0,
-            right: (pill.right - 8.0).max(pill.left + 62.0),
-            bottom: (pill.bottom - 7.0).max(pill.top + 12.0),
+            left: (pill.right - 35.0).max(pill.left + 58.0),
+            top: pill.top + 4.0,
+            right: (pill.right - 7.0).max(pill.left + 62.0),
+            bottom: (pill.bottom - 4.0).max(pill.top + 12.0),
         };
 
         // Home tab
@@ -1255,11 +1281,90 @@ impl IslandLayout {
                 };
             }
         }
+        let chess_info_left = home_text_rect.left + 178.0;
+        let chess_elo_minus = DipRect {
+            left: chess_info_left,
+            top: sub_body.top + 54.0,
+            right: chess_info_left + 20.0,
+            bottom: sub_body.top + 78.0,
+        };
+        let chess_elo_bar = DipRect {
+            left: chess_info_left + 24.0,
+            top: sub_body.top + 52.0,
+            right: body.right - 24.0,
+            bottom: sub_body.top + 80.0,
+        };
+        let chess_elo_plus = DipRect {
+            left: body.right - 20.0,
+            top: sub_body.top + 54.0,
+            right: body.right,
+            bottom: sub_body.top + 78.0,
+        };
+        let mut chess_elo_presets = [dummy_rect; 3];
+        let preset_w = (body.right - chess_info_left - 10.0) / 3.0;
+        for (i, slot) in chess_elo_presets.iter_mut().enumerate() {
+            let x0 = chess_info_left + (i as f32) * (preset_w + 5.0);
+            *slot = DipRect {
+                left: x0,
+                top: sub_body.top + 86.0,
+                right: x0 + preset_w,
+                bottom: sub_body.top + 108.0,
+            };
+        }
         let chess_reset_btn = DipRect {
-            left: home_text_rect.left + 178.0,
+            left: chess_info_left,
             top: body.bottom - 34.0,
             right: body.right,
             bottom: body.bottom - 6.0,
+        };
+        let snake_board = DipRect {
+            left: home_text_rect.left + 2.0,
+            top: sub_body.top + 2.0,
+            right: home_text_rect.left + 167.6,
+            bottom: sub_body.top + 167.6,
+        };
+        let g2048_board = DipRect {
+            left: home_text_rect.left + 2.0,
+            top: sub_body.top + 2.0,
+            right: home_text_rect.left + 166.0,
+            bottom: sub_body.top + 166.0,
+        };
+        let dpad_cx = (chess_info_left + body.right) * 0.5;
+        let dpad_cy = sub_body.top + 92.0;
+        let db = 24.0;
+        let game_dpad = [
+            // Up, Right, Down, Left
+            DipRect {
+                left: dpad_cx - db * 0.5,
+                top: dpad_cy - db * 1.15,
+                right: dpad_cx + db * 0.5,
+                bottom: dpad_cy - db * 0.15,
+            },
+            DipRect {
+                left: dpad_cx + db * 0.55,
+                top: dpad_cy - db * 0.5,
+                right: dpad_cx + db * 1.55,
+                bottom: dpad_cy + db * 0.5,
+            },
+            DipRect {
+                left: dpad_cx - db * 0.5,
+                top: dpad_cy + db * 0.15,
+                right: dpad_cx + db * 0.5,
+                bottom: dpad_cy + db * 1.15,
+            },
+            DipRect {
+                left: dpad_cx - db * 1.55,
+                top: dpad_cy - db * 0.5,
+                right: dpad_cx - db * 0.55,
+                bottom: dpad_cy + db * 0.5,
+            },
+        ];
+        let game_side_btn = chess_reset_btn;
+        let lb_clear_btn = DipRect {
+            left: body.right - 64.0,
+            top: sub_body.top + 2.0,
+            right: body.right,
+            bottom: sub_body.top + 22.0,
         };
 
         // Settings sub-tab (under System, uses full `sub_body` width)
@@ -1511,7 +1616,16 @@ impl IslandLayout {
             runner_arena,
             runner_btn,
             chess_cells,
+            chess_elo_bar,
+            chess_elo_minus,
+            chess_elo_plus,
+            chess_elo_presets,
             chess_reset_btn,
+            snake_board,
+            g2048_board,
+            game_dpad,
+            game_side_btn,
+            lb_clear_btn,
             set_skin_cycle,
             set_skin_add,
             set_skin_del,
@@ -1632,6 +1746,7 @@ impl IslandLayout {
         onboarding: bool,
         update_required: bool,
         mini_game_active: bool,
+        chess_started: bool,
         settings_creator_open: bool,
         x: f32,
         y: f32,
@@ -2054,13 +2169,66 @@ impl IslandLayout {
                         }
                     }
                     GamesSubView::Chess => {
-                        for (i, r) in self.chess_cells.iter().enumerate() {
-                            if r.contains(x, y) {
-                                return HitZone::ChessCell(i);
+                        if !chess_started {
+                            if self.chess_elo_minus.contains(x, y) {
+                                return HitZone::ChessEloDelta(-100);
+                            }
+                            if self.chess_elo_plus.contains(x, y) {
+                                return HitZone::ChessEloDelta(100);
+                            }
+                            if self.chess_elo_bar.contains(x, y) {
+                                let w = (self.chess_elo_bar.right - self.chess_elo_bar.left).max(1.0);
+                                let t = ((x - self.chess_elo_bar.left) / w).clamp(0.0, 1.0);
+                                let elo = 200 + ((t * 28.0).round() as u16) * 100;
+                                return HitZone::ChessEloSet(elo);
+                            }
+                            const ELO_PRESETS: [u16; 3] = [200, 1500, 3000];
+                            for (i, r) in self.chess_elo_presets.iter().enumerate() {
+                                if r.contains(x, y) {
+                                    return HitZone::ChessEloSet(ELO_PRESETS[i]);
+                                }
+                            }
+                            if self.chess_reset_btn.contains(x, y) {
+                                return HitZone::ChessStart;
+                            }
+                        } else {
+                            for (i, r) in self.chess_cells.iter().enumerate() {
+                                if r.contains(x, y) {
+                                    return HitZone::ChessCell(i);
+                                }
+                            }
+                            if self.chess_reset_btn.contains(x, y) {
+                                return HitZone::ChessReset;
                             }
                         }
-                        if self.chess_reset_btn.contains(x, y) {
-                            return HitZone::ChessReset;
+                    }
+                    GamesSubView::Snake => {
+                        const DIRS: [GridDir; 4] =
+                            [GridDir::Up, GridDir::Right, GridDir::Down, GridDir::Left];
+                        for (i, r) in self.game_dpad.iter().enumerate() {
+                            if r.contains(x, y) {
+                                return HitZone::SnakeDir(DIRS[i]);
+                            }
+                        }
+                        if self.game_side_btn.contains(x, y) || self.snake_board.contains(x, y) {
+                            return HitZone::SnakeToggle;
+                        }
+                    }
+                    GamesSubView::Game2048 => {
+                        const DIRS: [GridDir; 4] =
+                            [GridDir::Up, GridDir::Right, GridDir::Down, GridDir::Left];
+                        for (i, r) in self.game_dpad.iter().enumerate() {
+                            if r.contains(x, y) {
+                                return HitZone::G2048Dir(DIRS[i]);
+                            }
+                        }
+                        if self.game_side_btn.contains(x, y) {
+                            return HitZone::G2048Reset;
+                        }
+                    }
+                    GamesSubView::Leaderboard => {
+                        if self.lb_clear_btn.contains(x, y) {
+                            return HitZone::LeaderboardClear;
                         }
                     }
                 }

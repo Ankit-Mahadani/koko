@@ -27,6 +27,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_TEXT_ALIGNMENT,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TRIMMING,
     DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_TEXT_ALIGNMENT_TRAILING,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -113,6 +114,7 @@ pub struct DCompRenderer {
     metric_val_format: IDWriteTextFormat,
     subtitle_format: IDWriteTextFormat,
     small_format: IDWriteTextFormat,
+    right_small_format: IDWriteTextFormat,
     center_small_format: IDWriteTextFormat,
     chess_piece_format: IDWriteTextFormat,
     swapchain: IDXGISwapChain1,
@@ -175,6 +177,12 @@ impl DCompRenderer {
             DWRITE_FONT_WEIGHT_NORMAL,
             10.5,
             DWRITE_TEXT_ALIGNMENT_LEADING,
+        )?;
+        let right_small_format = create_text_format(
+            &dwrite_factory,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            10.5,
+            DWRITE_TEXT_ALIGNMENT_TRAILING,
         )?;
         let center_small_format = create_text_format(
             &dwrite_factory,
@@ -250,6 +258,7 @@ impl DCompRenderer {
             metric_val_format,
             subtitle_format,
             small_format,
+            right_small_format,
             center_small_format,
             chess_piece_format,
             swapchain,
@@ -548,6 +557,9 @@ impl DCompRenderer {
                                 GamesSubView::Reaction.label(),
                                 GamesSubView::KokoRun.label(),
                                 GamesSubView::Chess.label(),
+                                GamesSubView::Snake.label(),
+                                GamesSubView::Game2048.label(),
+                                GamesSubView::Leaderboard.label(),
                             ];
                             self.draw_sub_tabs(
                                 &layout.games_sub_tabs,
@@ -621,7 +633,7 @@ impl DCompRenderer {
                 && state.active_alert_text().is_none()
                 && !state.has_volume_osd();
             let mut right_edge = if collapsed_media_showing {
-                layout.collapsed_play_hit.left - 24.0
+                layout.collapsed_play_hit.left - 6.0
             } else {
                 layout.pill.right - 10.0
             };
@@ -858,11 +870,11 @@ impl DCompRenderer {
         if state.media.has_track() {
             let mut media_rect = to_d2d_rect(layout.collapsed_media_rect);
             let priv_pad = if state.privacy.mic_active && state.privacy.cam_active {
-                44.0
-            } else if state.privacy.mic_active || state.privacy.cam_active {
-                34.0
-            } else {
                 24.0
+            } else if state.privacy.mic_active || state.privacy.cam_active {
+                14.0
+            } else {
+                4.0
             };
             media_rect.right = (layout.collapsed_play_hit.left - priv_pad).max(media_rect.left + 20.0);
             let (active_line, _) = state.active_lyrics();
@@ -873,10 +885,11 @@ impl DCompRenderer {
                     rgba(0.88, 0.91, 0.98, 0.90 * alpha),
                 ),
             };
+            let eq_cx = (layout.collapsed_play_hit.left + layout.collapsed_play_hit.right) * 0.5;
             unsafe {
                 self.draw_text_utf8(text, &self.subtitle_format, &media_rect, color);
                 self.draw_equalizer(
-                    layout.collapsed_play_hit.left - 13.0,
+                    eq_cx,
                     (layout.pill.top + layout.pill.bottom) * 0.5,
                     state.media.is_playing,
                     state.media_phase,
@@ -884,13 +897,6 @@ impl DCompRenderer {
                     ag,
                     ab,
                     alpha,
-                );
-                self.draw_play_pause_button(
-                    layout.collapsed_play_hit,
-                    12.0,
-                    state.media.is_playing,
-                    rgba(ar, ag, ab, 0.26 * alpha),
-                    rgba(0.97, 0.99, 1.0, 0.96 * alpha),
                 );
             }
         } else if state.focus.running {
@@ -1748,6 +1754,360 @@ impl DCompRenderer {
             GamesSubView::Chess => {
                 self.draw_chess_game(state, layout, ar, ag, ab, alpha);
             }
+            GamesSubView::Snake => {
+                self.draw_snake_game(state, layout, ar, ag, ab, alpha);
+            }
+            GamesSubView::Game2048 => {
+                self.draw_2048_game(state, layout, ar, ag, ab, alpha);
+            }
+            GamesSubView::Leaderboard => {
+                self.draw_leaderboard_tab(state, layout, ar, ag, ab, alpha);
+            }
+        }
+    }
+
+    unsafe fn draw_game_dpad(&self, layout: &IslandLayout, ar: f32, ag: f32, ab: f32, alpha: f32) {
+        const ARROWS: [&str; 4] = ["\u{25B2}", "\u{25B6}", "\u{25BC}", "\u{25C0}"];
+        for (i, rect) in layout.game_dpad.iter().enumerate() {
+            self.draw_pill_button(
+                *rect,
+                ARROWS[i],
+                rgba(ar * 0.6 + 0.12, ag * 0.6 + 0.12, ab * 0.6 + 0.16, 0.28 * alpha),
+                rgba(0.96, 0.98, 1.0, 0.96 * alpha),
+            );
+        }
+    }
+
+    unsafe fn draw_snake_game(
+        &self,
+        state: &AppState,
+        layout: &IslandLayout,
+        ar: f32,
+        ag: f32,
+        ab: f32,
+        alpha: f32,
+    ) {
+        let g = &state.snake_game;
+        let board = layout.snake_board;
+        let cw = (board.right - board.left) / crate::games::SNAKE_COLS as f32;
+        let ch = (board.bottom - board.top) / crate::games::SNAKE_ROWS as f32;
+        unsafe {
+            self.fill_round_rect(board, 8.0, rgba(0.05, 0.06, 0.10, 0.92 * alpha));
+            self.stroke_round_rect(board, 8.0, rgba(1.0, 1.0, 1.0, 0.10 * alpha), 1.0);
+
+            // Subtle checkerboard grid cells
+            for r in 0..crate::games::SNAKE_ROWS {
+                for c in 0..crate::games::SNAKE_COLS {
+                    if (r + c) % 2 == 0 {
+                        let cell = D2D_RECT_F {
+                            left: board.left + c as f32 * cw,
+                            top: board.top + r as f32 * ch,
+                            right: board.left + (c + 1) as f32 * cw,
+                            bottom: board.top + (r + 1) as f32 * ch,
+                        };
+                        self.brush.SetColor(&rgba(1.0, 1.0, 1.0, 0.025 * alpha));
+                        self.d2d_ctx.FillRectangle(&cell, &self.brush);
+                    }
+                }
+            }
+
+            // Food apple
+            let fx = board.left + (g.food.0 as f32 + 0.5) * cw;
+            let fy = board.top + (g.food.1 as f32 + 0.5) * ch;
+            let food_dot = D2D1_ELLIPSE {
+                point: vec2(fx, fy),
+                radiusX: cw * if g.food_golden { 0.38 } else { 0.32 },
+                radiusY: ch * if g.food_golden { 0.38 } else { 0.32 },
+            };
+            self.brush.SetColor(&if g.food_golden {
+                rgba(1.0, 0.84, 0.25, alpha)
+            } else {
+                rgba(1.0, 0.36, 0.44, alpha)
+            });
+            self.d2d_ctx.FillEllipse(&food_dot, &self.brush);
+
+            // Snake body
+            for (idx, &(sx, sy)) in g.body.iter().enumerate() {
+                let seg = DipRect {
+                    left: board.left + sx as f32 * cw + 1.1,
+                    top: board.top + sy as f32 * ch + 1.1,
+                    right: board.left + (sx + 1) as f32 * cw - 1.1,
+                    bottom: board.top + (sy + 1) as f32 * ch - 1.1,
+                };
+                let col = if idx == 0 {
+                    rgba(0.38, 0.96, 0.68, alpha)
+                } else {
+                    rgba(0.24, 0.78, 0.56, (0.95 - (idx as f32 * 0.02).min(0.4)) * alpha)
+                };
+                self.fill_round_rect(seg, 3.2, col);
+            }
+
+            let info_left = layout.game_side_btn.left;
+            let info_right = layout.game_side_btn.right;
+            let top = layout.sub_body.top + 4.0;
+            self.draw_text_utf8(
+                &format!("Snake  •  Best {}", state.store.snake_best),
+                &self.subtitle_format,
+                &D2D_RECT_F {
+                    left: info_left,
+                    top,
+                    right: info_right,
+                    bottom: top + 18.0,
+                },
+                rgba(0.96, 0.98, 1.0, 0.96 * alpha),
+            );
+            let status = if g.game_over {
+                format!("Crashed! {} pts", g.score)
+            } else if g.active {
+                format!("Score {}  •  {} apples", g.score, g.apples)
+            } else {
+                "Arrows / WASD / D-Pad".to_string()
+            };
+            self.draw_text_utf8(
+                &status,
+                &self.small_format,
+                &D2D_RECT_F {
+                    left: info_left,
+                    top: top + 21.0,
+                    right: info_right,
+                    bottom: top + 40.0,
+                },
+                if g.game_over {
+                    rgba(1.0, 0.50, 0.50, 0.96 * alpha)
+                } else {
+                    rgba(0.76, 0.86, 0.98, 0.90 * alpha)
+                },
+            );
+            self.draw_game_dpad(layout, ar, ag, ab, alpha);
+            self.draw_pill_button(
+                layout.game_side_btn,
+                if g.active {
+                    "Pause"
+                } else if g.game_over {
+                    "Play Again"
+                } else {
+                    "Start Snake"
+                },
+                rgba(0.32, 0.88, 0.62, 0.28 * alpha),
+                rgba(0.98, 0.99, 1.0, alpha),
+            );
+        }
+    }
+
+    unsafe fn draw_2048_game(
+        &self,
+        state: &AppState,
+        layout: &IslandLayout,
+        ar: f32,
+        ag: f32,
+        ab: f32,
+        alpha: f32,
+    ) {
+        let g = &state.g2048_game;
+        let board = layout.g2048_board;
+        let gap = 4.0;
+        let tile_w = (board.right - board.left - gap * 5.0) / 4.0;
+        let tile_h = (board.bottom - board.top - gap * 5.0) / 4.0;
+        unsafe {
+            self.fill_round_rect(board, 8.0, rgba(0.09, 0.11, 0.16, 0.94 * alpha));
+            for i in 0..16usize {
+                let r = (i / 4) as f32;
+                let c = (i % 4) as f32;
+                let rect = DipRect {
+                    left: board.left + gap + c * (tile_w + gap),
+                    top: board.top + gap + r * (tile_h + gap),
+                    right: board.left + gap + c * (tile_w + gap) + tile_w,
+                    bottom: board.top + gap + r * (tile_h + gap) + tile_h,
+                };
+                let v = g.grid[i];
+                let (bg, fg) = match v {
+                    0 => (rgba(1.0, 1.0, 1.0, 0.06 * alpha), rgba(0.0, 0.0, 0.0, 0.0)),
+                    2 => (rgba(0.24, 0.28, 0.36, 0.94 * alpha), rgba(0.96, 0.98, 1.0, alpha)),
+                    4 => (rgba(0.30, 0.36, 0.44, 0.95 * alpha), rgba(0.98, 0.97, 0.90, alpha)),
+                    8 => (rgba(0.92, 0.56, 0.30, 0.95 * alpha), rgba(0.99, 0.99, 1.0, alpha)),
+                    16 => (rgba(0.95, 0.44, 0.34, 0.96 * alpha), rgba(0.99, 0.99, 1.0, alpha)),
+                    32 => (rgba(0.94, 0.32, 0.42, 0.96 * alpha), rgba(0.99, 0.99, 1.0, alpha)),
+                    64 => (rgba(0.88, 0.20, 0.36, 0.98 * alpha), rgba(0.99, 0.99, 1.0, alpha)),
+                    128 | 256 | 512 => (
+                        rgba(0.93, 0.72, 0.24, 0.96 * alpha),
+                        rgba(0.10, 0.12, 0.16, alpha),
+                    ),
+                    _ => (rgba(0.40, 0.88, 0.66, 0.98 * alpha), rgba(0.08, 0.12, 0.14, alpha)),
+                };
+                self.fill_round_rect(rect, 5.0, bg);
+                if v > 0 {
+                    let lbl = v.to_string();
+                    let tr = D2D_RECT_F {
+                        left: rect.left,
+                        top: rect.top + (tile_h - 13.0) * 0.5,
+                        right: rect.right,
+                        bottom: rect.bottom,
+                    };
+                    self.draw_text_utf8(&lbl, &self.center_small_format, &tr, fg);
+                }
+            }
+
+            let info_left = layout.game_side_btn.left;
+            let info_right = layout.game_side_btn.right;
+            let top = layout.sub_body.top + 4.0;
+            self.draw_text_utf8(
+                &format!("2048  •  Best {}", state.store.g2048_best),
+                &self.subtitle_format,
+                &D2D_RECT_F {
+                    left: info_left,
+                    top,
+                    right: info_right,
+                    bottom: top + 18.0,
+                },
+                rgba(0.96, 0.98, 1.0, 0.96 * alpha),
+            );
+            let sub = if g.game_over {
+                format!("No moves! Score {}", g.score)
+            } else if g.won_2048 {
+                format!("2048! Score {}", g.score)
+            } else {
+                format!("Score {}  •  Max {}", g.score, g.max_tile)
+            };
+            self.draw_text_utf8(
+                &sub,
+                &self.small_format,
+                &D2D_RECT_F {
+                    left: info_left,
+                    top: top + 21.0,
+                    right: info_right,
+                    bottom: top + 40.0,
+                },
+                if g.game_over {
+                    rgba(1.0, 0.50, 0.50, 0.96 * alpha)
+                } else {
+                    rgba(0.76, 0.86, 0.98, 0.90 * alpha)
+                },
+            );
+            self.draw_game_dpad(layout, ar, ag, ab, alpha);
+            self.draw_pill_button(
+                layout.game_side_btn,
+                "New 2048",
+                rgba(ar, ag, ab, 0.28 * alpha),
+                rgba(0.98, 0.99, 1.0, alpha),
+            );
+        }
+    }
+
+    unsafe fn draw_leaderboard_tab(
+        &self,
+        state: &AppState,
+        layout: &IslandLayout,
+        ar: f32,
+        ag: f32,
+        ab: f32,
+        alpha: f32,
+    ) {
+        let area = layout.sub_body;
+        let s = &state.store;
+        unsafe {
+            self.draw_text_utf8(
+                "Local Leaderboard & Personal Bests",
+                &self.subtitle_format,
+                &D2D_RECT_F {
+                    left: area.left,
+                    top: area.top + 3.0,
+                    right: layout.lb_clear_btn.left - 8.0,
+                    bottom: area.top + 22.0,
+                },
+                rgba(0.96, 0.98, 1.0, 0.96 * alpha),
+            );
+            self.draw_pill_button(
+                layout.lb_clear_btn,
+                "Reset",
+                rgba(1.0, 1.0, 1.0, 0.08 * alpha),
+                rgba(0.90, 0.94, 0.98, alpha),
+            );
+
+            let reflex_txt = if s.reflex_best_ms > 0 {
+                format!("{}ms", s.reflex_best_ms)
+            } else {
+                "-".to_string()
+            };
+            let summary = format!(
+                "Stars: {}  •  Run: {}  •  Snake: {}  •  2048: {}  •  Chess W: {}  •  TTT W: {}  •  Reflex: {reflex_txt}",
+                s.game_best, s.runner_best, s.snake_best, s.g2048_best, s.chess_wins, s.ttt_wins
+            );
+            let sum_box = DipRect {
+                left: area.left,
+                top: area.top + 27.0,
+                right: area.right,
+                bottom: area.top + 52.0,
+            };
+            self.fill_round_rect(sum_box, 7.0, rgba(ar, ag, ab, 0.12 * alpha));
+            self.draw_text_utf8(
+                &summary,
+                &self.small_format,
+                &D2D_RECT_F {
+                    left: sum_box.left + 8.0,
+                    top: sum_box.top + 5.0,
+                    right: sum_box.right - 8.0,
+                    bottom: sum_box.bottom,
+                },
+                rgba(0.92, 0.96, 1.0, 0.94 * alpha),
+            );
+
+            if s.leaderboard.is_empty() {
+                self.draw_text_utf8(
+                    "Finish a run in Stars, Run, Snake, 2048, or Chess to rank here!",
+                    &self.small_format,
+                    &D2D_RECT_F {
+                        left: area.left,
+                        top: area.top + 66.0,
+                        right: area.right,
+                        bottom: area.bottom,
+                    },
+                    rgba(0.72, 0.78, 0.88, 0.84 * alpha),
+                );
+            } else {
+                let row_h = 26.0;
+                for (i, entry) in s.leaderboard.iter().take(4).enumerate() {
+                    let y0 = area.top + 58.0 + (i as f32) * (row_h + 4.0);
+                    let row = DipRect {
+                        left: area.left,
+                        top: y0,
+                        right: area.right,
+                        bottom: y0 + row_h,
+                    };
+                    self.fill_round_rect(row, 7.0, rgba(1.0, 1.0, 1.0, 0.05 * alpha));
+                    let medal = match i {
+                        0 => "#1",
+                        1 => "#2",
+                        2 => "#3",
+                        _ => "#4",
+                    };
+                    self.draw_text_utf8(
+                        &format!("{medal}   {}", entry.game),
+                        &self.small_format,
+                        &D2D_RECT_F {
+                            left: row.left + 10.0,
+                            top: row.top + 5.0,
+                            right: row.right - 130.0,
+                            bottom: row.bottom,
+                        },
+                        if i == 0 {
+                            rgba(1.0, 0.84, 0.36, 0.98 * alpha)
+                        } else {
+                            rgba(0.95, 0.98, 1.0, 0.94 * alpha)
+                        },
+                    );
+                    self.draw_text_utf8(
+                        &format!("{} pts  ({})", entry.score, entry.date),
+                        &self.right_small_format,
+                        &D2D_RECT_F {
+                            left: row.right - 150.0,
+                            top: row.top + 5.0,
+                            right: row.right - 10.0,
+                            bottom: row.bottom,
+                        },
+                        rgba(ar, ag, ab, 0.95 * alpha),
+                    );
+                }
+            }
         }
     }
 
@@ -1839,71 +2199,170 @@ impl DCompRenderer {
 
             let info_left = layout.chess_reset_btn.left;
             let info_right = layout.chess_reset_btn.right;
-            let top = layout.sub_body.top + 8.0;
-            self.draw_text_utf8(
-                "Chess vs Koko",
-                &self.subtitle_format,
-                &D2D_RECT_F {
-                    left: info_left,
-                    top,
-                    right: info_right,
-                    bottom: top + 20.0,
-                },
-                rgba(0.96, 0.98, 1.0, 0.96 * alpha),
-            );
-            let status = match g.outcome {
-                Some(crate::chess::ChessOutcome::WhiteWins) => "Checkmate! You Win!",
-                Some(crate::chess::ChessOutcome::BlackWins) => "Checkmate! Koko Wins",
-                Some(crate::chess::ChessOutcome::Draw) => "Stalemate / Draw",
-                None if g.koko_think_at.is_some() => "Koko thinking...",
-                None if g.in_check => "CHECK! Protect King",
-                None => "Your Turn (White)",
-            };
-            self.draw_text_utf8(
-                status,
-                &self.small_format,
-                &D2D_RECT_F {
-                    left: info_left,
-                    top: top + 24.0,
-                    right: info_right,
-                    bottom: top + 46.0,
-                },
-                if g.in_check {
-                    rgba(1.0, 0.48, 0.48, 0.96 * alpha)
+            let top = layout.sub_body.top + 4.0;
+            if !g.started {
+                self.draw_text_utf8(
+                    "Chess vs Koko",
+                    &self.subtitle_format,
+                    &D2D_RECT_F {
+                        left: info_left,
+                        top,
+                        right: info_right,
+                        bottom: top + 18.0,
+                    },
+                    rgba(0.96, 0.98, 1.0, 0.96 * alpha),
+                );
+                let elo_col = if g.elo >= 2800 {
+                    rgba(1.0, 0.42, 0.48, 0.98 * alpha)
+                } else if g.elo >= 1800 {
+                    rgba(0.99, 0.78, 0.40, 0.96 * alpha)
                 } else {
-                    rgba(0.76, 0.85, 0.98, 0.92 * alpha)
-                },
-            );
-            let legend = "White = You   Pink = Koko";
-            self.draw_text_utf8(
-                legend,
-                &self.small_format,
-                &D2D_RECT_F {
-                    left: info_left,
-                    top: top + 48.0,
-                    right: info_right,
-                    bottom: top + 68.0,
-                },
-                rgba(0.62, 0.70, 0.82, 0.86 * alpha),
-            );
-            let score = format!("You {}  •  Draw {}  •  Koko {}", g.your_wins, g.draws, g.koko_wins);
-            self.draw_text_utf8(
-                &score,
-                &self.small_format,
-                &D2D_RECT_F {
-                    left: info_left,
-                    top: top + 74.0,
-                    right: info_right,
-                    bottom: top + 96.0,
-                },
-                rgba(0.86, 0.92, 1.0, 0.92 * alpha),
-            );
-            self.draw_pill_button(
-                layout.chess_reset_btn,
-                "New Game",
-                rgba(ar, ag, ab, 0.28 * alpha),
-                rgba(0.98, 0.99, 1.0, alpha),
-            );
+                    rgba(0.43, 0.91, 0.72, 0.96 * alpha)
+                };
+                let elo_hdr = format!("ELO {}  •  {}", g.elo, g.elo_tier_label());
+                self.draw_text_utf8(
+                    &elo_hdr,
+                    &self.small_format,
+                    &D2D_RECT_F {
+                        left: info_left,
+                        top: top + 20.0,
+                        right: info_right,
+                        bottom: top + 38.0,
+                    },
+                    elo_col,
+                );
+
+                // Interactive 200..3000 ELO slider bar with - / + steppers
+                self.draw_pill_button(
+                    layout.chess_elo_minus,
+                    "-",
+                    rgba(1.0, 1.0, 1.0, 0.09 * alpha),
+                    rgba(0.96, 0.98, 1.0, alpha),
+                );
+                self.draw_pill_button(
+                    layout.chess_elo_plus,
+                    "+",
+                    rgba(1.0, 1.0, 1.0, 0.09 * alpha),
+                    rgba(0.96, 0.98, 1.0, alpha),
+                );
+                let track_cy = (layout.chess_elo_bar.top + layout.chess_elo_bar.bottom) * 0.5;
+                let track = DipRect {
+                    left: layout.chess_elo_bar.left,
+                    top: track_cy - 3.5,
+                    right: layout.chess_elo_bar.right,
+                    bottom: track_cy + 3.5,
+                };
+                self.fill_round_rect(track, 3.5, rgba(1.0, 1.0, 1.0, 0.14 * alpha));
+                let frac = ((g.elo.saturating_sub(200) as f32) / 2800.0).clamp(0.0, 1.0);
+                let fill_right = track.left + (track.right - track.left) * frac;
+                if fill_right > track.left + 2.0 {
+                    self.fill_round_rect(
+                        DipRect {
+                            left: track.left,
+                            top: track.top,
+                            right: fill_right,
+                            bottom: track.bottom,
+                        },
+                        3.5,
+                        elo_col,
+                    );
+                }
+                let thumb = D2D1_ELLIPSE {
+                    point: vec2(fill_right, track_cy),
+                    radiusX: 5.5,
+                    radiusY: 5.5,
+                };
+                self.brush.SetColor(&rgba(0.98, 0.99, 1.0, alpha));
+                self.d2d_ctx.FillEllipse(&thumb, &self.brush);
+
+                const ELO_PRESETS: [(u16, &str); 3] = [(200, "200"), (1500, "1500"), (3000, "3000")];
+                for (i, &(val, lbl)) in ELO_PRESETS.iter().enumerate() {
+                    let active = g.elo == val;
+                    self.draw_pill_button(
+                        layout.chess_elo_presets[i],
+                        lbl,
+                        if active {
+                            rgba(ar, ag, ab, 0.28 * alpha)
+                        } else {
+                            rgba(1.0, 1.0, 1.0, 0.07 * alpha)
+                        },
+                        rgba(0.96, 0.98, 1.0, alpha),
+                    );
+                }
+
+                self.draw_pill_button(
+                    layout.chess_reset_btn,
+                    "Start Match",
+                    rgba(0.32, 0.88, 0.62, 0.30 * alpha),
+                    rgba(0.98, 0.99, 1.0, alpha),
+                );
+            } else {
+                self.draw_text_utf8(
+                    &format!("Chess  •  ELO {}", g.elo),
+                    &self.subtitle_format,
+                    &D2D_RECT_F {
+                        left: info_left,
+                        top,
+                        right: info_right,
+                        bottom: top + 20.0,
+                    },
+                    rgba(0.96, 0.98, 1.0, 0.96 * alpha),
+                );
+                let status = match g.outcome {
+                    Some(crate::chess::ChessOutcome::WhiteWins) => "Checkmate! You Win!",
+                    Some(crate::chess::ChessOutcome::BlackWins) => "Checkmate! Koko Wins",
+                    Some(crate::chess::ChessOutcome::Draw) => "Stalemate / Draw",
+                    None if g.koko_think_at.is_some() => "Koko thinking...",
+                    None if g.in_check => "CHECK! Protect King",
+                    None => "Your Turn (White)",
+                };
+                self.draw_text_utf8(
+                    status,
+                    &self.small_format,
+                    &D2D_RECT_F {
+                        left: info_left,
+                        top: top + 24.0,
+                        right: info_right,
+                        bottom: top + 46.0,
+                    },
+                    if g.in_check {
+                        rgba(1.0, 0.48, 0.48, 0.96 * alpha)
+                    } else {
+                        rgba(0.76, 0.85, 0.98, 0.92 * alpha)
+                    },
+                );
+                let legend = "White = You   Pink = Koko";
+                self.draw_text_utf8(
+                    legend,
+                    &self.small_format,
+                    &D2D_RECT_F {
+                        left: info_left,
+                        top: top + 48.0,
+                        right: info_right,
+                        bottom: top + 68.0,
+                    },
+                    rgba(0.62, 0.70, 0.82, 0.86 * alpha),
+                );
+                let score =
+                    format!("You {}  •  Draw {}  •  Koko {}", g.your_wins, g.draws, g.koko_wins);
+                self.draw_text_utf8(
+                    &score,
+                    &self.small_format,
+                    &D2D_RECT_F {
+                        left: info_left,
+                        top: top + 74.0,
+                        right: info_right,
+                        bottom: top + 96.0,
+                    },
+                    rgba(0.86, 0.92, 1.0, 0.92 * alpha),
+                );
+                self.draw_pill_button(
+                    layout.chess_reset_btn,
+                    "New Game",
+                    rgba(ar, ag, ab, 0.28 * alpha),
+                    rgba(0.98, 0.99, 1.0, alpha),
+                );
+            }
         }
     }
 
@@ -2971,7 +3430,14 @@ impl DCompRenderer {
                     );
                 }
 
-                let (streak_days, today_ai_mins, pace_pct) = state.ai_pace_summary();
+                let (streak_days, _, pace_pct) = state.ai_pace_summary();
+                let wall_secs = state.today_ai_wall_secs();
+                let budget_label = match state.store.ai_budget_minutes {
+                    60 => "1h".to_string(),
+                    240 => "4h".to_string(),
+                    m if m % 60 == 0 => format!("{}h", m / 60),
+                    m => format!("{m}m"),
+                };
                 let area = layout.ai_rows_area;
                 let pace_box = DipRect {
                     left: area.left,
@@ -2981,8 +3447,11 @@ impl DCompRenderer {
                 };
                 self.fill_round_rect(pace_box, 6.0, rgba(ar, ag, ab, 0.12 * alpha));
                 let pace_text = format!(
-                    "AI Streak: {}d  \u{2022}  Today: {}m  \u{2022}  Pace: {}% of budget",
-                    streak_days, today_ai_mins, pace_pct
+                    "AI Streak: {}d  \u{2022}  Today: {}  \u{2022}  Pace: {}% of {}",
+                    streak_days,
+                    format_duration_short(wall_secs),
+                    pace_pct,
+                    budget_label
                 );
                 self.draw_text_utf8(
                     &pace_text,
@@ -2997,9 +3466,9 @@ impl DCompRenderer {
                 );
 
                 let rows = state.ai_usage_rows();
-                let row_h = 34.0;
-                for (i, row) in rows.iter().take(3).enumerate() {
-                    let y0 = area.top + 25.0 + (i as f32) * (row_h + 4.0);
+                let row_h = 30.0;
+                for (i, row) in rows.iter().take(4).enumerate() {
+                    let y0 = area.top + 24.0 + (i as f32) * (row_h + 3.5);
                     let card = DipRect {
                         left: area.left,
                         top: y0,
@@ -3010,7 +3479,7 @@ impl DCompRenderer {
 
                     if row.is_live {
                         let dot = D2D1_ELLIPSE {
-                            point: vec2(card.left + 11.0, card.top + 11.0),
+                            point: vec2(card.left + 11.0, card.top + 10.5),
                             radiusX: 3.0,
                             radiusY: 3.0,
                         };
@@ -3024,19 +3493,20 @@ impl DCompRenderer {
                         card.left + 10.0
                     };
                     let time_str = format_duration_short(row.secs);
-                    let label = if row.is_live {
-                        format!("{}  (LIVE \u{2022} {time_str})", row.name)
-                    } else {
-                        format!("{}  ({time_str})", row.name)
+                    let label = match (row.is_live, row.detail.as_deref()) {
+                        (true, Some(d)) => format!("{}  (LIVE \u{2022} {time_str} \u{2022} {d})", row.name),
+                        (false, Some(d)) => format!("{}  ({time_str} \u{2022} {d})", row.name),
+                        (true, None) => format!("{}  (LIVE \u{2022} {time_str})", row.name),
+                        (false, None) => format!("{}  ({time_str})", row.name),
                     };
                     self.draw_text_utf8(
                         &label,
                         &self.small_format,
                         &D2D_RECT_F {
                             left: title_left,
-                            top: card.top + 4.0,
-                            right: card.right - 96.0,
-                            bottom: card.top + 19.0,
+                            top: card.top + 3.5,
+                            right: card.right - 118.0,
+                            bottom: card.top + 18.0,
                         },
                         rgba(0.96, 0.98, 1.0, 0.96 * alpha),
                     );
@@ -3044,16 +3514,16 @@ impl DCompRenderer {
                     let pct_label = if row.is_quota {
                         format!("{}% / 100% quota", row.used_pct)
                     } else {
-                        format!("{}% / 100%", row.used_pct)
+                        format!("{}% of {}", row.used_pct, budget_label)
                     };
                     self.draw_text_utf8(
                         &pct_label,
-                        &self.small_format,
+                        &self.right_small_format,
                         &D2D_RECT_F {
-                            left: card.right - 94.0,
-                            top: card.top + 4.0,
-                            right: card.right - 8.0,
-                            bottom: card.top + 19.0,
+                            left: card.right - 120.0,
+                            top: card.top + 3.5,
+                            right: card.right - 10.0,
+                            bottom: card.top + 18.0,
                         },
                         rgba(ar, ag, ab, 0.95 * alpha),
                     );
@@ -3139,11 +3609,11 @@ impl DCompRenderer {
                         let pct = ((entry.secs as u64 * 100) / total_secs as u64).min(100);
                         self.draw_text_utf8(
                             &format!("{} ({pct}%)", format_duration_short(entry.secs)),
-                            &self.small_format,
+                            &self.right_small_format,
                             &D2D_RECT_F {
-                                left: card.right - 94.0,
+                                left: card.right - 104.0,
                                 top: card.top + 3.0,
-                                right: card.right - 8.0,
+                                right: card.right - 10.0,
                                 bottom: card.top + 17.0,
                             },
                             rgba(0.76, 0.82, 0.90, 0.90 * alpha),
