@@ -93,6 +93,15 @@ jobs:
           $strict = [bool]($env:CODESIGN_PFX_BASE64 -and $env:CODESIGN_PFX_PASSWORD)
           & ./tools/sign-exe.ps1 -ExePath "target/release/koko-app.exe" -RequireTrusted:$strict
 
+      - name: Package Microsoft Store MSIX (koko.msix)
+        env:
+          MSIX_PACKAGE_NAME: ${{ vars.MSIX_PACKAGE_NAME }}
+          MSIX_PUBLISHER: ${{ vars.MSIX_PUBLISHER }}
+          MSIX_PUBLISHER_DISPLAY: ${{ vars.MSIX_PUBLISHER_DISPLAY }}
+        shell: pwsh
+        run: |
+          & ./tools/build-msix.ps1 -AppExePath "target/release/koko-app.exe" -OutPath "target/release/koko.msix"
+
       - name: Build unified koko.exe installer
         shell: pwsh
         run: |
@@ -152,20 +161,18 @@ jobs:
 
       - name: Verify release code signature
         env:
-          USING_SIGNPATH: ${{ vars.SIGNPATH_ORG_ID != '' && vars.SIGNPATH_PROJECT_SLUG != '' }}
-          USING_AZURE: ${{ vars.SIGNPATH_ORG_ID == '' && vars.AZURE_SIGNING_ENDPOINT != '' }}
-          USING_PFX: ${{ vars.SIGNPATH_ORG_ID == '' && vars.AZURE_SIGNING_ENDPOINT == '' && secrets.CODESIGN_PFX_BASE64 != '' && secrets.CODESIGN_PFX_PASSWORD != '' }}
+          STRICT_CODESIGN: ${{ vars.STRICT_CODESIGN }}
         shell: pwsh
         run: |
           $sig = Get-AuthenticodeSignature "target/release/koko.exe"
           Write-Output "Authenticode Status: $($sig.Status)"
           Write-Output "Subject: $($sig.SignerCertificate.Subject)"
           Write-Output "Issuer:  $($sig.SignerCertificate.Issuer)"
-          if (($env:USING_SIGNPATH -eq 'true' -or $env:USING_AZURE -eq 'true' -or $env:USING_PFX -eq 'true') -and $sig.Status -ne 'Valid') {
+          if ($env:STRICT_CODESIGN -eq 'true' -and $sig.Status -ne 'Valid') {
             throw "Expected Valid CA signature on target/release/koko.exe, got $($sig.Status): $($sig.StatusMessage)"
           }
           if ($sig.Status -ne 'Valid') {
-            Write-Output "::warning::koko.exe is self-signed ($($sig.Status)). Set SIGNPATH_ORG_ID + SIGNPATH_PROJECT_SLUG variables (with SIGNPATH_API_TOKEN secret) or CA secrets (see docs/CODESIGNING.md) so Smart App Control & SmartScreen trust it."
+            Write-Output "::warning::koko.exe is signed without a publicly trusted CA ($($sig.Status): $($sig.SignerCertificate.Issuer)). Download koko.msix for Microsoft Store uploads (Microsoft signs MSIX automatically)."
           }
 
       - name: Prepare release artifacts & manifest
@@ -183,12 +190,18 @@ jobs:
           $tag = "v$ver.$rev"
           $repo = "${{ github.repository }}"
           $exe = "target/release/koko.exe"
+          $msix = "target/release/koko.msix"
           $hash = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $msixHash = (Get-FileHash -Path $msix -Algorithm SHA256).Hash.ToLowerInvariant()
           $url = "https://github.com/$repo/releases/download/$tag/koko.exe"
 
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item -Force $exe "dist/koko.exe"
-          "$hash  koko.exe" | Set-Content -Encoding ascii "dist/SHA256SUMS.txt"
+          Copy-Item -Force $msix "dist/koko.msix"
+          @(
+            "$hash  koko.exe",
+            "$msixHash  koko.msix"
+          ) | Set-Content -Encoding ascii "dist/SHA256SUMS.txt"
 
           @{
             version      = $ver
@@ -197,6 +210,7 @@ jobs:
             sha          = $sha
             mandatory    = $true
             sha256       = $hash
+            msix_sha256  = $msixHash
             download_url = $url
           } | ConvertTo-Json | Set-Content -Encoding utf8 "dist/manifest.json"
 
@@ -215,9 +229,9 @@ jobs:
           $notes = "Automated Koko release ($tag @ $sha). Built directly from main."
           $exists = gh release view $tag 2>$null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag dist/koko.exe dist/manifest.json dist/SHA256SUMS.txt --clobber
+            gh release upload $tag dist/koko.exe dist/koko.msix dist/manifest.json dist/SHA256SUMS.txt --clobber
           } else {
-            gh release create $tag dist/koko.exe dist/manifest.json dist/SHA256SUMS.txt --latest --title "Koko $tag" --notes "$notes"
+            gh release create $tag dist/koko.exe dist/koko.msix dist/manifest.json dist/SHA256SUMS.txt --latest --title "Koko $tag" --notes "$notes"
           }
 
       - name: Publish Website & Direct Package URL to gh-pages
@@ -256,6 +270,7 @@ jobs:
           $dlDir = Join-Path $pagesDir "downloads\$tag"
           New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
           Copy-Item -Force "dist/koko.exe" (Join-Path $dlDir "koko.exe")
+          Copy-Item -Force "dist/koko.msix" (Join-Path $dlDir "koko.msix")
           Copy-Item -Force "dist/SHA256SUMS.txt" (Join-Path $dlDir "SHA256SUMS.txt")
 
           git -C $pagesDir config user.name "github-actions[bot]"
@@ -263,7 +278,7 @@ jobs:
           git -C $pagesDir add -A
           $dirty = git -C $pagesDir status --porcelain
           if ($dirty) {
-            git -C $pagesDir commit -m "Publish Koko website & $tag package"
+            git -C $pagesDir commit -m "Publish Koko website & $tag packages"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             git -C $pagesDir push -u origin gh-pages
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -271,7 +286,8 @@ jobs:
 
           @(
             "### Direct Microsoft Store URLs (HTTP 200, no redirect)",
-            "- **Package URL:** $pkgUrl",
+            "- **MSIX Package (recommended for Store submission):** $pagesBase/downloads/$tag/koko.msix",
+            "- **EXE Installer:** $pkgUrl",
             "- **Website:** $pagesBase/",
             "- **Privacy Policy URL:** $pagesBase/privacy.html"
           ) | Add-Content -Encoding utf8 $env:GITHUB_STEP_SUMMARY

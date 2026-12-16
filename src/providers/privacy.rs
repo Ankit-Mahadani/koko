@@ -1,7 +1,10 @@
 //! Windows privacy indicator (active mic/cam via ConsentStore) and Startup registry toggle.
 
+use std::sync::OnceLock;
+
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::ERROR_SUCCESS;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_QWORD, REG_SZ, REG_VALUE_TYPE,
@@ -29,8 +32,36 @@ pub fn poll_privacy_status() -> PrivacySnapshot {
     }
 }
 
-/// Returns true if Koko is registered in `HKCU\...\Run`.
+/// Returns true when Koko is running inside a packaged MSIX / Microsoft Store container.
+pub fn is_packaged_msix() -> bool {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        type GetPkgFullNameFn = unsafe extern "system" fn(*mut u32, *mut u16) -> i32;
+        unsafe {
+            if let Ok(k32) = GetModuleHandleW(w!("kernel32.dll")) {
+                if let Some(proc) = GetProcAddress(k32, windows::core::s!("GetCurrentPackageFullName"))
+                {
+                    let f: GetPkgFullNameFn = std::mem::transmute(proc);
+                    let mut len: u32 = 0;
+                    // ERROR_INSUFFICIENT_BUFFER (122) or ERROR_SUCCESS (0) means packaged; 15700 = APPMODEL_ERROR_NO_PACKAGE.
+                    let rc = f(&mut len, std::ptr::null_mut());
+                    if rc == 122 || rc == 0 {
+                        return true;
+                    }
+                }
+            }
+        }
+        std::env::current_exe()
+            .ok()
+            .is_some_and(|p| p.to_string_lossy().to_ascii_lowercase().contains("\\windowsapps\\"))
+    })
+}
+
+/// Returns true if Koko is registered in `HKCU\...\Run` (or managed by MSIX StartupTask).
 pub fn is_startup_enabled() -> bool {
+    if is_packaged_msix() {
+        return true;
+    }
     unsafe {
         let mut hkey = HKEY::default();
         if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, Some(0), KEY_READ, &mut hkey) != ERROR_SUCCESS
@@ -44,7 +75,11 @@ pub fn is_startup_enabled() -> bool {
 }
 
 /// Adds or removes Koko from `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+/// Packaged Microsoft Store builds manage startup via `AppxManifest.xml` `StartupTask`.
 pub fn set_startup_enabled(enabled: bool) -> bool {
+    if is_packaged_msix() {
+        return true;
+    }
     unsafe {
         let mut hkey = HKEY::default();
         if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, Some(0), KEY_WRITE, &mut hkey)

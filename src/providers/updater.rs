@@ -12,6 +12,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use super::net::{json_string_field, json_u64_field, winhttp_download_https, winhttp_get};
+use super::privacy::is_packaged_msix;
 
 pub const GITHUB_REPO: &str = "Ankit-Mahadani/koko";
 pub const RELEASES_PAGE_URL: &str = "https://github.com/Ankit-Mahadani/koko/releases/latest";
@@ -213,6 +214,11 @@ fn post_notify(hwnd_raw: isize, notify_msg: u32) {
 }
 
 fn perform_check(shared: &Arc<Mutex<UpdateState>>, hwnd_raw: isize, notify_msg: u32) {
+    if is_packaged_msix() {
+        // Microsoft Store manages MSIX package updates natively; do not overwrite read-only WindowsApps.
+        set_state(shared, hwnd_raw, notify_msg, UpdateState::UpToDate);
+        return;
+    }
     let prev_pending = shared
         .lock()
         .ok()
