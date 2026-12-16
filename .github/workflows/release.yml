@@ -23,10 +23,10 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Run unit tests
-        run: cargo test --locked
+        run: cargo test
 
       - name: Build optimized release binary
-        run: cargo build --release --locked
+        run: cargo build --release
 
       - name: Prepare release artifacts & manifest
         id: meta

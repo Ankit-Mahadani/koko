@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/assets/koko-logo.png" alt="Koko Logo" width="112" />
+
 # Koko
 
 **A featherweight (~1.23 MB) Windows 11 Dynamic Island with a reactive animated pet, custom skins & themes, synced lyrics, sound-reactive ambient light, live telemetry, AI usage & multi-range screen time, dev companion, drag-and-drop file shelf, and mandatory GitHub auto-updates.**

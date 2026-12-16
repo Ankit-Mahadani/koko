@@ -39,16 +39,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW,
     GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, KillTimer,
-    LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
-    GWLP_USERDATA, GWL_EXSTYLE, HICON, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION, MB_OK,
-    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SM_CXVIRTUALSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOREDRAW,
-    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNORMAL, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    LoadCursorW, LoadIconW, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassW,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu,
+    TranslateMessage, GWLP_USERDATA, GWL_EXSTYLE, HICON, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION,
+    IMAGE_ICON, LR_DEFAULTCOLOR, MB_OK, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE,
+    SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNORMAL, SW_SHOWNOACTIVATE,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND,
+    WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::app::{AppState, AudioCue, InputTarget, LocalDateTime, SystemVitals, UiAction};
@@ -620,8 +621,26 @@ impl TrayIcon {
     }
 }
 
-/// Builds a crisp 16x16 BGRA tray icon (dark pill circle with luminous cyan eyes).
+/// Loads the embedded Koko app logo (`IDI = 1`) at `16x16` for the tray, with procedural fallback.
 fn create_koko_tray_icon() -> (HICON, bool) {
+    if let Ok(hmodule) = unsafe { GetModuleHandleW(None) } {
+        let hinstance: HINSTANCE = hmodule.into();
+        if let Ok(handle) = unsafe {
+            LoadImageW(
+                Some(hinstance),
+                PCWSTR(1usize as *const u16),
+                IMAGE_ICON,
+                16,
+                16,
+                LR_DEFAULTCOLOR,
+            )
+        } {
+            if !handle.is_invalid() {
+                return (HICON(handle.0), true);
+            }
+        }
+    }
+
     const SIZE: usize = 16;
     let mut xor_bits = [0u8; SIZE * SIZE * 4];
     let and_bits = [0u8; SIZE * (SIZE / 8)];
@@ -682,9 +701,12 @@ pub fn create_island_window(log_enabled: bool) -> windows::core::Result<HWND> {
     let hinstance: HINSTANCE = hmodule.into();
     let cursor = unsafe { LoadCursorW(None, IDC_ARROW).ok() };
 
+    let app_icon = unsafe { LoadIconW(Some(hinstance), PCWSTR(1usize as *const u16)).ok() };
+
     let wc = WNDCLASSW {
         lpfnWndProc: Some(island_wnd_proc),
         hInstance: hinstance,
+        hIcon: app_icon.unwrap_or_default(),
         hCursor: cursor.unwrap_or_default(),
         lpszClassName: class_name,
         ..Default::default()
