@@ -1,0 +1,219 @@
+//! Shared WinHTTP HTTPS client, URL encoding, and lightweight JSON field helpers.
+
+use windows::core::{w, HSTRING, PCWSTR};
+use windows::Win32::Networking::WinHttp::{
+    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
+    WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_QUERY_STATUS_CODE,
+};
+
+struct WinHttpHandle(*mut core::ffi::c_void);
+
+impl Drop for WinHttpHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            let _ = unsafe { WinHttpCloseHandle(self.0) };
+        }
+    }
+}
+
+/// Performs a synchronous HTTPS GET via WinHTTP, returning `(status_code, utf8_body)`.
+pub fn winhttp_get(host: &str, path: &str, max_bytes: usize) -> Option<(u32, String)> {
+    let session = WinHttpHandle(unsafe {
+        WinHttpOpen(
+            w!("Koko/0.1.0"),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        )
+    });
+    if session.0.is_null() {
+        return None;
+    }
+
+    let host_w = HSTRING::from(host);
+    let connect = WinHttpHandle(unsafe { WinHttpConnect(session.0, &host_w, 443, 0) });
+    if connect.0.is_null() {
+        return None;
+    }
+
+    let path_w = HSTRING::from(path);
+    let accept_json = w!("application/json");
+    let accept_types = [accept_json, PCWSTR::null()];
+    let request = WinHttpHandle(unsafe {
+        WinHttpOpenRequest(
+            connect.0,
+            w!("GET"),
+            &path_w,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            accept_types.as_ptr(),
+            WINHTTP_FLAG_SECURE,
+        )
+    });
+    if request.0.is_null() {
+        return None;
+    }
+
+    unsafe {
+        WinHttpSendRequest(request.0, None, None, 0, 0, 0).ok()?;
+        WinHttpReceiveResponse(request.0, core::ptr::null_mut()).ok()?;
+    }
+
+    let mut status_code: u32 = 0;
+    let mut status_size: u32 = std::mem::size_of::<u32>() as u32;
+    let mut header_idx: u32 = 0;
+    unsafe {
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some((&mut status_code as *mut u32).cast()),
+            &mut status_size,
+            &mut header_idx,
+        )
+        .ok()?;
+    }
+
+    let mut body = Vec::with_capacity(4096);
+    loop {
+        let mut avail: u32 = 0;
+        if unsafe { WinHttpQueryDataAvailable(request.0, &mut avail) }.is_err() || avail == 0 {
+            break;
+        }
+        let chunk_len = avail.min(16 * 1024) as usize;
+        let start = body.len();
+        body.resize(start + chunk_len, 0);
+        let mut read: u32 = 0;
+        if unsafe {
+            WinHttpReadData(
+                request.0,
+                body[start..].as_mut_ptr().cast(),
+                chunk_len as u32,
+                &mut read,
+            )
+        }
+        .is_err()
+        {
+            return None;
+        }
+        body.truncate(start + read as usize);
+        if body.len() >= max_bytes {
+            break;
+        }
+    }
+
+    let text = String::from_utf8(body).ok()?;
+    Some((status_code, text))
+}
+
+/// Percent-encodes UTF-8 query parameter values.
+pub fn url_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            b' ' => out.push_str("%20"),
+            _ => {
+                out.push('%');
+                out.push(hex_upper(byte >> 4));
+                out.push(hex_upper(byte & 0x0F));
+            }
+        }
+    }
+    out
+}
+
+fn hex_upper(n: u8) -> char {
+    match n {
+        0..=9 => (b'0' + n) as char,
+        _ => (b'A' + (n - 10)) as char,
+    }
+}
+
+/// Extracts a JSON boolean field by exact key name.
+pub fn json_bool_field(json: &str, key: &str) -> Option<bool> {
+    let rest = find_json_value_start(json, key)?;
+    if rest.starts_with("true") {
+        Some(true)
+    } else if rest.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Extracts and unescapes a JSON string field by exact key name.
+pub fn json_string_field(json: &str, key: &str) -> Option<String> {
+    let rest = find_json_value_start(json, key)?;
+    if !rest.starts_with('"') {
+        return None;
+    }
+    decode_json_string(&rest[1..])
+}
+
+/// Returns the slice starting immediately at the value of `"key": ...`.
+pub fn find_json_value_start<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{key}\"");
+    let mut offset = 0usize;
+    while let Some(pos) = json[offset..].find(&needle) {
+        let after_key = &json[offset + pos + needle.len()..];
+        let trimmed = after_key.trim_start();
+        if let Some(after_colon) = trimmed.strip_prefix(':') {
+            return Some(after_colon.trim_start());
+        }
+        offset += pos + needle.len();
+    }
+    None
+}
+
+fn decode_json_string(s: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'b' => out.push('\u{0008}'),
+                'f' => out.push('\u{000C}'),
+                'u' => {
+                    let code = parse_hex4(&mut chars)?;
+                    if (0xD800..=0xDBFF).contains(&code) {
+                        if chars.next() == Some('\\') && chars.next() == Some('u') {
+                            let low = parse_hex4(&mut chars)?;
+                            let cp = 0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                            if let Some(c) = char::from_u32(cp) {
+                                out.push(c);
+                            }
+                        }
+                    } else if let Some(c) = char::from_u32(code as u32) {
+                        out.push(c);
+                    }
+                }
+                other => out.push(other),
+            },
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+fn parse_hex4(chars: &mut std::str::Chars<'_>) -> Option<u16> {
+    let mut val: u16 = 0;
+    for _ in 0..4 {
+        let c = chars.next()?;
+        let digit = c.to_digit(16)? as u16;
+        val = (val << 4) | digit;
+    }
+    Some(val)
+}

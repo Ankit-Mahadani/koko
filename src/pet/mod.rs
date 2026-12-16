@@ -1,0 +1,437 @@
+//! Procedural eye model, contextual mood state machine, and autonomous antics.
+
+/// Emotional / activity state of the Koko pet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mood {
+    Calm,
+    Focused,
+    Happy,
+    Sad,
+    Excited,
+    Curious,
+    Bored,
+    Sleepy,
+    Angry,
+}
+
+impl Mood {
+    /// Descriptive subtitle shown when expanded without media.
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Mood::Calm => "Mood: Calm  \u{2022}  Click pet to interact",
+            Mood::Focused => "Mood: Focused  \u{2022}  Working alongside you",
+            Mood::Happy => "Mood: Happy  \u{2022}  Feeling cozy",
+            Mood::Sad => "Mood: Sad  \u{2022}  Needs a gentle pet",
+            Mood::Excited => "Mood: Excited  \u{2022}  Playful energy!",
+            Mood::Curious => "Mood: Curious  \u{2022}  Watching closely",
+            Mood::Bored => "Mood: Bored  \u{2022}  Entertaining myself",
+            Mood::Sleepy => "Mood: Sleepy  \u{2022}  Dozy Zzz...",
+            Mood::Angry => "Mood: Angry  \u{2022}  Something malfunctioned!",
+        }
+    }
+
+    /// RGB accent color associated with this mood.
+    pub fn accent_rgb(self) -> (f32, f32, f32) {
+        match self {
+            Mood::Calm => (0.49, 0.83, 0.99),    // sky cyan
+            Mood::Focused => (0.38, 0.78, 0.96), // cool sapphire
+            Mood::Happy => (0.43, 0.91, 0.72),   // warm mint
+            Mood::Sad => (0.45, 0.62, 0.98),     // wistful blue
+            Mood::Excited => (0.98, 0.56, 0.75), // rose coral
+            Mood::Curious => (0.99, 0.78, 0.45), // amber gold
+            Mood::Bored => (0.85, 0.72, 0.98),   // soft plum
+            Mood::Sleepy => (0.65, 0.68, 0.96),  // twilight lavender
+            Mood::Angry => (0.99, 0.36, 0.36),   // fiery red
+        }
+    }
+}
+
+/// Short autonomous surprise animations when bored or working.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Antic {
+    None,
+    WinkLeft,
+    LookAround,
+    CursorPeek,
+    PlayfulHop,
+    SleepyYawn,
+}
+
+impl Antic {
+    fn duration_s(self) -> f32 {
+        match self {
+            Antic::None => 0.0,
+            Antic::WinkLeft => 0.65,
+            Antic::LookAround => 1.60,
+            Antic::CursorPeek => 2.60,
+            Antic::PlayfulHop => 0.90,
+            Antic::SleepyYawn => 1.25,
+        }
+    }
+}
+
+/// Snapshot of computed eye geometry in DIPs relative to the pet anchor center.
+#[derive(Debug, Clone, Copy)]
+pub struct EyeFrame {
+    pub left_center_x: f32,
+    pub right_center_x: f32,
+    pub center_y: f32,
+    pub shake_x: f32,
+    pub eye_rx: f32,
+    pub eye_ry: f32,
+    pub pupil_offset_x: f32,
+    pub pupil_offset_y: f32,
+    pub left_openness: f32,
+    pub right_openness: f32,
+    pub left_brow_tilt: f32,
+    pub right_brow_tilt: f32,
+    pub happy_arch: f32,
+    pub tear_alpha: f32,
+    pub sleep_zzz_phase: Option<f32>,
+    pub mood: Mood,
+}
+
+/// Procedural pet state machine driven by events, idle state, and brief animation bursts.
+pub struct PetState {
+    pub mood: Mood,
+    gaze_x: f32,
+    gaze_y: f32,
+    target_gaze_x: f32,
+    target_gaze_y: f32,
+    blink_timer_s: f32,
+    next_blink_s: f32,
+    blink_progress: Option<f32>,
+    reaction_s: f32,
+    antic: Antic,
+    antic_elapsed_s: f32,
+    sleep_zzz_phase: f32,
+    angry_phase: f32,
+    prng: u32,
+}
+
+impl PetState {
+    /// Creates a new pet in the `Calm` mood with deterministic PRNG seed.
+    pub fn new() -> Self {
+        Self {
+            mood: Mood::Calm,
+            gaze_x: 0.0,
+            gaze_y: 0.0,
+            target_gaze_x: 0.0,
+            target_gaze_y: 0.0,
+            blink_timer_s: 0.0,
+            next_blink_s: 3.6,
+            blink_progress: None,
+            reaction_s: 0.0,
+            antic: Antic::None,
+            antic_elapsed_s: 0.0,
+            sleep_zzz_phase: 0.0,
+            angry_phase: 0.0,
+            prng: 0x5A17_9E37,
+        }
+    }
+
+    /// Updates mood cleanly when context changes, preserving active petting reactions.
+    pub fn set_context_mood(&mut self, next: Mood) {
+        if self.reaction_s > 0.0 && next != Mood::Angry {
+            return;
+        }
+        if self.mood != next {
+            let prev = self.mood;
+            self.mood = next;
+            if next == Mood::Sleepy && prev != Mood::Sleepy {
+                self.start_antic(Antic::SleepyYawn);
+            } else if next == Mood::Angry && prev != Mood::Angry {
+                self.angry_phase = 0.0;
+                self.blink_progress = Some(0.0);
+            } else if next != Mood::Bored && self.antic != Antic::CursorPeek {
+                self.antic = Antic::None;
+                self.antic_elapsed_s = 0.0;
+            }
+        }
+    }
+
+    /// Returns true when the pet wants live global cursor tracking across the screen.
+    pub fn wants_global_cursor(&self) -> bool {
+        self.antic == Antic::CursorPeek
+    }
+
+    /// Advances procedural blink, gaze smoothing, mood reactions, and boredom antics.
+    pub fn tick(&mut self, dt: f32, is_hovered: bool) {
+        let follow_rate = if is_hovered || self.antic == Antic::CursorPeek {
+            16.0
+        } else {
+            7.5
+        };
+        let alpha = 1.0 - (-follow_rate * dt).exp();
+        self.gaze_x += (self.target_gaze_x - self.gaze_x) * alpha;
+        self.gaze_y += (self.target_gaze_y - self.gaze_y) * alpha;
+
+        if (self.target_gaze_x - self.gaze_x).abs() < 0.004 {
+            self.gaze_x = self.target_gaze_x;
+        }
+        if (self.target_gaze_y - self.gaze_y).abs() < 0.004 {
+            self.gaze_y = self.target_gaze_y;
+        }
+
+        // Advance active blink envelope (~180ms total, slower when sleepy/sad).
+        let blink_dur = match self.mood {
+            Mood::Sleepy => 0.30,
+            Mood::Sad => 0.24,
+            _ => 0.18,
+        };
+        if let Some(p) = self.blink_progress {
+            let next_p = p + dt / blink_dur;
+            if next_p >= 1.0 {
+                self.blink_progress = None;
+                self.blink_timer_s = 0.0;
+                self.next_blink_s = self.random_range(3.0, 6.2);
+            } else {
+                self.blink_progress = Some(next_p);
+            }
+        } else {
+            self.blink_timer_s += dt;
+            if self.blink_timer_s >= self.next_blink_s {
+                self.blink_progress = Some(0.0);
+            }
+        }
+
+        if self.reaction_s > 0.0 {
+            self.reaction_s = (self.reaction_s - dt).max(0.0);
+        }
+
+        if self.antic != Antic::None {
+            self.antic_elapsed_s += dt;
+            let dur = self.antic.duration_s();
+            if self.antic == Antic::LookAround {
+                let norm = (self.antic_elapsed_s / dur).clamp(0.0, 1.0);
+                if norm < 0.30 {
+                    self.target_gaze_x = -0.85;
+                    self.target_gaze_y = -0.15;
+                } else if norm < 0.65 {
+                    self.target_gaze_x = 0.85;
+                    self.target_gaze_y = -0.15;
+                } else if norm < 0.85 {
+                    self.target_gaze_x = 0.0;
+                    self.target_gaze_y = -0.75;
+                } else {
+                    self.target_gaze_x = 0.0;
+                    self.target_gaze_y = 0.0;
+                }
+            }
+            if self.antic_elapsed_s >= dur {
+                let ended = self.antic;
+                self.antic = Antic::None;
+                self.antic_elapsed_s = 0.0;
+                if !is_hovered && (ended == Antic::CursorPeek || ended == Antic::LookAround) {
+                    self.target_gaze_x = 0.0;
+                    self.target_gaze_y = 0.0;
+                }
+            }
+        }
+
+        if self.mood == Mood::Sleepy {
+            self.sleep_zzz_phase = (self.sleep_zzz_phase + dt * 0.75) % 1.0;
+        }
+        if self.mood == Mood::Angry {
+            self.angry_phase = (self.angry_phase + dt * 26.0) % std::f32::consts::TAU;
+        }
+    }
+
+    /// Triggers an idle heartbeat behavior depending on the pet's current mood.
+    pub fn trigger_idle_heartbeat(&mut self, is_hovered: bool) {
+        if is_hovered || self.antic != Antic::None {
+            return;
+        }
+
+        let roll = self.next_unit();
+        match self.mood {
+            Mood::Bored => {
+                // Surprise bored antics!
+                if roll < 0.30 {
+                    self.start_antic(Antic::CursorPeek);
+                } else if roll < 0.55 {
+                    self.start_antic(Antic::LookAround);
+                } else if roll < 0.80 {
+                    self.start_antic(Antic::WinkLeft);
+                } else {
+                    self.start_antic(Antic::PlayfulHop);
+                }
+            }
+            Mood::Focused => {
+                // While you work, occasionally peek at your cursor or blink naturally.
+                if roll < 0.32 {
+                    self.start_antic(Antic::CursorPeek);
+                } else if self.blink_progress.is_none() {
+                    self.blink_progress = Some(0.0);
+                }
+            }
+            Mood::Sleepy => {
+                if roll < 0.25 && self.blink_progress.is_none() {
+                    self.blink_progress = Some(0.0);
+                }
+            }
+            _ => {
+                if self.blink_progress.is_none() {
+                    self.blink_progress = Some(0.0);
+                }
+                if roll < 0.35 {
+                    self.target_gaze_x = self.random_range(-0.55, 0.55);
+                    self.target_gaze_y = self.random_range(-0.20, 0.20);
+                } else {
+                    self.target_gaze_x = 0.0;
+                    self.target_gaze_y = 0.0;
+                }
+            }
+        }
+    }
+
+    /// Updates gaze direction from normalized cursor offset relative to the pet anchor.
+    pub fn look_toward(&mut self, norm_x: f32, norm_y: f32) {
+        self.target_gaze_x = norm_x.clamp(-1.0, 1.0);
+        self.target_gaze_y = norm_y.clamp(-1.0, 1.0);
+    }
+
+    /// Relaxes gaze back to center when the cursor leaves the island.
+    pub fn relax_gaze(&mut self) {
+        self.target_gaze_x = 0.0;
+        self.target_gaze_y = 0.0;
+    }
+
+    /// Reacts to a user pet/click interaction with a joyful bounce and happy mood.
+    pub fn on_pet(&mut self) {
+        self.mood = if self.reaction_s > 0.0 || self.mood == Mood::Happy {
+            Mood::Excited
+        } else {
+            Mood::Happy
+        };
+        self.reaction_s = 1.6;
+        self.antic = Antic::PlayfulHop;
+        self.antic_elapsed_s = 0.0;
+        self.blink_progress = Some(0.0);
+    }
+
+    /// Returns true while any blink, reaction, antic, or continuous mood animation runs.
+    pub fn is_animating(&self) -> bool {
+        self.blink_progress.is_some()
+            || self.reaction_s > 0.0
+            || self.antic != Antic::None
+            || self.mood == Mood::Sleepy
+            || self.mood == Mood::Angry
+            || (self.target_gaze_x - self.gaze_x).abs() > 0.004
+            || (self.target_gaze_y - self.gaze_y).abs() > 0.004
+    }
+
+    /// Computes render-ready eye geometry scaled by `scale`.
+    pub fn eye_frame(&self, scale: f32) -> EyeFrame {
+        let blink_openness = match self.blink_progress {
+            None => 1.0,
+            Some(p) if p < 0.42 => 1.0 - (p / 0.42),
+            Some(p) => (p - 0.42) / 0.58,
+        };
+
+        let mood_openness = match self.mood {
+            Mood::Sleepy => 0.24,
+            Mood::Bored => 0.72,
+            Mood::Sad => 0.76,
+            Mood::Angry => 0.80,
+            Mood::Excited => 1.14,
+            _ => 1.0,
+        };
+
+        let mut left_open = (blink_openness * mood_openness).clamp(0.08, 1.15);
+        let mut right_open = left_open;
+
+        // Apply active surprise antics.
+        let mut antic_bounce_y = 0.0;
+        match self.antic {
+            Antic::WinkLeft => {
+                let p = (self.antic_elapsed_s / self.antic.duration_s()).clamp(0.0, 1.0);
+                let wink = 1.0 - (p * std::f32::consts::PI).sin() * 0.88;
+                left_open = (left_open * wink).max(0.08);
+            }
+            Antic::PlayfulHop => {
+                let p = (self.antic_elapsed_s / self.antic.duration_s()).clamp(0.0, 1.0);
+                antic_bounce_y = -(p * std::f32::consts::TAU).sin().abs() * 2.6 * scale;
+            }
+            Antic::SleepyYawn => {
+                let p = (self.antic_elapsed_s / self.antic.duration_s()).clamp(0.0, 1.0);
+                let yawn = (p * std::f32::consts::PI).sin();
+                left_open = (0.28 + 0.55 * yawn).clamp(0.12, 1.0);
+                right_open = left_open;
+            }
+            Antic::None | Antic::LookAround | Antic::CursorPeek => {}
+        }
+
+        let happy_arch = match self.mood {
+            Mood::Happy => 0.90,
+            Mood::Excited => 1.0,
+            _ if self.reaction_s > 0.0 => (self.reaction_s / 1.6).min(1.0),
+            _ => 0.0,
+        };
+
+        let (left_brow_tilt, right_brow_tilt) = match self.mood {
+            Mood::Angry => (-1.0, 1.0),  // sharp inward "\ /"
+            Mood::Sad => (0.85, -0.85),   // upturned inner "/ \"
+            Mood::Curious => (0.0, -0.45),
+            _ => (0.0, 0.0),
+        };
+
+        let shake_x = if self.mood == Mood::Angry {
+            self.angry_phase.sin() * 1.1 * scale
+        } else {
+            0.0
+        };
+
+        let eye_spacing = 10.5 * scale;
+        let eye_rx = match self.mood {
+            Mood::Focused => 3.9 * scale,
+            _ => 4.0 * scale,
+        };
+        let eye_ry = match self.mood {
+            Mood::Excited => 6.4 * scale,
+            Mood::Curious => 5.8 * scale,
+            _ => 5.4 * scale,
+        };
+
+        EyeFrame {
+            left_center_x: -eye_spacing,
+            right_center_x: eye_spacing,
+            center_y: antic_bounce_y,
+            shake_x,
+            eye_rx,
+            eye_ry,
+            pupil_offset_x: self.gaze_x * 2.2 * scale,
+            pupil_offset_y: self.gaze_y * 1.5 * scale,
+            left_openness: left_open,
+            right_openness: right_open,
+            left_brow_tilt,
+            right_brow_tilt,
+            happy_arch,
+            tear_alpha: if self.mood == Mood::Sad { 0.78 } else { 0.0 },
+            sleep_zzz_phase: if self.mood == Mood::Sleepy {
+                Some(self.sleep_zzz_phase)
+            } else {
+                None
+            },
+            mood: self.mood,
+        }
+    }
+
+    fn start_antic(&mut self, antic: Antic) {
+        self.antic = antic;
+        self.antic_elapsed_s = 0.0;
+    }
+
+    fn next_unit(&mut self) -> f32 {
+        let mut x = self.prng;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.prng = x;
+        (x as f32) / (u32::MAX as f32)
+    }
+
+    fn random_range(&mut self, min: f32, max: f32) -> f32 {
+        min + self.next_unit() * (max - min)
+    }
+}
