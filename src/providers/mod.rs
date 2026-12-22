@@ -1,15 +1,19 @@
 //! Event-driven Windows SMTC media provider and LRCLIB lyrics integration.
 
+pub mod agent;
 pub mod audio;
+pub mod auth;
 pub mod clipboard;
 pub mod dev;
 pub mod hud;
+pub mod icons;
 pub mod lyrics;
 pub mod metrics;
 pub mod net;
 pub mod notifications;
 pub mod privacy;
 pub mod screentime;
+pub mod stt;
 pub mod updater;
 pub mod voice;
 pub mod weather;

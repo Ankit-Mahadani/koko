@@ -180,6 +180,7 @@ pub enum CustomSkinShape {
 }
 
 impl CustomSkinShape {
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::CatEars => "Cat Ears",
@@ -278,6 +279,9 @@ pub struct LeaderboardEntry {
 pub struct KokoStore {
     pub window_pos: Option<(i32, i32)>,
     pub user_name: Option<String>,
+    pub clerk_user_id: Option<String>,
+    pub clerk_email: Option<String>,
+    pub clerk_name: Option<String>,
     pub is_locked: bool,
     pub collapsed_style: CollapsedStyle,
     pub pet_skin: PetSkin,
@@ -334,6 +338,9 @@ impl Default for KokoStore {
         Self {
             window_pos: None,
             user_name: None,
+            clerk_user_id: None,
+            clerk_email: None,
+            clerk_name: None,
             is_locked: false,
             collapsed_style: CollapsedStyle::Standard,
             pet_skin: PetSkin::Classic,
@@ -413,6 +420,9 @@ impl KokoStore {
         let mut store = Self {
             window_pos: None,
             user_name: None,
+            clerk_user_id: None,
+            clerk_email: None,
+            clerk_name: None,
             is_locked: false,
             collapsed_style: CollapsedStyle::Standard,
             pet_skin: PetSkin::Classic,
@@ -478,6 +488,16 @@ impl KokoStore {
                     let name = unescape_field(parts[1]);
                     if !name.is_empty() {
                         store.user_name = Some(name);
+                    }
+                }
+                Some("ACCOUNT") if parts.len() >= 4 => {
+                    let uid = unescape_field(parts[1]);
+                    let email = unescape_field(parts[2]);
+                    let name = unescape_field(parts[3]);
+                    if !uid.is_empty() || !email.is_empty() {
+                        store.clerk_user_id = if uid.is_empty() { None } else { Some(uid) };
+                        store.clerk_email = if email.is_empty() { None } else { Some(email) };
+                        store.clerk_name = if name.is_empty() { None } else { Some(name) };
                     }
                 }
                 Some("SKIN") if parts.len() >= 2 => {
@@ -803,6 +823,14 @@ impl KokoStore {
         }
         if let Some(name) = &self.user_name {
             out.push_str(&format!("USER_NAME\t{}\n", escape_field(name)));
+        }
+        if self.clerk_user_id.is_some() || self.clerk_email.is_some() {
+            out.push_str(&format!(
+                "ACCOUNT\t{}\t{}\t{}\n",
+                escape_field(self.clerk_user_id.as_deref().unwrap_or("")),
+                escape_field(self.clerk_email.as_deref().unwrap_or("")),
+                escape_field(self.clerk_name.as_deref().unwrap_or("")),
+            ));
         }
         out.push_str(&format!("LOCK\t{}\n", b01(self.is_locked)));
         out.push_str(&format!(

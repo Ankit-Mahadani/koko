@@ -30,6 +30,7 @@ impl IslandTab {
         IslandTab::Dev,
     ];
 
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             IslandTab::Home => "Home",
@@ -68,6 +69,7 @@ impl GamesSubView {
         GamesSubView::Leaderboard,
     ];
 
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             GamesSubView::StarCatch => "Stars",
@@ -99,6 +101,7 @@ impl SystemSubView {
         SystemSubView::Settings,
     ];
 
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             SystemSubView::Stats => "Stats",
@@ -124,6 +127,7 @@ impl FocusSubView {
         FocusSubView::Calendar,
     ];
 
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             FocusSubView::Timer => "Timer",
@@ -138,6 +142,7 @@ impl FocusSubView {
 pub enum AiSubView {
     AiUsage,
     ScreenTime,
+    Agent,
 }
 
 /// Sub-view inside `Dock` tab.
@@ -155,6 +160,7 @@ impl DockSubView {
         DockSubView::Clip,
     ];
 
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             DockSubView::Apps => "Apps",
@@ -235,12 +241,22 @@ pub enum HitZone {
     WeatherRefresh,
     WeatherCityInput,
     WeatherCityApply,
+    #[allow(dead_code)]
     AiViewToggle(AiSubView),
     AiBudget(usize),
     ScreenRange(ScreenTimeRange),
+    AgentDownload,
+    AgentUnload,
+    AgentInput,
+    AgentMicToggle,
+    AgentSend,
+    AgentConfirmRun,
+    AgentConfirmCancel,
     NotifPopupToggle,
     NotifClearAll,
     NotifDismiss(usize),
+    OpenSettingsApp,
+    TopIcon(usize),
     ClipCaptureToggle,
     ClipClearAll,
     ClipCopy(usize),
@@ -331,8 +347,8 @@ impl DipRect {
 /// Fixed canvas bounds in DIPs used to keep the swapchain constant without resize jitter.
 pub const CANVAS_WIDTH_DIP: f32 = 476.0;
 pub const CANVAS_HEIGHT_DIP: f32 = 264.0;
-pub const TOP_MARGIN_DIP: f32 = 8.0;
-pub const PILL_TOP_INSET_DIP: f32 = 2.0;
+pub const TOP_MARGIN_DIP: f32 = 0.0;
+pub const PILL_TOP_INSET_DIP: f32 = 0.0;
 
 pub const COLLAPSED_W_DIP: f32 = 152.0;
 pub const COLLAPSED_H_DIP: f32 = 36.0;
@@ -342,9 +358,9 @@ pub const COLLAPSED_EYES_W_DIP: f32 = 112.0;
 pub const COLLAPSED_EYES_H_DIP: f32 = 32.0;
 pub const COLLAPSED_EYES_RADIUS_DIP: f32 = 16.0;
 
-pub const THIN_BAR_W_DIP: f32 = 116.0;
-pub const THIN_BAR_H_DIP: f32 = 7.0;
-pub const THIN_BAR_RADIUS_DIP: f32 = 3.5;
+pub const THIN_BAR_W_DIP: f32 = 128.0;
+pub const THIN_BAR_H_DIP: f32 = 4.0;
+pub const THIN_BAR_RADIUS_DIP: f32 = 2.0;
 
 pub const COLLAPSED_FOCUS_W_DIP: f32 = 216.0;
 pub const COLLAPSED_FOCUS_H_DIP: f32 = 38.0;
@@ -391,6 +407,7 @@ pub struct IslandLayout {
     pub reorient_hit: DipRect,
     pub collapse_hit: DipRect,
     pub tabs: [DipRect; 7],
+    pub top_icons: [DipRect; 16],
     pub sub_tabs: [DipRect; 3],
     pub sys_sub_tabs: [DipRect; 4],
     pub games_sub_tabs: [DipRect; 8],
@@ -425,11 +442,22 @@ pub struct IslandLayout {
     pub weather_city_input: DipRect,
     pub weather_city_apply: DipRect,
     // AI & Screen Time tab
+    #[allow(dead_code)]
     pub ai_view_ai: DipRect,
+    #[allow(dead_code)]
     pub ai_view_screen: DipRect,
+    #[allow(dead_code)]
+    pub ai_view_agent: DipRect,
     pub ai_budgets: [DipRect; 3],
     pub screen_ranges: [DipRect; 4],
     pub ai_rows_area: DipRect,
+    pub agent_download_btn: DipRect,
+    pub agent_unload_btn: DipRect,
+    pub agent_input: DipRect,
+    pub agent_mic_btn: DipRect,
+    pub agent_send_btn: DipRect,
+    pub agent_confirm_run: DipRect,
+    pub agent_confirm_cancel: DipRect,
     // Notif tab
     pub notif_popup_toggle: DipRect,
     pub notif_clear_all: DipRect,
@@ -570,22 +598,22 @@ impl IslandLayout {
             bottom: pill.top + 30.0,
         };
         let reorient_hit = DipRect {
-            left: collapse_hit.left - 24.0,
-            top: pill.top + 10.0,
-            right: collapse_hit.left - 4.0,
-            bottom: pill.top + 30.0,
+            left: pill.left + 68.0,
+            top: pill.bottom - 32.0,
+            right: pill.left + 88.0,
+            bottom: pill.bottom - 12.0,
         };
         let lock_hit = DipRect {
-            left: reorient_hit.left - 24.0,
-            top: pill.top + 10.0,
-            right: reorient_hit.left - 4.0,
-            bottom: pill.top + 30.0,
+            left: pill.left + 44.0,
+            top: pill.bottom - 32.0,
+            right: pill.left + 64.0,
+            bottom: pill.bottom - 12.0,
         };
         let ambient_hit = DipRect {
-            left: lock_hit.left - 24.0,
-            top: pill.top + 10.0,
-            right: lock_hit.left - 4.0,
-            bottom: pill.top + 30.0,
+            left: pill.left + 20.0,
+            top: pill.bottom - 32.0,
+            right: pill.left + 40.0,
+            bottom: pill.bottom - 12.0,
         };
 
         let dummy_rect = DipRect {
@@ -594,6 +622,20 @@ impl IslandLayout {
             right: 0.0,
             bottom: 0.0,
         };
+        let mut top_icons = [dummy_rect; 16];
+        let icons_left = pill.left + 12.0;
+        let icons_right = collapse_hit.left - 6.0;
+        let icon_gap = 2.0;
+        let icon_w = ((icons_right - icons_left) - icon_gap * 15.0) / 16.0;
+        for (i, slot) in top_icons.iter_mut().enumerate() {
+            let x0 = icons_left + (i as f32) * (icon_w + icon_gap);
+            *slot = DipRect {
+                left: x0,
+                top: pill.top + 10.0,
+                right: x0 + icon_w,
+                bottom: pill.top + 31.0,
+            };
+        }
         let mut tabs = [dummy_rect; 7];
         let tab_w = 45.0;
         let tab_gap = 2.5;
@@ -647,12 +689,7 @@ impl IslandLayout {
                 bottom: body.top + 20.0,
             };
         }
-        let sub_body = DipRect {
-            left: body.left,
-            top: body.top + 26.0,
-            right: body.right,
-            bottom: body.bottom,
-        };
+        let sub_body = body;
 
         let collapsed_media_rect = DipRect {
             left: pill.left + 54.0,
@@ -824,14 +861,62 @@ impl IslandLayout {
         let ai_view_ai = DipRect {
             left: body.left,
             top: body.top,
-            right: body.left + 88.0,
+            right: body.left + 80.0,
             bottom: body.top + 22.0,
         };
         let ai_view_screen = DipRect {
-            left: ai_view_ai.right + 6.0,
+            left: ai_view_ai.right + 5.0,
             top: body.top,
-            right: ai_view_ai.right + 102.0,
+            right: ai_view_ai.right + 90.0,
             bottom: body.top + 22.0,
+        };
+        let ai_view_agent = DipRect {
+            left: ai_view_screen.right + 5.0,
+            top: body.top,
+            right: ai_view_screen.right + 62.0,
+            bottom: body.top + 22.0,
+        };
+        let agent_download_btn = DipRect {
+            left: body.right - 98.0,
+            top: body.top + 30.0,
+            right: body.right - 6.0,
+            bottom: body.top + 52.0,
+        };
+        let agent_unload_btn = DipRect {
+            left: body.right - 56.0,
+            top: body.top + 30.0,
+            right: body.right - 6.0,
+            bottom: body.top + 52.0,
+        };
+        let agent_input = DipRect {
+            left: body.left,
+            top: body.bottom - 26.0,
+            right: body.right - 108.0,
+            bottom: body.bottom - 2.0,
+        };
+        let agent_mic_btn = DipRect {
+            left: agent_input.right + 5.0,
+            top: body.bottom - 26.0,
+            right: agent_input.right + 46.0,
+            bottom: body.bottom - 2.0,
+        };
+        let agent_send_btn = DipRect {
+            left: agent_mic_btn.right + 5.0,
+            top: body.bottom - 26.0,
+            right: body.right,
+            bottom: body.bottom - 2.0,
+        };
+        let agent_confirm_cancel = DipRect {
+            left: body.right - 58.0,
+            top: body.bottom - 56.0,
+            right: body.right - 6.0,
+            bottom: body.bottom - 34.0,
+        };
+        let agent_confirm_run = DipRect {
+            left: agent_confirm_cancel.left - 48.0,
+            top: body.bottom - 56.0,
+            right: agent_confirm_cancel.left - 4.0,
+            bottom: body.bottom - 34.0,
         };
         let mut ai_budgets = [dummy_rect; 3];
         for (i, slot) in ai_budgets.iter_mut().enumerate() {
@@ -879,18 +964,18 @@ impl IslandLayout {
         let mut notif_rows = [dummy_rect; 4];
         let mut notif_dismisses = [dummy_rect; 4];
         for i in 0..4 {
-            let y0 = sub_body.top + 28.0 + (i as f32) * 32.0;
+            let y0 = sub_body.top + 28.0 + (i as f32) * 43.0;
             notif_rows[i] = DipRect {
                 left: sub_body.left,
                 top: y0,
                 right: sub_body.right,
-                bottom: y0 + 28.0,
+                bottom: y0 + 38.0,
             };
             notif_dismisses[i] = DipRect {
                 left: sub_body.right - 24.0,
-                top: y0 + 3.0,
+                top: y0 + 8.0,
                 right: sub_body.right - 4.0,
-                bottom: y0 + 25.0,
+                bottom: y0 + 30.0,
             };
         }
 
@@ -1526,6 +1611,7 @@ impl IslandLayout {
             reorient_hit,
             collapse_hit,
             tabs,
+            top_icons,
             sub_tabs,
             sys_sub_tabs,
             games_sub_tabs,
@@ -1558,9 +1644,17 @@ impl IslandLayout {
             weather_city_apply,
             ai_view_ai,
             ai_view_screen,
+            ai_view_agent,
             ai_budgets,
             screen_ranges,
             ai_rows_area,
+            agent_download_btn,
+            agent_unload_btn,
+            agent_input,
+            agent_mic_btn,
+            agent_send_btn,
+            agent_confirm_run,
+            agent_confirm_cancel,
             notif_popup_toggle,
             notif_clear_all,
             notif_rows,
@@ -1776,14 +1870,21 @@ impl IslandLayout {
         if self.collapse_hit.contains(x, y) {
             return HitZone::CollapseButton;
         }
-        if self.reorient_hit.contains(x, y) {
-            return HitZone::ReorientButton;
+        if tab == IslandTab::Home {
+            if self.reorient_hit.contains(x, y) {
+                return HitZone::ReorientButton;
+            }
+            if self.lock_hit.contains(x, y) {
+                return HitZone::LockButton;
+            }
+            if self.ambient_hit.contains(x, y) {
+                return HitZone::AmbientButton;
+            }
         }
-        if self.lock_hit.contains(x, y) {
-            return HitZone::LockButton;
-        }
-        if self.ambient_hit.contains(x, y) {
-            return HitZone::AmbientButton;
+        for (idx, rect) in self.top_icons.iter().enumerate() {
+            if rect.contains(x, y) {
+                return HitZone::TopIcon(idx);
+            }
         }
         for (idx, rect) in self.tabs.iter().enumerate() {
             if rect.contains(x, y) {
@@ -1892,6 +1993,9 @@ impl IslandLayout {
                     }
                 }
                 SystemSubView::Settings => {
+                    if self.sub_body.contains(x, y) {
+                        return HitZone::OpenSettingsApp;
+                    }
                     if settings_creator_open {
                         if self.creator_name_input.contains(x, y) {
                             return HitZone::CreatorNameInput;
@@ -2053,12 +2157,6 @@ impl IslandLayout {
                 }
             },
             IslandTab::Ai => {
-                if self.ai_view_ai.contains(x, y) {
-                    return HitZone::AiViewToggle(AiSubView::AiUsage);
-                }
-                if self.ai_view_screen.contains(x, y) {
-                    return HitZone::AiViewToggle(AiSubView::ScreenTime);
-                }
                 match ai_sub_view {
                     AiSubView::AiUsage => {
                         for (i, r) in self.ai_budgets.iter().enumerate() {
@@ -2072,6 +2170,29 @@ impl IslandLayout {
                             if r.contains(x, y) {
                                 return HitZone::ScreenRange(ScreenTimeRange::ALL[i]);
                             }
+                        }
+                    }
+                    AiSubView::Agent => {
+                        if self.agent_send_btn.contains(x, y) {
+                            return HitZone::AgentSend;
+                        }
+                        if self.agent_mic_btn.contains(x, y) {
+                            return HitZone::AgentMicToggle;
+                        }
+                        if self.agent_input.contains(x, y) {
+                            return HitZone::AgentInput;
+                        }
+                        if self.agent_confirm_run.contains(x, y) {
+                            return HitZone::AgentConfirmRun;
+                        }
+                        if self.agent_confirm_cancel.contains(x, y) {
+                            return HitZone::AgentConfirmCancel;
+                        }
+                        if self.agent_download_btn.contains(x, y) {
+                            return HitZone::AgentDownload;
+                        }
+                        if self.agent_unload_btn.contains(x, y) {
+                            return HitZone::AgentUnload;
                         }
                     }
                 }

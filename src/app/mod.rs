@@ -12,6 +12,8 @@ use crate::providers::audio::{
 };
 use crate::providers::dev::DevSnapshot;
 use crate::providers::hud::{HudKind, SystemHudEvent};
+use crate::providers::agent::{resolve_allowed_app, AgentAction, AgentSnapshot, AgentStatus};
+use crate::providers::net::DownloadBanner;
 use crate::providers::lyrics::{
     active_lines_at, classify_song_sentiment, LyricsData, LyricsState, SongSentiment,
 };
@@ -68,6 +70,7 @@ pub enum InputTarget {
     UserName,
     DevRepo,
     CustomStyleName,
+    AgentPrompt,
 }
 
 /// Queued audio cue played by `platform/mod.rs` via `VoiceSpeaker`.
@@ -95,9 +98,17 @@ pub enum UiAction {
     CopyClipboard(String),
     ReorientPosition,
     OpenSoundSettings,
+    OpenSettingsWindow,
     InstallUpdate,
     RecheckUpdate,
     OpenUrl(String),
+    AgentDownload,
+    AgentUnload,
+    AgentAsk(String),
+    AgentMicToggle,
+    AgentSetVolume(u32),
+    AgentSetMute(bool),
+    RunShellCommand(String),
 }
 
 /// Snapshot of local date/time from Windows `GetLocalTime`.
@@ -891,6 +902,19 @@ pub struct AppState {
     pub focus_sub_view: FocusSubView,
     pub games_sub_view: GamesSubView,
     pub ai_sub_view: AiSubView,
+    pub agent_status: AgentStatus,
+    pub agent_input: String,
+    pub agent_last_user: String,
+    pub agent_last_reply: String,
+    pub agent_pending_action: Option<AgentAction>,
+    pub agent_reply_seq: u64,
+    pub stt_listening: bool,
+    pub pc_download: Option<DownloadBanner>,
+    pub hourly_screen_secs: [u32; 24],
+    pub hourly_screen_day: i32,
+    pub scroll_notif: usize,
+    pub scroll_ai: usize,
+    pub scroll_screen: usize,
     pub dock_sub_view: DockSubView,
     pub screen_range: ScreenTimeRange,
     pub is_visible: bool,
@@ -1035,6 +1059,19 @@ impl AppState {
             focus_sub_view: FocusSubView::Timer,
             games_sub_view: GamesSubView::StarCatch,
             ai_sub_view: AiSubView::AiUsage,
+            agent_status: AgentStatus::NotInstalled,
+            agent_input: String::new(),
+            agent_last_user: String::new(),
+            agent_last_reply: String::new(),
+            agent_pending_action: None,
+            agent_reply_seq: 0,
+            stt_listening: false,
+            pc_download: None,
+            hourly_screen_secs: [0; 24],
+            hourly_screen_day: 0,
+            scroll_notif: 0,
+            scroll_ai: 0,
+            scroll_screen: 0,
             dock_sub_view: DockSubView::Apps,
             screen_range: ScreenTimeRange::Today,
             is_visible: true,
@@ -1555,7 +1592,9 @@ impl AppState {
             && !self.thin_peek_active
             && !self.has_active_notif_toast()
             && self.active_hud_event().is_none()
+            && self.active_download_banner().is_none()
             && self.active_speech().is_none()
+            && self.active_alert_text().is_none()
             && !self.has_volume_osd()
             && !self.privacy.mic_active
             && !self.privacy.cam_active
@@ -1570,7 +1609,9 @@ impl AppState {
             && self.store.collapsed_style == CollapsedStyle::EyesOnly
             && !self.has_active_notif_toast()
             && self.active_hud_event().is_none()
+            && self.active_download_banner().is_none()
             && self.active_speech().is_none()
+            && self.active_alert_text().is_none()
             && !self.has_volume_osd()
             && self.active_alert_text().is_none()
         {
@@ -1578,6 +1619,7 @@ impl AppState {
         }
         self.has_active_notif_toast()
             || self.active_hud_event().is_some()
+            || self.active_download_banner().is_some()
             || self.has_volume_osd()
             || self.active_speech().is_some()
             || self.active_alert_text().is_some()
@@ -1642,6 +1684,46 @@ impl AppState {
             }
             _ => (None, None),
         }
+    }
+
+    /// Total screen time seconds in the immediately preceding comparison window.
+    pub fn screen_time_prev_total(&self, range: ScreenTimeRange) -> u32 {
+        let today = ymd_to_days(self.now_local.year, self.now_local.month, self.now_local.day);
+        self.store
+            .screen_daily
+            .iter()
+            .filter_map(|e| {
+                let d = parse_ymd_days(&e.date)?;
+                let diff = today - d;
+                let include = match range {
+                    ScreenTimeRange::Today => diff == 1,
+                    ScreenTimeRange::Week => (7..14).contains(&diff),
+                    ScreenTimeRange::Month => (30..60).contains(&diff),
+                    ScreenTimeRange::Overall => false,
+                };
+                include.then_some(e.secs)
+            })
+            .sum()
+    }
+
+    /// Last 7 days of `(day_initial, total_secs)` ordered oldest -> today for the weekly bar chart.
+    pub fn screen_time_weekly_bars(&self) -> Vec<(char, u32)> {
+        let today = ymd_to_days(self.now_local.year, self.now_local.month, self.now_local.day);
+        const DAYS: [char; 7] = ['M', 'T', 'W', 'T', 'F', 'S', 'S'];
+        let mut out = Vec::with_capacity(7);
+        for offset in (0..7).rev() {
+            let day = today - offset;
+            let wd = ((day + 3).rem_euclid(7)) as usize;
+            let secs: u32 = self
+                .store
+                .screen_daily
+                .iter()
+                .filter(|e| parse_ymd_days(&e.date) == Some(day))
+                .map(|e| e.secs)
+                .sum();
+            out.push((DAYS[wd], secs));
+        }
+        out
     }
 
     /// Aggregates screen time rows across `Today`, `Week` (7d), `Month` (30d), or `Overall`.
@@ -2119,6 +2201,114 @@ impl AppState {
         self.reset_clock();
     }
 
+    /// Reloads persisted settings from disk after the standalone Settings window saves changes.
+    pub fn reload_store_from_disk(&mut self) {
+        let fresh = KokoStore::load();
+        self.store = fresh;
+        self.sync_targets();
+        self.sync_contextual_mood();
+    }
+
+    /// Applies a snapshot update from the standalone Qwen3-0.6B background worker.
+    pub fn apply_agent_snapshot(&mut self, snap: AgentSnapshot) -> UiAction {
+        let dl_toggled = matches!(self.agent_status, AgentStatus::Downloading { .. })
+            != matches!(snap.status, AgentStatus::Downloading { .. });
+        self.agent_status = snap.status;
+        if dl_toggled {
+            self.sync_targets();
+        }
+        if snap.reply_seq != self.agent_reply_seq {
+            self.agent_reply_seq = snap.reply_seq;
+            self.agent_last_reply = snap.last_reply;
+            if let Some(action) = snap.completed_action {
+                let ui_act = self.handle_agent_action(action);
+                if self.mode == IslandMode::Collapsed {
+                    let msg = self.agent_last_reply.clone();
+                    self.say(&msg, 3);
+                }
+                return ui_act;
+            } else if self.mode == IslandMode::Collapsed && !self.agent_last_reply.is_empty() {
+                let msg = self.agent_last_reply.clone();
+                self.say(&msg, 3);
+            }
+        }
+        UiAction::None
+    }
+
+    fn submit_agent_prompt(&mut self) -> UiAction {
+        let prompt = self.agent_input.trim().to_string();
+        if prompt.is_empty() {
+            return UiAction::None;
+        }
+        self.agent_input.clear();
+        self.agent_last_user = prompt.clone();
+        self.agent_pending_action = None;
+        self.agent_last_reply = "Thinking...".to_string();
+        UiAction::AgentAsk(prompt)
+    }
+
+    fn handle_agent_action(&mut self, action: AgentAction) -> UiAction {
+        if action.is_risky() {
+            self.agent_last_reply = format!("hold up, {}", action.summary());
+            self.agent_pending_action = Some(action);
+            return UiAction::None;
+        }
+        self.agent_last_reply = action.summary();
+        match action {
+            AgentAction::VolumeSet(p) => UiAction::AgentSetVolume(p),
+            AgentAction::VolumeMute(m) => UiAction::AgentSetMute(m),
+            AgentAction::MediaToggle => UiAction::Media(MediaCommand::TogglePlayPause),
+            AgentAction::MediaNext => UiAction::Media(MediaCommand::NextTrack),
+            AgentAction::MediaPrev => UiAction::Media(MediaCommand::PrevTrack),
+            AgentAction::FocusStart(mins) => {
+                self.focus.start_minutes(mins);
+                self.say(&format!("focus timer set for {mins}m!"), 3);
+                UiAction::None
+            }
+            AgentAction::TodoAdd(text) => {
+                self.add_todo(text);
+                self.say("added to todo!", 2);
+                UiAction::None
+            }
+            AgentAction::OpenApp(target) => {
+                if let Some(cmd) = resolve_allowed_app(&target) {
+                    UiAction::LaunchApp(cmd.to_string())
+                } else {
+                    UiAction::None
+                }
+            }
+            AgentAction::OpenUrl(url) => UiAction::OpenUrl(url),
+            AgentAction::RunCmd(_) => UiAction::None,
+        }
+    }
+
+    /// Returns the highest-priority active download (Qwen3, Koko update, or browser download).
+    pub fn active_download_banner(&self) -> Option<DownloadBanner> {
+        if let AgentStatus::Downloading { pct, label } = &self.agent_status {
+            return Some(DownloadBanner {
+                label: label.clone(),
+                pct: Some(*pct),
+                bytes_done: 0,
+            });
+        }
+        if let UpdateState::Downloading { bytes_done, .. } = &self.update {
+            return Some(DownloadBanner {
+                label: "Updating Koko".to_string(),
+                pct: None,
+                bytes_done: *bytes_done as u64,
+            });
+        }
+        self.pc_download.clone()
+    }
+
+    /// Updates the detected PC browser download and refreshes collapsed pill targets when changed.
+    pub fn set_pc_download(&mut self, next: Option<DownloadBanner>) {
+        if self.pc_download != next {
+            self.pc_download = next;
+            self.sync_targets();
+        }
+    }
+
     /// Updates the cached lyrics state and triggers angry mood on network malfunction.
     pub fn set_lyrics(&mut self, next: LyricsState) {
         if self.lyrics == next {
@@ -2211,9 +2401,65 @@ impl AppState {
     }
 
     /// Adjusts master system volume via mouse wheel over the island.
+    /// Handles mouse-wheel scroll: scrolls active lists when expanded, else adjusts system volume.
     pub fn on_mouse_wheel(&mut self, delta_steps: i32) {
         if delta_steps == 0 {
             return;
+        }
+        if self.mode == IslandMode::Expanded {
+            match (self.active_tab, self.sys_sub_view, self.focus_sub_view, self.ai_sub_view, self.dock_sub_view) {
+                (IslandTab::System, SystemSubView::Notif, _, _, _) => {
+                    let max_off = self.notifications.items.len().saturating_sub(3);
+                    self.scroll_notif = if delta_steps < 0 {
+                        (self.scroll_notif + 1).min(max_off)
+                    } else {
+                        self.scroll_notif.saturating_sub(1)
+                    };
+                    self.reset_clock();
+                    return;
+                }
+                (IslandTab::Ai, _, _, AiSubView::AiUsage, _) => {
+                    let max_off = self.ai_usage_rows().len().saturating_sub(4);
+                    self.scroll_ai = if delta_steps < 0 {
+                        (self.scroll_ai + 1).min(max_off)
+                    } else {
+                        self.scroll_ai.saturating_sub(1)
+                    };
+                    self.reset_clock();
+                    return;
+                }
+                (IslandTab::Ai, _, _, AiSubView::ScreenTime, _) => {
+                    let max_off = self.screen_time_rows(self.screen_range).len().saturating_sub(4);
+                    self.scroll_screen = if delta_steps < 0 {
+                        (self.scroll_screen + 1).min(max_off)
+                    } else {
+                        self.scroll_screen.saturating_sub(1)
+                    };
+                    self.reset_clock();
+                    return;
+                }
+                (IslandTab::Focus, _, FocusSubView::Todo, _, _) => {
+                    let max_p = self.todo_total_pages().saturating_sub(1);
+                    self.todo_page = if delta_steps < 0 {
+                        (self.todo_page + 1).min(max_p)
+                    } else {
+                        self.todo_page.saturating_sub(1)
+                    };
+                    self.reset_clock();
+                    return;
+                }
+                (IslandTab::Dock, _, _, _, DockSubView::Clip) => {
+                    let max_p = self.clip_total_pages().saturating_sub(1);
+                    self.clip_page = if delta_steps < 0 {
+                        (self.clip_page + 1).min(max_p)
+                    } else {
+                        self.clip_page.saturating_sub(1)
+                    };
+                    self.reset_clock();
+                    return;
+                }
+                _ => {}
+            }
         }
         if let Some(snap) = adjust_system_volume(delta_steps) {
             self.volume = snap;
@@ -2444,19 +2690,20 @@ impl AppState {
         }
 
         if idle_ms < SLEEP_IDLE_MS && elapsed_s > 0 {
-            let mut fg_label: Option<String> = None;
             let mut fg_is_ai = false;
             if let Some(path) = foreground_exe {
                 let stem = std::path::Path::new(path)
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .unwrap_or("");
-                if !stem.is_empty() && !stem.eq_ignore_ascii_case("koko") {
+                if !stem.is_empty()
+                    && !stem.eq_ignore_ascii_case("koko")
+                    && !stem.eq_ignore_ascii_case("koko-app")
+                {
                     let label = pretty_exe_label(stem);
                     let is_ai = classify_ai_app(stem).is_some();
                     fg_is_ai = is_ai;
                     self.add_screen_time(&today, &label, elapsed_s, is_ai);
-                    fg_label = Some(label);
                     if let Some(game_name) = classify_game_app(stem) {
                         self.game_active_secs = self.game_active_secs.saturating_add(elapsed_s);
                         if self.game_active_secs >= 1800 {
@@ -2465,17 +2712,9 @@ impl AppState {
                     }
                 }
             }
-            // Credit ongoing active runtime to live background/CLI AI tools (e.g. Codex, OpenCode)
-            // when another editor or terminal is the foreground window.
-            for ai_name in &running_ai {
-                if !fg_label
-                    .as_deref()
-                    .is_some_and(|fg| fg.eq_ignore_ascii_case(ai_name))
-                {
-                    self.add_screen_time(&today, ai_name, elapsed_s, true);
-                }
-            }
-            if fg_is_ai || !running_ai.is_empty() {
+            // Only credit AI wall-clock time when an AI app is actually the active foreground window
+            // (prevents idle background AI apps from double-counting identical hours).
+            if fg_is_ai {
                 self.store.ai_wall_secs = self.store.ai_wall_secs.saturating_add(elapsed_s);
             }
             if self.mode == IslandMode::Expanded && self.active_tab == IslandTab::Games {
@@ -2613,6 +2852,15 @@ impl AppState {
     }
 
     fn add_screen_time(&mut self, date: &str, name: &str, secs: u32, is_ai: bool) {
+        let today_days = ymd_to_days(self.now_local.year, self.now_local.month, self.now_local.day);
+        if self.hourly_screen_day != today_days {
+            self.hourly_screen_secs = [0; 24];
+            self.hourly_screen_day = today_days;
+        }
+        let hr = (self.now_local.hour as usize).min(23);
+        if parse_ymd_days(date) == Some(today_days) {
+            self.hourly_screen_secs[hr] = self.hourly_screen_secs[hr].saturating_add(secs);
+        }
         if let Some(entry) = self
             .store
             .screen_daily
@@ -2705,6 +2953,7 @@ impl AppState {
                 | HitZone::NameInput
                 | HitZone::DevRepoInput
                 | HitZone::CreatorNameInput
+                | HitZone::AgentInput
         ) && self.active_input.is_some();
         if leaving_input {
             self.active_input = None;
@@ -2822,6 +3071,68 @@ impl AppState {
                     }
                     self.store.save();
                 }
+                UiAction::None
+            }
+            HitZone::OpenSettingsApp => UiAction::OpenSettingsWindow,
+            HitZone::TopIcon(idx) => {
+                match idx {
+                    0 => self.active_tab = IslandTab::Home,
+                    1 => {
+                        self.active_tab = IslandTab::System;
+                        self.sys_sub_view = SystemSubView::Stats;
+                    }
+                    2 => {
+                        self.active_tab = IslandTab::System;
+                        self.sys_sub_view = SystemSubView::Weather;
+                    }
+                    3 => {
+                        self.active_tab = IslandTab::System;
+                        self.sys_sub_view = SystemSubView::Notif;
+                    }
+                    4 => {
+                        self.active_tab = IslandTab::Focus;
+                        self.focus_sub_view = FocusSubView::Timer;
+                    }
+                    5 => {
+                        self.active_tab = IslandTab::Focus;
+                        self.focus_sub_view = FocusSubView::Todo;
+                    }
+                    6 => {
+                        self.active_tab = IslandTab::Focus;
+                        self.focus_sub_view = FocusSubView::Calendar;
+                    }
+                    7 => self.active_tab = IslandTab::Games,
+                    8 => {
+                        self.active_tab = IslandTab::Ai;
+                        self.ai_sub_view = AiSubView::AiUsage;
+                    }
+                    9 => {
+                        self.active_tab = IslandTab::Ai;
+                        self.ai_sub_view = AiSubView::ScreenTime;
+                    }
+                    10 => {
+                        self.active_tab = IslandTab::Ai;
+                        self.ai_sub_view = AiSubView::Agent;
+                    }
+                    11 => {
+                        self.active_tab = IslandTab::Dock;
+                        self.dock_sub_view = DockSubView::Apps;
+                    }
+                    12 => {
+                        self.active_tab = IslandTab::Dock;
+                        self.dock_sub_view = DockSubView::Shelf;
+                    }
+                    13 => {
+                        self.active_tab = IslandTab::Dock;
+                        self.dock_sub_view = DockSubView::Clip;
+                    }
+                    14 => self.active_tab = IslandTab::Dev,
+                    15 => {
+                        return UiAction::OpenSettingsWindow;
+                    }
+                    _ => {}
+                }
+                self.sync_targets();
                 UiAction::None
             }
             HitZone::SetAddSkinOpen => {
@@ -3203,6 +3514,34 @@ impl AppState {
                 self.ai_sub_view = view;
                 UiAction::None
             }
+            HitZone::AgentDownload => {
+                if !matches!(self.agent_status, AgentStatus::Downloading { .. }) {
+                    UiAction::AgentDownload
+                } else {
+                    UiAction::None
+                }
+            }
+            HitZone::AgentUnload => UiAction::AgentUnload,
+            HitZone::AgentInput => {
+                self.active_input = Some(InputTarget::AgentPrompt);
+                UiAction::EnableKeyboardInput(true)
+            }
+            HitZone::AgentMicToggle => UiAction::AgentMicToggle,
+            HitZone::AgentSend => self.submit_agent_prompt(),
+            HitZone::AgentConfirmRun => {
+                if let Some(AgentAction::RunCmd(cmd)) = self.agent_pending_action.take() {
+                    self.agent_last_reply = format!("Ran: {cmd}");
+                    self.say("running command!", 2);
+                    UiAction::RunShellCommand(cmd)
+                } else {
+                    UiAction::None
+                }
+            }
+            HitZone::AgentConfirmCancel => {
+                self.agent_pending_action = None;
+                self.agent_last_reply = "cancelled, no cap".to_string();
+                UiAction::None
+            }
             HitZone::AiBudget(idx) => {
                 if let Some(&mins) = AI_BUDGET_PRESETS_MIN.get(idx) {
                     self.store.ai_budget_minutes = mins;
@@ -3225,8 +3564,11 @@ impl AppState {
                 UiAction::ClearNotifications
             }
             HitZone::NotifDismiss(row) => {
-                if row < self.notifications.items.len() {
-                    let removed = self.notifications.items.remove(row);
+                let idx = self.scroll_notif.saturating_add(row);
+                if idx < self.notifications.items.len() {
+                    let removed = self.notifications.items.remove(idx);
+                    let max_off = self.notifications.items.len().saturating_sub(3);
+                    self.scroll_notif = self.scroll_notif.min(max_off);
                     return UiAction::DismissNotification(removed.id);
                 }
                 UiAction::None
@@ -3542,6 +3884,7 @@ impl AppState {
             InputTarget::UserName => &mut self.name_draft,
             InputTarget::DevRepo => &mut self.dev_repo_draft,
             InputTarget::CustomStyleName => &mut self.creator_name,
+            InputTarget::AgentPrompt => &mut self.agent_input,
         };
         if buf.chars().count() < 64 {
             buf.push(ch);
@@ -3592,6 +3935,7 @@ impl AppState {
                     InputTarget::UserName => &mut self.name_draft,
                     InputTarget::DevRepo => &mut self.dev_repo_draft,
                     InputTarget::CustomStyleName => &mut self.creator_name,
+                    InputTarget::AgentPrompt => &mut self.agent_input,
                 };
                 buf.pop();
                 UiAction::None
@@ -3626,6 +3970,7 @@ impl AppState {
                         self.save_custom_style();
                         UiAction::EnableKeyboardInput(false)
                     }
+                    InputTarget::AgentPrompt => self.submit_agent_prompt(),
                 }
             }
             0x1B => {

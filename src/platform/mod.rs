@@ -57,10 +57,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::app::{AppState, AudioCue, InputTarget, LocalDateTime, SystemVitals, UiAction};
-use crate::providers::audio::{list_output_devices, poll_master_volume, AudioMeterProvider};
+use crate::providers::agent::AgentProvider;
+use crate::providers::stt::SttProvider;
+use crate::providers::audio::{
+    adjust_system_volume, list_output_devices, poll_master_volume, toggle_system_mute,
+    AudioMeterProvider,
+};
 use crate::providers::clipboard::{read_clipboard_text, write_clipboard_text};
 use crate::providers::dev::poll_dev_snapshot;
 use crate::providers::lyrics::LyricsProvider;
+use crate::providers::net::poll_pc_download;
 use crate::providers::metrics::MetricsProvider;
 use crate::providers::notifications::NotificationProvider;
 use crate::providers::hud::HudProvider;
@@ -99,6 +105,12 @@ const WM_NOTIF_UPDATED: u32 = WM_APP + 105;
 const WM_AUDIO_UPDATED: u32 = WM_APP + 106;
 const WM_UPDATE_CHANGED: u32 = WM_APP + 107;
 const WM_HUD_UPDATED: u32 = WM_APP + 108;
+const WM_AGENT_UPDATED: u32 = WM_APP + 109;
+const WM_STT_UPDATED: u32 = WM_APP + 110;
+const WM_SETTINGS_CHANGED: u32 = WM_APP + 111;
+const WM_AUTH_UPDATED: u32 = WM_APP + 112;
+
+const CMD_OPEN_SETTINGS: usize = 1015;
 
 const CMD_TOGGLE_VISIBILITY: usize = 1001;
 const CMD_TOGGLE_EXPAND: usize = 1002;
@@ -166,6 +178,8 @@ struct WindowController {
     audio_provider: AudioMeterProvider,
     update_provider: UpdateProvider,
     hud_provider: HudProvider,
+    agent_provider: AgentProvider,
+    stt_provider: SttProvider,
     voice: VoiceSpeaker,
     heartbeat_ticks: u32,
     anim_running: bool,
@@ -212,6 +226,9 @@ impl WindowController {
         let audio_provider = AudioMeterProvider::start(hwnd, WM_AUDIO_UPDATED);
         let update_provider = UpdateProvider::start(hwnd, WM_UPDATE_CHANGED);
         let hud_provider = HudProvider::start(hwnd, WM_HUD_UPDATED);
+        let agent_provider = AgentProvider::start(hwnd, WM_AGENT_UPDATED);
+        let stt_provider = SttProvider::new(hwnd, WM_STT_UPDATED);
+        let _ = state.apply_agent_snapshot(agent_provider.snapshot());
         let initial_snap = media_provider.snapshot();
         lyrics_provider.request_for_track(initial_snap.track_query());
         state.set_media(initial_snap);
@@ -250,6 +267,8 @@ impl WindowController {
             audio_provider,
             update_provider,
             hud_provider,
+            agent_provider,
+            stt_provider,
             voice,
             heartbeat_ticks: 0,
             anim_running: false,
@@ -455,6 +474,53 @@ impl WindowController {
             UiAction::OpenUrl(url) => {
                 launch_app_path(&url);
             }
+            UiAction::OpenSettingsWindow => {
+                crate::settings_window::open_settings_window(
+                    self.hwnd,
+                    WM_SETTINGS_CHANGED,
+                    WM_AUTH_UPDATED,
+                    self.state.store.clone(),
+                );
+            }
+            UiAction::AgentDownload => {
+                self.agent_provider.start_download();
+            }
+            UiAction::AgentUnload => {
+                self.agent_provider.unload();
+            }
+            UiAction::AgentAsk(prompt) => {
+                self.agent_provider.ask(prompt);
+            }
+            UiAction::AgentMicToggle => {
+                if self.stt_provider.is_listening() {
+                    self.stt_provider.stop_listening();
+                } else {
+                    self.stt_provider.start_listening();
+                }
+                self.state.stt_listening = self.stt_provider.is_listening();
+            }
+            UiAction::AgentSetVolume(pct) => {
+                if let Some(cur) = poll_master_volume() {
+                    let delta_steps = ((pct as i32 - cur.percent as i32) / 2).clamp(-50, 50);
+                    if delta_steps != 0 {
+                        let _ = adjust_system_volume(delta_steps);
+                    }
+                }
+            }
+            UiAction::AgentSetMute(want_muted) => {
+                if let Some(cur) = poll_master_volume() {
+                    if cur.muted != want_muted {
+                        let _ = toggle_system_mute();
+                    }
+                }
+            }
+            UiAction::RunShellCommand(cmd) => {
+                std::thread::spawn(move || {
+                    let _ = std::process::Command::new("cmd")
+                        .args(["/C", &cmd])
+                        .spawn();
+                });
+            }
         }
     }
 
@@ -521,6 +587,7 @@ fn show_popup_menu(
         };
 
         let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE_EXPAND, expand_label);
+        let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_SETTINGS, w!("Koko Settings..."));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, std_flags, CMD_STYLE_STANDARD, w!("Mode: Standard"));
         let _ = AppendMenuW(menu, eyes_flags, CMD_STYLE_EYES, w!("Mode: Eyes Only (Compact)"));
@@ -1051,6 +1118,9 @@ unsafe extern "system" fn island_wnd_proc(
                     let local_now = query_local_datetime();
                     let vitals = query_system_vitals();
                     let fg_exe = query_foreground_exe_path();
+                    if let Some(ref exe) = fg_exe {
+                        crate::providers::icons::register_exe_path(exe);
+                    }
                     if ctrl.state.store.recent_capture_enabled {
                         if let Some(ref exe) = fg_exe {
                             ctrl.state.record_recent_exe(exe.clone());
@@ -1083,6 +1153,8 @@ unsafe extern "system" fn island_wnd_proc(
                     };
                     let privacy = poll_privacy_status();
                     let vol = poll_master_volume();
+                    let pc_dl = poll_pc_download();
+                    ctrl.state.set_pc_download(pc_dl);
                     let devs = if !game_busy && ctrl.heartbeat_ticks % 5 == 0 {
                         Some(list_output_devices())
                     } else {
@@ -1145,12 +1217,17 @@ unsafe extern "system" fn island_wnd_proc(
                     if !ctrl.in_context_menu.get() {
                         let layout = ctrl.state.layout();
                         let (px, py) = if ctrl.state.thin_peek_active {
-                            (18.0, 16.0)
+                            (8.0, 8.0)
                         } else {
-                            (24.0, 18.0)
+                            (0.0, 0.0)
                         };
+                        let was_peek = ctrl.state.thin_peek_active;
                         let near = cursor_near_pill(hwnd, ctrl.dpi, &layout, px, py);
                         ctrl.state.on_thin_proximity(near);
+                        if ctrl.state.mode == IslandMode::Collapsed && !was_peek && ctrl.state.thin_peek_active {
+                            ctrl.stt_provider.start_listening();
+                            ctrl.state.stt_listening = ctrl.stt_provider.is_listening();
+                        }
                         ctrl.sync_region_and_render();
                     }
                 }
@@ -1236,8 +1313,17 @@ unsafe extern "system" fn island_wnd_proc(
                     ctrl.tracking_leave = true;
                 }
             }
+            let was_hovered = ctrl.state.is_hovered;
+            let was_mode = ctrl.state.mode;
             let (x_dip, y_dip) = ctrl.to_dip(lparam);
             ctrl.state.on_mouse_move(x_dip, y_dip);
+            if ctrl.state.mode == IslandMode::Collapsed && !was_hovered && ctrl.state.is_hovered {
+                ctrl.stt_provider.start_listening();
+                ctrl.state.stt_listening = ctrl.stt_provider.is_listening();
+            } else if was_mode == IslandMode::Collapsed && ctrl.state.mode == IslandMode::Expanded {
+                ctrl.stt_provider.stop_listening();
+                ctrl.state.stt_listening = false;
+            }
             ctrl.sync_region_and_render();
             LRESULT(0)
         }
@@ -1247,6 +1333,10 @@ unsafe extern "system" fn island_wnd_proc(
             };
             ctrl.tracking_leave = false;
             ctrl.state.on_mouse_leave();
+            if ctrl.state.mode == IslandMode::Collapsed && ctrl.stt_provider.is_listening() {
+                // Grace window so the final spoken words finish recognizing & dispatch in background.
+                ctrl.stt_provider.stop_after_grace(1200);
+            }
             ctrl.sync_region_and_render();
             LRESULT(0)
         }
@@ -1269,8 +1359,13 @@ unsafe extern "system" fn island_wnd_proc(
                     return LRESULT(0);
                 }
 
+                let was_mode = ctrl.state.mode;
                 let (x_dip, y_dip) = ctrl.to_dip(lparam);
                 let action = ctrl.state.on_left_click(x_dip, y_dip);
+                if was_mode == IslandMode::Collapsed && ctrl.state.mode == IslandMode::Expanded {
+                    ctrl.stt_provider.stop_listening();
+                    ctrl.state.stt_listening = false;
+                }
                 ctrl.sync_region_and_render();
                 action
             };
@@ -1483,6 +1578,73 @@ unsafe extern "system" fn island_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_AGENT_UPDATED => {
+            let action = {
+                let Ok(mut ctrl) = cell.try_borrow_mut() else {
+                    return LRESULT(0);
+                };
+                let snap = ctrl.agent_provider.snapshot();
+                let act = ctrl.state.apply_agent_snapshot(snap);
+                ctrl.sync_region_and_render();
+                act
+            };
+            if action != UiAction::None {
+                if let Ok(mut ctrl) = cell.try_borrow_mut() {
+                    ctrl.handle_ui_action(action);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_STT_UPDATED => {
+            let Ok(mut ctrl) = cell.try_borrow_mut() else {
+                return LRESULT(0);
+            };
+            ctrl.state.stt_listening = ctrl.stt_provider.is_listening();
+            if let Some(text) = ctrl.stt_provider.take_transcript() {
+                let in_agent_box = ctrl.state.mode == IslandMode::Expanded
+                    && ctrl.state.active_tab == IslandTab::Ai
+                    && ctrl.state.ai_sub_view == crate::ui::AiSubView::Agent;
+                if in_agent_box {
+                    if !ctrl.state.agent_input.is_empty() {
+                        ctrl.state.agent_input.push(' ');
+                    }
+                    ctrl.state.agent_input.push_str(&text);
+                } else {
+                    ctrl.state.agent_last_user = text.clone();
+                    ctrl.state.agent_last_reply = "Thinking...".to_string();
+                    ctrl.agent_provider.ask(text);
+                }
+            }
+            ctrl.sync_region_and_render();
+            LRESULT(0)
+        }
+        WM_SETTINGS_CHANGED => {
+            let Ok(mut ctrl) = cell.try_borrow_mut() else {
+                return LRESULT(0);
+            };
+            ctrl.state.reload_store_from_disk();
+            ctrl.sync_region_and_render();
+            LRESULT(0)
+        }
+        WM_AUTH_UPDATED => {
+            let Ok(mut ctrl) = cell.try_borrow_mut() else {
+                return LRESULT(0);
+            };
+            if let Some(acct) = crate::providers::auth::take_auth_result() {
+                ctrl.state.store.clerk_user_id = Some(acct.user_id);
+                ctrl.state.store.clerk_email = Some(acct.email);
+                ctrl.state.store.clerk_name = Some(acct.name.clone());
+                if ctrl.state.store.user_name.is_none() {
+                    ctrl.state.store.user_name = Some(acct.name.clone());
+                }
+                ctrl.state.store.save();
+                ctrl.state
+                    .say(&format!("signed in as {}! locked in fr", acct.name), 3);
+                crate::settings_window::refresh_settings_window(ctrl.state.store.clone());
+            }
+            ctrl.sync_region_and_render();
+            LRESULT(0)
+        }
         WM_UPDATE_CHANGED => {
             let should_close = {
                 let Ok(mut ctrl) = cell.try_borrow_mut() else {
@@ -1561,6 +1723,14 @@ unsafe extern "system" fn island_wnd_proc(
                     ctrl.state.is_visible = true;
                     ctrl.state.toggle_mode();
                     ctrl.apply_visibility();
+                }
+                CMD_OPEN_SETTINGS => {
+                    crate::settings_window::open_settings_window(
+                        hwnd,
+                        WM_SETTINGS_CHANGED,
+                        WM_AUTH_UPDATED,
+                        ctrl.state.store.clone(),
+                    );
                 }
                 CMD_PET_KOKO => {
                     ctrl.state.pet_koko();

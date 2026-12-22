@@ -12,8 +12,12 @@ use windows::UI::Notifications::{
     KnownNotificationBindings, NotificationKinds, UserNotificationChangedEventArgs,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Foundation::Size;
+use windows::Storage::Streams::DataReader;
 use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+const FILETIME_UNIX_DIFF_100NS: i64 = 116_444_736_000_000_000;
 
 /// Parsed Windows toast notification shown in Koko.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +26,33 @@ pub struct ToastItem {
     pub app_name: String,
     pub title: String,
     pub body: String,
+    pub created_unix_secs: i64,
+    pub icon_bytes: Option<Vec<u8>>,
+}
+
+impl ToastItem {
+    /// Formats a phone-style relative timestamp (`now`, `5m ago`, `1h ago`, `2d ago`).
+    pub fn relative_time(&self, now_unix_secs: i64) -> String {
+        if self.created_unix_secs <= 0 {
+            return String::new();
+        }
+        let age = (now_unix_secs - self.created_unix_secs).max(0);
+        if age < 60 {
+            "now".to_string()
+        } else if age < 3600 {
+            format!("{}m ago", age / 60)
+        } else if age < 86_400 {
+            let hrs = age / 3600;
+            if hrs == 1 {
+                "1 hr ago".to_string()
+            } else {
+                format!("{hrs} hrs ago")
+            }
+        } else {
+            let days = age / 86_400;
+            format!("{days}d ago")
+        }
+    }
 }
 
 /// Snapshot of notifications and access permission status.
@@ -295,12 +326,47 @@ fn fetch_toasts(listener: &UserNotificationListener) -> Vec<ToastItem> {
         if title.is_empty() && body.is_empty() {
             title = "New notification".to_string();
         }
+        let created_unix_secs = notif
+            .CreationTime()
+            .ok()
+            .map(|dt| (dt.universal_time - FILETIME_UNIX_DIFF_100NS) / 10_000_000)
+            .filter(|&t| t > 0)
+            .unwrap_or(0);
+        let icon_bytes = read_notif_logo_bytes(&notif);
         out.push(ToastItem {
             id,
             app_name,
             title,
             body,
+            created_unix_secs,
+            icon_bytes,
         });
     }
     out
+}
+
+fn read_notif_logo_bytes(notif: &windows::UI::Notifications::UserNotification) -> Option<Vec<u8>> {
+    let logo_ref = notif
+        .AppInfo()
+        .ok()?
+        .DisplayInfo()
+        .ok()?
+        .GetLogo(Size {
+            Width: 48.0,
+            Height: 48.0,
+        })
+        .ok()?;
+    let stream = logo_ref.OpenReadAsync().ok()?.join().ok()?;
+    let size = stream.Size().ok()?;
+    if size == 0 || size > 512 * 1024 {
+        return None;
+    }
+    let reader = DataReader::CreateDataReader(&stream).ok()?;
+    let loaded = reader.LoadAsync(size as u32).ok()?.join().ok()?;
+    if loaded == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; loaded as usize];
+    reader.ReadBytes(&mut buf).ok()?;
+    Some(buf)
 }

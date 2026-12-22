@@ -39,6 +39,197 @@ pub fn winhttp_download_https<F: FnMut(usize)>(
     winhttp_get_bytes(host, path, None, max_bytes, on_progress)
 }
 
+/// Streams an `https://host/path` download directly to disk, reporting `(downloaded, total_bytes)`.
+pub fn winhttp_download_to_file<F: FnMut(u64, u64)>(
+    url: &str,
+    dest: &std::path::Path,
+    max_bytes: u64,
+    mut on_progress: F,
+) -> Option<u32> {
+    use std::io::Write;
+    let rest = url.strip_prefix("https://")?;
+    let (host, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let session = WinHttpHandle(unsafe {
+        WinHttpOpen(
+            w!("KokoDesktopPet/0.1.0 (https://github.com/Ankit-Mahadani/koko)"),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        )
+    });
+    if session.0.is_null() {
+        return None;
+    }
+    let host_w = HSTRING::from(host);
+    let connect = WinHttpHandle(unsafe { WinHttpConnect(session.0, &host_w, 443, 0) });
+    if connect.0.is_null() {
+        return None;
+    }
+    let path_w = HSTRING::from(path);
+    let request = WinHttpHandle(unsafe {
+        WinHttpOpenRequest(
+            connect.0,
+            w!("GET"),
+            &path_w,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            core::ptr::null(),
+            WINHTTP_FLAG_SECURE | WINHTTP_FLAG_REFRESH,
+        )
+    });
+    if request.0.is_null() {
+        return None;
+    }
+    unsafe {
+        WinHttpSendRequest(request.0, None, None, 0, 0, 0).ok()?;
+        WinHttpReceiveResponse(request.0, core::ptr::null_mut()).ok()?;
+    }
+
+    let mut status_code: u32 = 0;
+    let mut status_size: u32 = std::mem::size_of::<u32>() as u32;
+    let mut header_idx: u32 = 0;
+    unsafe {
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some((&mut status_code as *mut u32).cast()),
+            &mut status_size,
+            &mut header_idx,
+        )
+        .ok()?;
+    }
+    if !(200..300).contains(&status_code) {
+        return Some(status_code);
+    }
+
+    let mut content_len: u32 = 0;
+    let mut len_size: u32 = std::mem::size_of::<u32>() as u32;
+    let mut len_idx: u32 = 0;
+    let _ = unsafe {
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some((&mut content_len as *mut u32).cast()),
+            &mut len_size,
+            &mut len_idx,
+        )
+    };
+    let total = content_len as u64;
+
+    if let Some(parent) = dest.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = dest.with_extension("part");
+    let mut file = std::fs::File::create(&tmp).ok()?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut written: u64 = 0;
+    loop {
+        let mut avail: u32 = 0;
+        if unsafe { WinHttpQueryDataAvailable(request.0, &mut avail) }.is_err() || avail == 0 {
+            break;
+        }
+        let want = (avail as usize).min(buf.len());
+        let mut read: u32 = 0;
+        if unsafe {
+            WinHttpReadData(
+                request.0,
+                buf.as_mut_ptr().cast(),
+                want as u32,
+                &mut read,
+            )
+        }
+        .is_err()
+        {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp);
+            return None;
+        }
+        if read == 0 {
+            break;
+        }
+        written += read as u64;
+        if written > max_bytes {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp);
+            return None;
+        }
+        if file.write_all(&buf[..read as usize]).is_err() {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp);
+            return None;
+        }
+        on_progress(written, total);
+    }
+    let _ = file.flush();
+    drop(file);
+    std::fs::rename(&tmp, dest).ok()?;
+    Some(status_code)
+}
+
+/// Active download shown in the collapsed island progress bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadBanner {
+    pub label: String,
+    pub pct: Option<u8>,
+    pub bytes_done: u64,
+}
+
+/// Scans `%USERPROFILE%\Downloads` for active partial browser downloads modified recently.
+pub fn poll_pc_download() -> Option<DownloadBanner> {
+    let profile = std::env::var_os("USERPROFILE")?;
+    let dir = std::path::PathBuf::from(profile).join("Downloads");
+    let entries = std::fs::read_dir(dir).ok()?;
+    let now = std::time::SystemTime::now();
+    let max_age = std::time::Duration::from_secs(20);
+    let mut best: Option<(std::time::SystemTime, DownloadBanner)> = None;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), "crdownload" | "part" | "opdownload" | "partial") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        let age = now.duration_since(modified).unwrap_or(max_age);
+        if age > max_age {
+            continue;
+        }
+        let name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Download")
+            .to_string();
+        let banner = DownloadBanner {
+            label: name,
+            pct: None,
+            bytes_done: meta.len(),
+        };
+        match &best {
+            Some((t, _)) if *t >= modified => {}
+            _ => best = Some((modified, banner)),
+        }
+    }
+    best.map(|(_, b)| b)
+}
+
 fn winhttp_get_bytes<F: FnMut(usize)>(
     host: &str,
     path: &str,
@@ -48,7 +239,7 @@ fn winhttp_get_bytes<F: FnMut(usize)>(
 ) -> Option<(u32, Vec<u8>)> {
     let session = WinHttpHandle(unsafe {
         WinHttpOpen(
-            w!("Koko/0.1.0"),
+            w!("KokoDesktopPet/0.1.0 (https://github.com/Ankit-Mahadani/koko)"),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             PCWSTR::null(),
             PCWSTR::null(),

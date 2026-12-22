@@ -10,6 +10,7 @@ mod platform;
 mod providers;
 mod render;
 mod settings;
+mod settings_window;
 mod ui;
 
 use std::os::windows::process::CommandExt;
