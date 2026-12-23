@@ -86,7 +86,7 @@ const PROGRESS_BAR_RECT: RECT = RECT {
 
 const TERMS_TEXT: &str = "\
 KOKO END-USER LICENSE, TERMS & PRIVACY AGREEMENT\r\n\
-Publisher: Ankit Mahadani  |  Version: 0.1.0\r\n\
+Publisher: Ankit Mahadani  |  Version: 0.2.0\r\n\
 ------------------------------------------------------------\r\n\r\n\
 1. MIT LICENSE\r\n\
 Copyright (c) 2026 Ankit Mahadani\r\n\r\n\
@@ -101,7 +101,9 @@ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.\r\n\r\n\
 2. PRIVACY & LOCAL STORAGE\r\n\
 - Zero telemetry or analytics are collected.\r\n\
 - All settings, screen time, To-Dos, Calendar notes, File Shelf pins, and \
-preferences are saved locally on your PC (%LOCALAPPDATA%\\Koko\\state.txt).\r\n\
+preferences are saved locally on your PC (%LOCALAPPDATA%\\Koko\\state.txt), \
+with 7-day clipboard history stored locally (%APPDATA%\\Koko\\clipboard_history.tsv).\r\n\
+- File conversion and PDF merging run locally on your PC using installed tools.\r\n\
 - Optional live services (wttr.in weather, LRCLIB lyrics, natural TTS audio, \
 and GitHub Releases update checks) connect over HTTPS only when active.\r\n\r\n\
 3. MANDATORY UPDATES\r\n\

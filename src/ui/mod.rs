@@ -1328,9 +1328,11 @@ impl IslandLayout {
         }
 
         // Games tab (leaves left side `26..98` open for Koko, clears games_sub_tabs at top)
+        let g_top = sub_body.top + 26.0;
+        let g_h = (body.bottom - g_top - 4.0).max(96.0);
         let games_arena = DipRect {
             left: home_text_rect.left,
-            top: sub_body.top + 48.0,
+            top: g_top + 20.0,
             right: body.right,
             bottom: body.bottom - 34.0,
         };
@@ -1347,13 +1349,13 @@ impl IslandLayout {
             bottom: body.bottom - 4.0,
         };
         let mut ttt_cells = [dummy_rect; 9];
-        let cell_sz = 42.0;
+        let cell_sz = 38.0;
         let cell_gap = 5.0;
         for i in 0..9 {
             let col = (i % 3) as f32;
             let row = (i / 3) as f32;
             let x0 = home_text_rect.left + 6.0 + col * (cell_sz + cell_gap);
-            let y0 = sub_body.top + 10.0 + row * (cell_sz + cell_gap);
+            let y0 = g_top + 6.0 + row * (cell_sz + cell_gap);
             ttt_cells[i] = DipRect {
                 left: x0,
                 top: y0,
@@ -1369,7 +1371,7 @@ impl IslandLayout {
         };
         let react_pad = DipRect {
             left: home_text_rect.left,
-            top: sub_body.top + 24.0,
+            top: g_top + 2.0,
             right: body.right,
             bottom: body.bottom - 6.0,
         };
@@ -1381,11 +1383,11 @@ impl IslandLayout {
             bottom: body.bottom - 4.0,
         };
         let mut chess_cells = [dummy_rect; 64];
-        let sq = 20.5;
+        let sq = (g_h / 8.0).min(17.5).max(12.0);
         for row in 0..8 {
             for col in 0..8 {
                 let x0 = home_text_rect.left + 2.0 + (col as f32) * sq;
-                let y0 = sub_body.top + 2.0 + (row as f32) * sq;
+                let y0 = g_top + 1.0 + (row as f32) * sq;
                 chess_cells[row * 8 + col] = DipRect {
                     left: x0,
                     top: y0,
@@ -1394,24 +1396,24 @@ impl IslandLayout {
                 };
             }
         }
-        let chess_info_left = home_text_rect.left + 178.0;
+        let chess_info_left = home_text_rect.left + sq * 8.0 + 14.0;
         let chess_elo_minus = DipRect {
             left: chess_info_left,
-            top: sub_body.top + 54.0,
+            top: g_top + 42.0,
             right: chess_info_left + 20.0,
-            bottom: sub_body.top + 78.0,
+            bottom: g_top + 64.0,
         };
         let chess_elo_bar = DipRect {
             left: chess_info_left + 24.0,
-            top: sub_body.top + 52.0,
+            top: g_top + 40.0,
             right: body.right - 24.0,
-            bottom: sub_body.top + 80.0,
+            bottom: g_top + 66.0,
         };
         let chess_elo_plus = DipRect {
             left: body.right - 20.0,
-            top: sub_body.top + 54.0,
+            top: g_top + 42.0,
             right: body.right,
-            bottom: sub_body.top + 78.0,
+            bottom: g_top + 64.0,
         };
         let mut chess_elo_presets = [dummy_rect; 3];
         let preset_w = (body.right - chess_info_left - 10.0) / 3.0;
@@ -1419,9 +1421,9 @@ impl IslandLayout {
             let x0 = chess_info_left + (i as f32) * (preset_w + 5.0);
             *slot = DipRect {
                 left: x0,
-                top: sub_body.top + 86.0,
+                top: g_top + 72.0,
                 right: x0 + preset_w,
-                bottom: sub_body.top + 108.0,
+                bottom: g_top + 94.0,
             };
         }
         let chess_reset_btn = DipRect {
@@ -1430,20 +1432,21 @@ impl IslandLayout {
             right: body.right,
             bottom: body.bottom - 6.0,
         };
+        let board_side = g_h.min(140.0);
         let snake_board = DipRect {
             left: home_text_rect.left + 2.0,
-            top: sub_body.top + 2.0,
-            right: home_text_rect.left + 167.6,
-            bottom: sub_body.top + 167.6,
+            top: g_top + 1.0,
+            right: home_text_rect.left + 2.0 + board_side,
+            bottom: g_top + 1.0 + board_side,
         };
         let g2048_board = DipRect {
             left: home_text_rect.left + 2.0,
-            top: sub_body.top + 2.0,
-            right: home_text_rect.left + 166.0,
-            bottom: sub_body.top + 166.0,
+            top: g_top + 1.0,
+            right: home_text_rect.left + 2.0 + board_side,
+            bottom: g_top + 1.0 + board_side,
         };
         let dpad_cx = (chess_info_left + body.right) * 0.5;
-        let dpad_cy = sub_body.top + 92.0;
+        let dpad_cy = g_top + 72.0;
         let db = 24.0;
         let game_dpad = [
             // Up, Right, Down, Left
@@ -1475,9 +1478,9 @@ impl IslandLayout {
         let game_side_btn = chess_reset_btn;
         let lb_clear_btn = DipRect {
             left: body.right - 64.0,
-            top: sub_body.top + 2.0,
+            top: g_top + 2.0,
             right: body.right,
-            bottom: sub_body.top + 22.0,
+            bottom: g_top + 22.0,
         };
 
         // Settings sub-tab (under System, uses full `sub_body` width)

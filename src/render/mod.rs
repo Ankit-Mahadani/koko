@@ -1969,9 +1969,9 @@ impl DCompRenderer {
                         &self.subtitle_format,
                         &D2D_RECT_F {
                             left: info_left,
-                            top: layout.sub_body.top + 12.0,
+                            top: layout.sub_body.top + 32.0,
                             right: info_right,
-                            bottom: layout.sub_body.top + 32.0,
+                            bottom: layout.sub_body.top + 52.0,
                         },
                         rgba(0.96, 0.98, 1.0, 0.96 * alpha),
                     );
@@ -1980,9 +1980,9 @@ impl DCompRenderer {
                         &self.subtitle_format,
                         &D2D_RECT_F {
                             left: info_left,
-                            top: layout.sub_body.top + 38.0,
+                            top: layout.sub_body.top + 56.0,
                             right: info_right,
-                            bottom: layout.sub_body.top + 60.0,
+                            bottom: layout.sub_body.top + 78.0,
                         },
                         rgba(ar, ag, ab, 0.96 * alpha),
                     );
@@ -1991,9 +1991,9 @@ impl DCompRenderer {
                         &self.small_format,
                         &D2D_RECT_F {
                             left: info_left,
-                            top: layout.sub_body.top + 66.0,
+                            top: layout.sub_body.top + 82.0,
                             right: info_right,
-                            bottom: layout.sub_body.top + 88.0,
+                            bottom: layout.sub_body.top + 104.0,
                         },
                         rgba(0.80, 0.85, 0.94, 0.90 * alpha),
                     );
@@ -2017,9 +2017,9 @@ impl DCompRenderer {
                         &self.subtitle_format,
                         &D2D_RECT_F {
                             left: layout.react_pad.left,
-                            top: layout.sub_body.top,
+                            top: layout.sub_body.top + 26.0,
                             right: layout.react_pad.right,
-                            bottom: layout.sub_body.top + 20.0,
+                            bottom: layout.sub_body.top + 44.0,
                         },
                         rgba(0.96, 0.98, 1.0, 0.96 * alpha),
                     );
@@ -2092,9 +2092,9 @@ impl DCompRenderer {
                         &self.subtitle_format,
                         &D2D_RECT_F {
                             left: layout.runner_arena.left,
-                            top: layout.sub_body.top,
+                            top: layout.sub_body.top + 26.0,
                             right: layout.runner_arena.right,
-                            bottom: layout.sub_body.top + 20.0,
+                            bottom: layout.sub_body.top + 44.0,
                         },
                         rgba(0.96, 0.98, 1.0, 0.96 * alpha),
                     );
@@ -2226,7 +2226,7 @@ impl DCompRenderer {
 
             let info_left = layout.game_side_btn.left;
             let info_right = layout.game_side_btn.right;
-            let top = layout.sub_body.top + 4.0;
+            let top = layout.sub_body.top + 26.0;
             self.draw_text_utf8(
                 &format!("Snake  •  Best {}", state.store.snake_best),
                 &self.subtitle_format,
@@ -2331,7 +2331,7 @@ impl DCompRenderer {
 
             let info_left = layout.game_side_btn.left;
             let info_right = layout.game_side_btn.right;
-            let top = layout.sub_body.top + 4.0;
+            let top = layout.sub_body.top + 26.0;
             self.draw_text_utf8(
                 &format!("2048  •  Best {}", state.store.g2048_best),
                 &self.subtitle_format,
@@ -2384,7 +2384,10 @@ impl DCompRenderer {
         ab: f32,
         alpha: f32,
     ) {
-        let area = layout.sub_body;
+        let area = DipRect {
+            top: layout.sub_body.top + 26.0,
+            ..layout.sub_body
+        };
         let s = &state.store;
         unsafe {
             self.draw_text_utf8(
@@ -2446,9 +2449,9 @@ impl DCompRenderer {
                     rgba(0.72, 0.78, 0.88, 0.84 * alpha),
                 );
             } else {
-                let row_h = 26.0;
+                let row_h = 22.0;
                 for (i, entry) in s.leaderboard.iter().take(4).enumerate() {
-                    let y0 = area.top + 58.0 + (i as f32) * (row_h + 4.0);
+                    let y0 = area.top + 52.0 + (i as f32) * (row_h + 3.0);
                     let row = DipRect {
                         left: area.left,
                         top: y0,
@@ -2581,7 +2584,7 @@ impl DCompRenderer {
 
             let info_left = layout.chess_reset_btn.left;
             let info_right = layout.chess_reset_btn.right;
-            let top = layout.sub_body.top + 4.0;
+            let top = layout.sub_body.top + 26.0;
             if !g.started {
                 self.draw_text_utf8(
                     "Chess vs Koko",
