@@ -6,14 +6,17 @@ use std::collections::HashMap;
 use windows::core::{w, Interface, Result};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
     ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT,
+    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_BUFFER_PRECISION_8BPC_UNORM,
+    D2D1_CAP_STYLE_ROUND, D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED, D2D1_COLOR_SPACE_SRGB,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_INTERPOLATION_MODE_LINEAR,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT,
     D2D1_STROKE_STYLE_PROPERTIES1,
 };
 use windows::Win32::Graphics::Direct3D::{
@@ -347,6 +350,68 @@ impl DCompRenderer {
             self.d2d_ctx.SetTransform(&Matrix3x2::identity());
             self.d2d_ctx.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
 
+            if state.is_visible && state.game_overlay_active() {
+                // NVIDIA Alt+R style minimal top-right performance bar (no Koko pet):
+                // FPS <val> | GPU <val> | CPU <val> | LAT <val>
+                let hud_w = 340.0;
+                let hud_h = 26.0;
+                let cx = (layout.pill.left + layout.pill.right) * 0.5;
+                let hud = DipRect {
+                    left: (cx - hud_w * 0.5).max(0.0),
+                    top: layout.pill.top,
+                    right: cx + hud_w * 0.5,
+                    bottom: layout.pill.top + hud_h,
+                };
+                self.fill_round_rect(hud, 5.0, rgba(0.02, 0.02, 0.04, 0.68));
+                self.stroke_round_rect(hud, 5.0, rgba(1.0, 1.0, 1.0, 0.14), 1.0);
+
+                let fps_str = if state.metrics.fps > 0 {
+                    format!("FPS  {}", state.metrics.fps)
+                } else {
+                    "FPS  N/A".to_string()
+                };
+                let gpu_str = format!("GPU  {}%", state.metrics.gpu_pct);
+                let cpu_str = format!("CPU  {}%", state.metrics.cpu_pct);
+                let lat_str = format!("LAT  {:.0}ms", state.frame_latency_ms());
+
+                let items = [
+                    fps_str.as_str(),
+                    gpu_str.as_str(),
+                    cpu_str.as_str(),
+                    lat_str.as_str(),
+                ];
+                let seg_w = hud_w / 4.0;
+                for (i, text) in items.iter().enumerate() {
+                    let sl = hud.left + (i as f32) * seg_w;
+                    let sr = sl + seg_w;
+                    if i > 0 {
+                        self.brush.SetColor(&rgba(1.0, 1.0, 1.0, 0.34));
+                        self.d2d_ctx.DrawLine(
+                            vec2(sl, hud.top + 6.0),
+                            vec2(sl, hud.bottom - 6.0),
+                            &self.brush,
+                            1.0,
+                            None,
+                        );
+                    }
+                    let seg_rect = DipRect {
+                        left: sl + 2.0,
+                        top: hud.top,
+                        right: sr - 2.0,
+                        bottom: hud.bottom,
+                    };
+                    self.draw_text_utf8(
+                        text,
+                        &self.center_small_format,
+                        &to_d2d_rect(seg_rect),
+                        rgba(1.0, 1.0, 1.0, 0.98),
+                    );
+                }
+                self.d2d_ctx.EndDraw(None, None)?;
+                self.swapchain.Present(0, Default::default()).ok()?;
+                return Ok(());
+            }
+
             if state.is_visible {
                 let pill_rect = to_d2d_rect(layout.pill);
                 let pill_rounded = D2D1_ROUNDED_RECT {
@@ -369,14 +434,137 @@ impl DCompRenderer {
                     )
                 } else {
                     match state.store.theme_preset {
-                        ThemePreset::Obsidian => rgba(0.047, 0.055, 0.082, 0.94),
-                        ThemePreset::Frosted => rgba(0.115, 0.135, 0.190, 0.88),
-                        ThemePreset::Neon => rgba(0.035, 0.045, 0.105, 0.95),
-                        ThemePreset::Rose => rgba(0.110, 0.055, 0.085, 0.94),
+                        ThemePreset::Obsidian => rgba(0.032, 0.036, 0.052, 0.98),
+                        ThemePreset::Frosted => rgba(0.085, 0.105, 0.155, 0.95),
+                        ThemePreset::Neon => rgba(0.024, 0.032, 0.092, 0.98),
+                        ThemePreset::Rose => rgba(0.105, 0.036, 0.072, 0.98),
+                        ThemePreset::Glassmorphism => rgba(0.075, 0.082, 0.155, 0.90),
+                        ThemePreset::Violet => rgba(0.052, 0.030, 0.108, 0.98),
+                        ThemePreset::Emerald => rgba(0.022, 0.068, 0.054, 0.98),
                     }
                 };
                 self.brush.SetColor(&base_bg);
                 self.d2d_ctx.FillRoundedRectangle(&pill_rounded, &self.brush);
+
+                // Layered translucent tint + specular sheen for Glassmorphism theme.
+                if active_custom_th.is_none()
+                    && state.store.theme_preset == ThemePreset::Glassmorphism
+                {
+                    let inner_h = (layout.pill.bottom - layout.pill.top).max(1.0);
+                    let top_sheen = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: layout.pill.left + 1.0,
+                            top: layout.pill.top + 1.0,
+                            right: layout.pill.right - 1.0,
+                            bottom: layout.pill.top + inner_h * 0.48,
+                        },
+                        radiusX: (layout.radius - 1.0).max(1.0),
+                        radiusY: (layout.radius - 1.0).max(1.0),
+                    };
+                    self.brush.SetColor(&rgba(0.60, 0.72, 1.0, 0.10));
+                    self.d2d_ctx.FillRoundedRectangle(&top_sheen, &self.brush);
+
+                    let right_glow = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: (layout.pill.left + layout.pill.right) * 0.42,
+                            top: layout.pill.top + 1.0,
+                            right: layout.pill.right - 1.0,
+                            bottom: layout.pill.bottom - 1.0,
+                        },
+                        radiusX: (layout.radius - 1.0).max(1.0),
+                        radiusY: (layout.radius - 1.0).max(1.0),
+                    };
+                    self.brush.SetColor(&rgba(0.92, 0.30, 0.56, 0.09));
+                    self.d2d_ctx.FillRoundedRectangle(&right_glow, &self.brush);
+                }
+
+                // Smooth multi-stop linear gradient glow for Violet & Emerald dark jewel themes.
+                if active_custom_th.is_none() {
+                    let palette = match state.store.theme_preset {
+                        ThemePreset::Violet => Some((
+                            (0.62, 0.34, 1.0),  // bottom amethyst glow
+                            (0.82, 0.62, 1.0),  // subtle top specular sheen
+                        )),
+                        ThemePreset::Emerald => Some((
+                            (0.08, 0.88, 0.56), // bottom jade glow
+                            (0.54, 1.0, 0.82),  // subtle top specular sheen
+                        )),
+                        _ => None,
+                    };
+                    if let Some(((gr, gg, gb), (sr, sg, sb))) = palette {
+                        let inner_h = (layout.pill.bottom - layout.pill.top).max(1.0);
+                        let glow_stops = [
+                            D2D1_GRADIENT_STOP {
+                                position: 0.0,
+                                color: rgba(gr, gg, gb, 0.0),
+                            },
+                            D2D1_GRADIENT_STOP {
+                                position: 0.50,
+                                color: rgba(gr, gg, gb, 0.015),
+                            },
+                            D2D1_GRADIENT_STOP {
+                                position: 0.82,
+                                color: rgba(gr, gg, gb, 0.06),
+                            },
+                            D2D1_GRADIENT_STOP {
+                                position: 1.0,
+                                color: rgba(gr, gg, gb, 0.14),
+                            },
+                        ];
+                        if let Ok(stop_coll) = self.d2d_ctx.CreateGradientStopCollection(
+                            &glow_stops,
+                            D2D1_COLOR_SPACE_SRGB,
+                            D2D1_COLOR_SPACE_SRGB,
+                            D2D1_BUFFER_PRECISION_8BPC_UNORM,
+                            D2D1_EXTEND_MODE_CLAMP,
+                            D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
+                        ) {
+                            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                                startPoint: vec2(layout.pill.left, layout.pill.top),
+                                endPoint: vec2(layout.pill.left, layout.pill.bottom),
+                            };
+                            if let Ok(grad_brush) =
+                                self.d2d_ctx.CreateLinearGradientBrush(&props, None, &stop_coll)
+                            {
+                                self.d2d_ctx.FillRoundedRectangle(&pill_rounded, &grad_brush);
+                            }
+                        }
+
+                        // Delicate top-down specular sheen for liquid-glass depth.
+                        if inner_h >= 24.0 {
+                            let sheen_stops = [
+                                D2D1_GRADIENT_STOP {
+                                    position: 0.0,
+                                    color: rgba(sr, sg, sb, 0.085),
+                                },
+                                D2D1_GRADIENT_STOP {
+                                    position: 0.38,
+                                    color: rgba(sr, sg, sb, 0.0),
+                                },
+                            ];
+                            if let Ok(sheen_coll) = self.d2d_ctx.CreateGradientStopCollection(
+                                &sheen_stops,
+                                D2D1_COLOR_SPACE_SRGB,
+                                D2D1_COLOR_SPACE_SRGB,
+                                D2D1_BUFFER_PRECISION_8BPC_UNORM,
+                                D2D1_EXTEND_MODE_CLAMP,
+                                D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
+                            ) {
+                                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                                    startPoint: vec2(layout.pill.left, layout.pill.top),
+                                    endPoint: vec2(layout.pill.left, layout.pill.bottom),
+                                };
+                                if let Ok(sheen_brush) = self.d2d_ctx.CreateLinearGradientBrush(
+                                    &props,
+                                    None,
+                                    &sheen_coll,
+                                ) {
+                                    self.d2d_ctx.FillRoundedRectangle(&pill_rounded, &sheen_brush);
+                                }
+                            }
+                        }
+                    }
+                }
 
                 // Audio-reactive dual-tone ambient light bloom inside the pill.
                 if let Some(((r1, g1, b1), (r2, g2, b2), intensity)) = state.ambient_light() {
@@ -461,10 +649,17 @@ impl DCompRenderer {
                         )
                     } else {
                         match state.store.theme_preset {
-                            ThemePreset::Neon => rgba(0.32, 0.86, 1.0, 0.36 + 0.16 * hover_boost),
-                            ThemePreset::Rose => rgba(0.98, 0.52, 0.74, 0.30 + 0.14 * hover_boost),
-                            ThemePreset::Frosted => rgba(0.85, 0.92, 1.0, 0.24 + 0.14 * hover_boost),
-                            ThemePreset::Obsidian => rgba(1.0, 1.0, 1.0, 0.12 + 0.10 * hover_boost),
+                            ThemePreset::Neon => rgba(0.28, 0.88, 1.0, 0.46 + 0.16 * hover_boost),
+                            ThemePreset::Rose => rgba(1.0, 0.42, 0.68, 0.42 + 0.16 * hover_boost),
+                            ThemePreset::Frosted => rgba(0.84, 0.92, 1.0, 0.34 + 0.14 * hover_boost),
+                            ThemePreset::Glassmorphism => {
+                                rgba(0.76, 0.84, 1.0, 0.40 + 0.16 * hover_boost)
+                            }
+                            ThemePreset::Violet => rgba(0.72, 0.46, 1.0, 0.46 + 0.16 * hover_boost),
+                            ThemePreset::Emerald => {
+                                rgba(0.18, 0.94, 0.62, 0.46 + 0.16 * hover_boost)
+                            }
+                            ThemePreset::Obsidian => rgba(1.0, 1.0, 1.0, 0.20 + 0.12 * hover_boost),
                         }
                     };
                     self.brush.SetColor(&rim_col);
@@ -482,8 +677,6 @@ impl DCompRenderer {
                     };
                     if let Some(((r1, g1, b1), _, intensity)) = state.ambient_light() {
                         self.fill_round_rect(bar_line, 1.1, rgba(r1, g1, b1, 0.45 + 0.55 * intensity));
-                    } else {
-                        self.fill_round_rect(bar_line, 1.1, rgba(ar, ag, ab, 0.80));
                     }
                 } else {
                     let collapsed_alpha = (1.0 - layout.expand_t * 2.4).clamp(0.0, 1.0);
@@ -1660,9 +1853,9 @@ impl DCompRenderer {
                         &self.subtitle_format,
                         &D2D_RECT_F {
                             left: layout.games_arena.left,
-                            top: layout.sub_body.top,
+                            top: layout.sub_body.top + 26.0,
                             right: layout.games_arena.right,
-                            bottom: layout.sub_body.top + 20.0,
+                            bottom: layout.sub_body.top + 46.0,
                         },
                         rgba(0.96, 0.98, 1.0, 0.96 * alpha),
                     );
@@ -2955,11 +3148,34 @@ impl DCompRenderer {
             let total = enabled.len();
             for (slot, kind) in enabled.iter().enumerate() {
                 let card = layout.stat_card_rect(slot, total);
-                self.fill_round_rect(card, 10.0, rgba(1.0, 1.0, 1.0, 0.055 * alpha));
-
+                // Signature jewel accent per metric (inspired by WatchOS / Bento widgets).
+                let (mr, mg, mb) = match kind {
+                    MetricKind::Fps => (0.20, 0.92, 0.62),  // Neon Mint
+                    MetricKind::Cpu => (0.28, 0.78, 1.00),  // Sky Cyan
+                    MetricKind::Gpu => (0.72, 0.44, 1.00),  // Electric Violet
+                    MetricKind::Ram => (1.00, 0.76, 0.28),  // Warm Amber
+                    MetricKind::Disk => (1.00, 0.44, 0.56), // Rose Coral
+                    MetricKind::Net => (0.48, 0.88, 1.00),  // Ice Blue
+                };
                 let (val_str, sub_str, frac) = state.metrics.card_display(*kind);
+                let is_hot = frac > 0.85;
+                let (gr, gg, gb) = if is_hot {
+                    (1.0, 0.36, 0.40)
+                } else {
+                    (mr, mg, mb)
+                };
+
+                self.draw_bento_card(card, 11.0, (gr, gg, gb), alpha);
+
                 let pad_x = card.left + 10.0;
-                let right_x = card.right - 10.0;
+                let card_h = card.bottom - card.top;
+                let card_w = card.right - card.left;
+                let show_ring = card_w >= 86.0 && card_h >= 48.0;
+                let text_right = if show_ring {
+                    card.right - 36.0
+                } else {
+                    card.right - 10.0
+                };
 
                 self.draw_text_utf8(
                     kind.short_label(),
@@ -2967,10 +3183,10 @@ impl DCompRenderer {
                     &D2D_RECT_F {
                         left: pad_x,
                         top: card.top + 6.0,
-                        right: right_x,
-                        bottom: card.top + 20.0,
+                        right: text_right,
+                        bottom: card.top + 19.0,
                     },
-                    rgba(ar, ag, ab, 0.92 * alpha),
+                    rgba(gr, gg, gb, 0.95 * alpha),
                 );
 
                 self.draw_text_utf8(
@@ -2978,48 +3194,53 @@ impl DCompRenderer {
                     &self.metric_val_format,
                     &D2D_RECT_F {
                         left: pad_x,
-                        top: card.top + 20.0,
-                        right: right_x,
-                        bottom: card.top + 46.0,
+                        top: card.top + 19.0,
+                        right: text_right,
+                        bottom: card.top + 44.0,
                     },
                     rgba(0.98, 0.99, 1.0, alpha),
                 );
 
-                if card.bottom - card.top >= 58.0 {
+                if card_h >= 58.0 {
                     self.draw_text_utf8(
                         &sub_str,
                         &self.small_format,
                         &D2D_RECT_F {
                             left: pad_x,
-                            top: card.bottom - 24.0,
-                            right: right_x,
-                            bottom: card.bottom - 10.0,
+                            top: card.bottom - 26.0,
+                            right: text_right,
+                            bottom: card.bottom - 13.0,
                         },
-                        rgba(0.72, 0.77, 0.86, 0.82 * alpha),
+                        rgba(0.76, 0.80, 0.88, 0.82 * alpha),
                     );
                 }
 
-                let bar_bg = DipRect {
-                    left: pad_x,
-                    top: card.bottom - 8.0,
-                    right: right_x,
-                    bottom: card.bottom - 4.0,
-                };
-                self.fill_round_rect(bar_bg, 2.0, rgba(1.0, 1.0, 1.0, 0.10 * alpha));
-                if frac > 0.01 {
-                    let bar_fg = DipRect {
-                        left: pad_x,
-                        top: card.bottom - 8.0,
-                        right: pad_x + (right_x - pad_x) * frac,
-                        bottom: card.bottom - 4.0,
-                    };
-                    let bar_col = if frac > 0.85 {
-                        rgba(0.99, 0.42, 0.42, 0.95 * alpha)
-                    } else {
-                        rgba(ar, ag, ab, 0.92 * alpha)
-                    };
-                    self.fill_round_rect(bar_fg, 2.0, bar_col);
+                // Glowing circular gauge ring on the right side of the card.
+                if show_ring {
+                    let ring_cx = card.right - 20.0;
+                    let ring_cy = card.top + (card_h - 10.0) * 0.48;
+                    let ring_r = (card_h * 0.21).clamp(9.0, 14.0);
+                    self.draw_radial_gauge(
+                        ring_cx,
+                        ring_cy,
+                        ring_r,
+                        2.6,
+                        frac,
+                        gr,
+                        gg,
+                        gb,
+                        alpha,
+                    );
                 }
+
+                // Segmented vertical capsule tick meter along the bottom.
+                let meter_rect = DipRect {
+                    left: pad_x,
+                    top: card.bottom - 11.0,
+                    right: card.right - 10.0,
+                    bottom: card.bottom - 4.5,
+                };
+                self.draw_capsule_meter(meter_rect, frac, gr, gg, gb, alpha);
             }
         }
     }
@@ -3075,7 +3296,83 @@ impl DCompRenderer {
                 right: layout.sub_body.right,
                 bottom: layout.sub_body.top + 74.0,
             };
-            self.fill_round_rect(hero, 10.0, rgba(1.0, 1.0, 1.0, 0.055 * alpha));
+            // Atmospheric twilight-blue to golden-horizon gradient hero card.
+            let hero_rr = D2D1_ROUNDED_RECT {
+                rect: to_d2d_rect(hero),
+                radiusX: 11.0,
+                radiusY: 11.0,
+            };
+            let sky_stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: rgba(0.11, 0.22, 0.46, 0.76 * alpha),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.62,
+                    color: rgba(0.18, 0.24, 0.42, 0.62 * alpha),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: rgba(0.86, 0.48, 0.28, 0.34 * alpha),
+                },
+            ];
+            if let Ok(sc) = self.d2d_ctx.CreateGradientStopCollection(
+                &sky_stops,
+                D2D1_COLOR_SPACE_SRGB,
+                D2D1_COLOR_SPACE_SRGB,
+                D2D1_BUFFER_PRECISION_8BPC_UNORM,
+                D2D1_EXTEND_MODE_CLAMP,
+                D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
+            ) {
+                let gp = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: vec2(hero.left, hero.top),
+                    endPoint: vec2(hero.right, hero.bottom),
+                };
+                if let Ok(gb) = self.d2d_ctx.CreateLinearGradientBrush(&gp, None, &sc) {
+                    self.d2d_ctx.FillRoundedRectangle(&hero_rr, &gb);
+                }
+            } else {
+                self.fill_round_rect(hero, 11.0, rgba(0.12, 0.20, 0.38, 0.72 * alpha));
+            }
+            // Delicate glowing sun/horizon arc behind hero weather readout.
+            let arc_cx = (hero.left + hero.right) * 0.56;
+            let arc_cy = hero.bottom + 8.0;
+            let arc_r = 44.0;
+            self.brush.SetColor(&rgba(1.0, 0.86, 0.62, 0.28 * alpha));
+            let mut prev = None;
+            for i in 0..=18 {
+                let ang = std::f32::consts::PI + (i as f32 / 18.0) * std::f32::consts::PI;
+                let p = vec2(arc_cx + ang.cos() * arc_r, arc_cy + ang.sin() * arc_r);
+                if let Some(p0) = prev {
+                    self.d2d_ctx
+                        .DrawLine(p0, p, &self.brush, 1.2, &self.round_stroke);
+                }
+                prev = Some(p);
+            }
+            let sun_ang = std::f32::consts::PI * 1.42;
+            let sun_pt = vec2(
+                arc_cx + sun_ang.cos() * arc_r,
+                arc_cy + sun_ang.sin() * arc_r,
+            );
+            self.brush.SetColor(&rgba(1.0, 0.78, 0.36, 0.30 * alpha));
+            self.d2d_ctx.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: sun_pt,
+                    radiusX: 7.0,
+                    radiusY: 7.0,
+                },
+                &self.brush,
+            );
+            self.brush.SetColor(&rgba(1.0, 0.94, 0.78, 0.92 * alpha));
+            self.d2d_ctx.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: sun_pt,
+                    radiusX: 2.8,
+                    radiusY: 2.8,
+                },
+                &self.brush,
+            );
+            self.stroke_round_rect(hero, 11.0, rgba(1.0, 1.0, 1.0, 0.14 * alpha), 1.0);
 
             match &state.weather {
                 WeatherState::Disabled => {
@@ -3158,11 +3455,11 @@ impl DCompRenderer {
                     let gap = 8.0;
                     let cw = (layout.body.right - layout.body.left - gap * 2.0) / 3.0;
                     let items = [
-                        ("Feels Like", format!("{}°C", w.feels_like_c)),
-                        ("Humidity", format!("{}%", w.humidity_pct)),
-                        ("Wind", format!("{} km/h", w.wind_kmph)),
+                        ("Feels Like", format!("{}°C", w.feels_like_c), (1.0, 0.72, 0.32)),
+                        ("Humidity", format!("{}%", w.humidity_pct), (0.34, 0.80, 1.0)),
+                        ("Wind", format!("{} km/h", w.wind_kmph), (0.32, 0.92, 0.68)),
                     ];
-                    for (i, (label, val)) in items.iter().enumerate() {
+                    for (i, (label, val, accent)) in items.iter().enumerate() {
                         let x0 = layout.body.left + (i as f32) * (cw + gap);
                         let card = DipRect {
                             left: x0,
@@ -3170,7 +3467,7 @@ impl DCompRenderer {
                             right: x0 + cw,
                             bottom: card_y1,
                         };
-                        self.fill_round_rect(card, 9.0, rgba(1.0, 1.0, 1.0, 0.05 * alpha));
+                        self.draw_bento_card(card, 10.0, *accent, alpha);
                         self.draw_text_utf8(
                             label,
                             &self.small_format,
@@ -4176,16 +4473,39 @@ impl DCompRenderer {
             self.fill_round_rect(reply_box, 8.0, rgba(1.0, 1.0, 1.0, 0.05 * alpha));
 
             if state.agent_last_user.is_empty() && state.agent_last_reply.is_empty() {
+                let mid_y = (reply_box.top + reply_box.bottom) * 0.5;
                 self.draw_text_utf8(
-                    "Offline Qwen3-0.6B (pure Rust). Try: \"mute volume\", \"open notepad\", \"start 25m focus\".",
-                    &self.small_format,
+                    "Offline Qwen3-0.6B \u{2022} Pure Rust",
+                    &self.center_small_format,
                     &D2D_RECT_F {
-                        left: reply_box.left + 8.0,
-                        top: reply_box.top + 8.0,
-                        right: reply_box.right - 8.0,
-                        bottom: reply_box.bottom - 6.0,
+                        left: reply_box.left + 10.0,
+                        top: mid_y - 26.0,
+                        right: reply_box.right - 10.0,
+                        bottom: mid_y - 8.0,
                     },
-                    rgba(0.72, 0.78, 0.88, 0.84 * alpha),
+                    rgba(0.90, 0.94, 1.0, 0.90 * alpha),
+                );
+                self.draw_text_utf8(
+                    "Try: \"mute volume\"  \u{2022}  \"open notepad\"  \u{2022}  \"start 25m focus\"",
+                    &self.center_small_format,
+                    &D2D_RECT_F {
+                        left: reply_box.left + 10.0,
+                        top: mid_y - 6.0,
+                        right: reply_box.right - 10.0,
+                        bottom: mid_y + 12.0,
+                    },
+                    rgba(0.68, 0.76, 0.88, 0.82 * alpha),
+                );
+                self.draw_text_utf8(
+                    "Type a command below or click Mic to speak",
+                    &self.center_small_format,
+                    &D2D_RECT_F {
+                        left: reply_box.left + 10.0,
+                        top: mid_y + 12.0,
+                        right: reply_box.right - 10.0,
+                        bottom: mid_y + 30.0,
+                    },
+                    rgba(0.56, 0.64, 0.76, 0.70 * alpha),
                 );
             } else {
                 if !state.agent_last_user.is_empty() {
@@ -4470,15 +4790,15 @@ impl DCompRenderer {
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
 
-            let max_notif_off = state.notifications.items.len().saturating_sub(3);
+            let max_notif_off = state.notifications.items.len().saturating_sub(4);
             let notif_off = state.scroll_notif.min(max_notif_off);
-            let notif_has_sb = state.notifications.items.len() > 3;
+            let notif_has_sb = state.notifications.items.len() > 4;
             for (i, item) in state
                 .notifications
                 .items
                 .iter()
                 .skip(notif_off)
-                .take(3)
+                .take(4)
                 .enumerate()
             {
                 let mut row = layout.notif_rows[i];
@@ -4600,10 +4920,10 @@ impl DCompRenderer {
                         left: layout.sub_body.right - 4.0,
                         top: layout.notif_rows[0].top + 2.0,
                         right: layout.sub_body.right - 1.0,
-                        bottom: layout.notif_rows[2].bottom - 2.0,
+                        bottom: layout.notif_rows[3].bottom - 2.0,
                     },
                     state.notifications.items.len(),
-                    3,
+                    4,
                     notif_off,
                     ar,
                     ag,
@@ -4660,7 +4980,7 @@ impl DCompRenderer {
 
             if state.clipboard_items.is_empty() {
                 self.draw_text_utf8(
-                    "Copy any text (Ctrl+C) and tap an item here to re-copy it.",
+                    "Copy text, links, or image paths (Ctrl+C). Last 7 days saved locally.",
                     &self.subtitle_format,
                     &D2D_RECT_F {
                         left: layout.sub_body.left + 4.0,
@@ -4678,13 +4998,32 @@ impl DCompRenderer {
                     };
                     let row = layout.clip_rows[i];
                     self.fill_round_rect(row, 7.0, rgba(1.0, 1.0, 1.0, 0.055 * alpha));
+                    // Color-coded category badge (TXT / URL / IMG)
+                    let (br, bg, bb) = match entry.kind {
+                        crate::providers::clipboard::ClipKind::Link => (0.28, 0.78, 1.0),
+                        crate::providers::clipboard::ClipKind::Photo => (0.98, 0.52, 0.76),
+                        _ => (0.34, 0.88, 0.62),
+                    };
+                    let badge = DipRect {
+                        left: row.left + 6.0,
+                        top: row.top + 4.0,
+                        right: row.left + 36.0,
+                        bottom: row.bottom - 4.0,
+                    };
+                    self.fill_round_rect(badge, 4.0, rgba(br, bg, bb, 0.22 * alpha));
+                    self.draw_text_utf8(
+                        entry.kind.tag(),
+                        &self.center_small_format,
+                        &to_d2d_rect(badge),
+                        rgba(br, bg, bb, 0.96 * alpha),
+                    );
                     self.draw_text_utf8(
                         &entry.time_label,
                         &self.small_format,
                         &D2D_RECT_F {
-                            left: row.left + 8.0,
+                            left: row.left + 42.0,
                             top: row.top + 5.5,
-                            right: row.left + 46.0,
+                            right: row.left + 78.0,
                             bottom: row.bottom,
                         },
                         rgba(ar, ag, ab, 0.90 * alpha),
@@ -4693,7 +5032,7 @@ impl DCompRenderer {
                         &entry.text,
                         &self.small_format,
                         &D2D_RECT_F {
-                            left: row.left + 48.0,
+                            left: row.left + 80.0,
                             top: row.top + 5.5,
                             right: row.right - 8.0,
                             bottom: row.bottom,
@@ -5337,6 +5676,12 @@ impl DCompRenderer {
                 rgba(ar, ag, ab, 0.18 * alpha),
                 rgba(0.95, 0.97, 1.0, alpha),
             );
+            self.draw_pill_button(
+                layout.app_search_btn,
+                "Search",
+                rgba(0.38, 0.78, 1.0, 0.24 * alpha),
+                rgba(0.92, 0.98, 1.0, alpha),
+            );
 
             let tiles = state.visible_app_tiles();
             for (i, tile) in tiles.iter().enumerate() {
@@ -5428,15 +5773,21 @@ impl DCompRenderer {
     ) {
         unsafe {
             self.draw_text_utf8(
-                "Drop files onto Koko to pin locally on this PC",
+                "Drop files onto Koko or click Convert",
                 &self.small_format,
                 &D2D_RECT_F {
                     left: layout.sub_body.left,
                     top: layout.sub_body.top + 4.0,
-                    right: layout.shelf_clear_all.left - 8.0,
+                    right: layout.shelf_convert.left - 8.0,
                     bottom: layout.sub_body.top + 22.0,
                 },
                 rgba(0.76, 0.82, 0.92, 0.85 * alpha),
+            );
+            self.draw_pill_button(
+                layout.shelf_convert,
+                "Convert",
+                rgba(0.98, 0.78, 0.28, 0.22 * alpha),
+                rgba(1.0, 0.92, 0.70, alpha),
             );
             self.draw_pill_button(
                 layout.shelf_clear_all,
@@ -5474,17 +5825,63 @@ impl DCompRenderer {
                     break;
                 };
                 let rr = layout.shelf_rows[row];
-                self.fill_round_rect(rr, 7.0, rgba(1.0, 1.0, 1.0, 0.06 * alpha));
+                let ext = std::path::Path::new(&item.name)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_uppercase())
+                    .unwrap_or_default();
+                let ext_lower = ext.to_ascii_lowercase();
+                let (badge_rgb, badge_txt): ((f32, f32, f32), &str) =
+                    if crate::providers::converter::is_image_ext(&ext_lower) {
+                        ((0.98, 0.48, 0.72), if ext.len() <= 4 { &ext } else { "IMG" })
+                    } else if crate::providers::converter::is_video_ext(&ext_lower) {
+                        ((0.70, 0.46, 1.0), if ext.len() <= 4 { &ext } else { "VID" })
+                    } else if crate::providers::converter::is_audio_ext(&ext_lower) {
+                        ((0.24, 0.92, 0.64), if ext.len() <= 4 { &ext } else { "AUD" })
+                    } else if ext_lower == "pdf" {
+                        ((0.98, 0.36, 0.38), "PDF")
+                    } else {
+                        ((0.36, 0.78, 1.0), if !ext.is_empty() && ext.len() <= 4 { &ext } else { "FILE" })
+                    };
+
+                self.draw_bento_card(rr, 9.0, badge_rgb, alpha);
+
+                // Bold rounded extension icon badge on the left.
+                let badge = DipRect {
+                    left: rr.left + 5.0,
+                    top: rr.top + 4.0,
+                    right: rr.left + 44.0,
+                    bottom: rr.bottom - 4.0,
+                };
+                self.fill_round_rect(
+                    badge,
+                    6.0,
+                    rgba(badge_rgb.0, badge_rgb.1, badge_rgb.2, 0.24 * alpha),
+                );
+                self.stroke_round_rect(
+                    badge,
+                    6.0,
+                    rgba(badge_rgb.0, badge_rgb.1, badge_rgb.2, 0.55 * alpha),
+                    1.0,
+                );
+                self.draw_text_utf8(
+                    badge_txt,
+                    &self.center_small_format,
+                    &to_d2d_rect(badge),
+                    rgba(1.0, 1.0, 1.0, 0.96 * alpha),
+                );
+
+                // Clean filename aligned between icon badge and Copy button.
                 self.draw_text_utf8(
                     &item.name,
                     &self.subtitle_format,
                     &D2D_RECT_F {
-                        left: rr.left + 10.0,
+                        left: rr.left + 52.0,
                         top: rr.top + 5.0,
-                        right: rr.right - 8.0,
+                        right: layout.shelf_copies[row].left - 8.0,
                         bottom: rr.bottom,
                     },
-                    rgba(0.95, 0.97, 1.0, alpha),
+                    rgba(0.96, 0.98, 1.0, alpha),
                 );
                 self.draw_pill_button(
                     layout.shelf_copies[row],
@@ -5764,6 +6161,8 @@ impl DCompRenderer {
         } else {
             let sh = match state.store.pet_skin {
                 PetSkin::Cat => Some(CustomSkinShape::CatEars),
+                PetSkin::Doggu => Some(CustomSkinShape::DogguEars),
+                PetSkin::Hamster => Some(CustomSkinShape::Hamster),
                 PetSkin::Cyber => Some(CustomSkinShape::CyberVisor),
                 PetSkin::Ghost => Some(CustomSkinShape::HaloAura),
                 PetSkin::Classic => None,
@@ -5773,25 +6172,299 @@ impl DCompRenderer {
         unsafe {
             match active_shape {
                 Some(CustomSkinShape::CatEars) => {
-                    self.brush.SetColor(&rgba(sr, sg, sb, 0.92));
                     let s = layout.pet_scale;
+                    let cy = base_y;
+                    let top_y = (cy - 7.2 * s).max(layout.pill.top + 6.0 * s);
+                    let ear_tip_y = (cy - 11.6 * s).max(layout.pill.top + 2.8 * s);
+                    let bot_y = (cy + 6.2 * s).min(layout.pill.bottom - 2.8 * s);
+                    let min_x = layout.pill.left + 2.0;
+                    let max_x = layout.pill.right - 2.0;
+
+                    let (nr, ng, nb) = if state.store.active_custom_skin.is_some() {
+                        (sr, sg, sb)
+                    } else {
+                        (0.38, 0.92, 1.0)
+                    };
+
+                    // Compact cat head silhouette (single subtle glow + crisp stroke).
+                    let pts = [
+                        vec2((base_x - 11.8 * s).max(min_x), bot_y),
+                        vec2((base_x - 10.6 * s).max(min_x), ear_tip_y),
+                        vec2((base_x - 4.4 * s).max(min_x), top_y),
+                        vec2((base_x + 4.4 * s).min(max_x), top_y),
+                        vec2((base_x + 10.6 * s).min(max_x), ear_tip_y),
+                        vec2((base_x + 11.8 * s).min(max_x), bot_y),
+                    ];
+                    self.brush.SetColor(&rgba(nr, ng, nb, 0.22));
+                    for w in pts.windows(2) {
+                        self.d2d_ctx
+                            .DrawLine(w[0], w[1], &self.brush, 2.8 * s, &self.round_stroke);
+                    }
+                    self.brush.SetColor(&rgba(0.84, 0.98, 1.0, 0.96));
+                    for w in pts.windows(2) {
+                        self.d2d_ctx
+                            .DrawLine(w[0], w[1], &self.brush, 1.25 * s, &self.round_stroke);
+                    }
+
+                    // 3 compact whiskers per cheek (clamped inside pill bounds to prevent clipping/overlap).
+                    let wy = (cy + 3.2 * s).min(bot_y - 1.0 * s);
+                    self.brush.SetColor(&rgba(0.84, 0.98, 1.0, 0.88));
                     for dir in [-1.0f32, 1.0] {
-                        let ex = base_x + dir * 13.0 * s;
-                        let ey = (base_y - 9.0 * s).max(layout.pill.top + 6.5 * s);
-                        let _ = self.d2d_ctx.DrawLine(
-                            vec2(ex - dir * 3.5 * s, ey + 2.0 * s),
-                            vec2(ex + dir * 1.5 * s, ey - 5.5 * s),
+                        let wx = (base_x + dir * 10.8 * s).clamp(min_x, max_x);
+                        let wx_end = (base_x + dir * 16.2 * s).clamp(min_x, max_x);
+                        self.d2d_ctx.DrawLine(
+                            vec2(wx, wy - 1.5 * s),
+                            vec2(wx_end, wy - 3.4 * s),
                             &self.brush,
-                            1.8 * s,
+                            0.95 * s,
                             &self.round_stroke,
                         );
-                        let _ = self.d2d_ctx.DrawLine(
-                            vec2(ex + dir * 1.5 * s, ey - 5.5 * s),
-                            vec2(ex + dir * 4.5 * s, ey + 2.5 * s),
+                        self.d2d_ctx.DrawLine(
+                            vec2(wx, wy),
+                            vec2(wx_end, wy),
                             &self.brush,
-                            1.8 * s,
+                            0.95 * s,
                             &self.round_stroke,
                         );
+                        self.d2d_ctx.DrawLine(
+                            vec2(wx, wy + 1.5 * s),
+                            vec2(wx_end, wy + 3.4 * s),
+                            &self.brush,
+                            0.95 * s,
+                            &self.round_stroke,
+                        );
+                    }
+
+                    // Compact 'w' cat mouth centered below the eyes.
+                    let my = (cy + 4.8 * s).min(bot_y - 0.6 * s);
+                    let mouth_pts = [
+                        vec2(base_x - 3.2 * s, my - 1.0 * s),
+                        vec2(base_x - 1.6 * s, my + 1.3 * s),
+                        vec2(base_x, my - 0.4 * s),
+                        vec2(base_x + 1.6 * s, my + 1.3 * s),
+                        vec2(base_x + 3.2 * s, my - 1.0 * s),
+                    ];
+                    for w in mouth_pts.windows(2) {
+                        self.d2d_ctx
+                            .DrawLine(w[0], w[1], &self.brush, 1.05 * s, &self.round_stroke);
+                    }
+                }
+                Some(CustomSkinShape::DogguEars) => {
+                    let s = layout.pet_scale;
+                    let cy = base_y;
+                    let min_x = layout.pill.left + 2.0;
+                    let max_x = layout.pill.right - 2.0;
+                    let top_y = (cy - 10.6 * s).max(layout.pill.top + 2.6 * s);
+                    let bot_y = (cy + 9.0 * s).min(layout.pill.bottom - 2.0 * s);
+
+                    let (gr, gg, gb, lr, lg, lb) = if state.store.active_custom_skin.is_some() {
+                        (
+                            sr,
+                            sg,
+                            sb,
+                            (sr * 0.35 + 0.65).min(1.0),
+                            (sg * 0.35 + 0.65).min(1.0),
+                            (sb * 0.35 + 0.65).min(1.0),
+                        )
+                    } else {
+                        // Neon glowing crimson-coral matching the Doggu reference.
+                        (1.0, 0.16, 0.28, 1.0, 0.66, 0.72)
+                    };
+
+                    let pt = |dx: f32, dy: f32| {
+                        vec2(
+                            (base_x + dx * s).clamp(min_x, max_x),
+                            (cy + dy * s).clamp(top_y, bot_y),
+                        )
+                    };
+
+                    // 3-pass neon stroke helper (outer halo + mid glow + bright core).
+                    let draw_neon = |pts: &[windows_numerics::Vector2], core_w: f32| {
+                        self.brush.SetColor(&rgba(gr, gg, gb, 0.20));
+                        for w in pts.windows(2) {
+                            self.d2d_ctx.DrawLine(
+                                w[0],
+                                w[1],
+                                &self.brush,
+                                core_w * 3.1,
+                                &self.round_stroke,
+                            );
+                        }
+                        self.brush.SetColor(&rgba(gr, gg, gb, 0.44));
+                        for w in pts.windows(2) {
+                            self.d2d_ctx.DrawLine(
+                                w[0],
+                                w[1],
+                                &self.brush,
+                                core_w * 1.85,
+                                &self.round_stroke,
+                            );
+                        }
+                        self.brush.SetColor(&rgba(lr, lg, lb, 0.98));
+                        for w in pts.windows(2) {
+                            self.d2d_ctx.DrawLine(
+                                w[0],
+                                w[1],
+                                &self.brush,
+                                core_w,
+                                &self.round_stroke,
+                            );
+                        }
+                    };
+
+                    // Quadratic Bezier sampler for silky smooth curves.
+                    let quad = |p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), steps: usize| {
+                        let mut v = Vec::with_capacity(steps + 1);
+                        for i in 0..=steps {
+                            let t = i as f32 / steps as f32;
+                            let u = 1.0 - t;
+                            let x = u * u * p0.0 + 2.0 * u * t * p1.0 + t * t * p2.0;
+                            let y = u * u * p0.1 + 2.0 * u * t * p1.1 + t * t * p2.1;
+                            v.push(pt(x, y));
+                        }
+                        v
+                    };
+
+                    // 1. Broad smooth puppy head dome.
+                    let dome = quad((-10.2, -5.6), (0.0, -14.2), (10.2, -5.6), 16);
+                    draw_neon(&dome, 1.35 * s);
+
+                    // 2. Smooth floppy ears flaring sideways & tucking back beside each cheek.
+                    for dir in [-1.0f32, 1.0] {
+                        let mut ear = Vec::new();
+                        // Outer sweeping curve: temple -> rounded wide ear tip -> bottom bend
+                        ear.extend(quad((dir * 9.8, -5.8), (dir * 16.4, -1.8), (dir * 17.6, 2.8), 10));
+                        ear.extend(quad((dir * 17.6, 2.8), (dir * 17.4, 6.2), (dir * 13.8, 5.2), 8));
+                        ear.extend(quad((dir * 13.8, 5.2), (dir * 12.2, 4.4), (dir * 11.4, 2.4), 6));
+                        draw_neon(&ear, 1.35 * s);
+
+                        // Inner ear fold line beside the cheek
+                        let inner_fold = quad((dir * 10.6, -4.6), (dir * 11.4, -0.6), (dir * 11.6, 3.0), 8);
+                        draw_neon(&inner_fold, 1.30 * s);
+                    }
+
+                    // 3. Soft rounded chin U-curve connecting between the two cheeks.
+                    let mut chin = Vec::new();
+                    chin.extend(quad((-11.6, 2.8), (-10.6, 8.6), (0.0, 8.8), 12));
+                    chin.extend(quad((0.0, 8.8), (10.6, 8.6), (11.6, 2.8), 12));
+                    draw_neon(&chin, 1.35 * s);
+
+                    // 4. Small rounded glowing puppy nose centered below the eyes.
+                    let ny = (cy + 2.5 * s).min(bot_y - 3.9 * s);
+                    self.brush.SetColor(&rgba(gr, gg, gb, 0.28));
+                    self.d2d_ctx.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: vec2(base_x, ny),
+                            radiusX: 3.1 * s,
+                            radiusY: 2.0 * s,
+                        },
+                        &self.brush,
+                    );
+                    self.brush.SetColor(&rgba(lr, lg, lb, 0.98));
+                    self.d2d_ctx.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: vec2(base_x, ny),
+                            radiusX: 2.05 * s,
+                            radiusY: 1.25 * s,
+                        },
+                        &self.brush,
+                    );
+
+                    // 5. Short vertical philtrum stem + cute rounded double-U smile.
+                    let stem_top = ny + 1.0 * s;
+                    let smile_mid = (stem_top + 1.0 * s).min(bot_y - 1.6 * s);
+                    draw_neon(&[vec2(base_x, stem_top), vec2(base_x, smile_mid)], 1.2 * s);
+                    let my_rel = (smile_mid - cy) / s;
+                    let mut smile_l = quad((-3.5, my_rel - 0.1), (-2.0, my_rel + 2.1), (0.0, my_rel), 10);
+                    smile_l.extend(quad((0.0, my_rel), (2.0, my_rel + 2.1), (3.5, my_rel - 0.1), 10));
+                    draw_neon(&smile_l, 1.2 * s);
+                }
+                Some(CustomSkinShape::Hamster) => {
+                    let s = layout.pet_scale;
+                    let cy = base_y;
+                    let min_x = layout.pill.left + 2.0;
+                    let max_x = layout.pill.right - 2.0;
+                    let top_y = (cy - 11.4 * s).max(layout.pill.top + 2.4 * s);
+                    let bot_y = (cy + 9.2 * s).min(layout.pill.bottom - 1.8 * s);
+
+                    let (gr, gg, gb, lr, lg, lb) = if state.store.active_custom_skin.is_some() {
+                        (
+                            sr,
+                            sg,
+                            sb,
+                            (sr * 0.30 + 0.70).min(1.0),
+                            (sg * 0.30 + 0.70).min(1.0),
+                            (sb * 0.30 + 0.70).min(1.0),
+                        )
+                    } else {
+                        // Crisp glowing warm-white meme hamster outline.
+                        (1.0, 0.74, 0.84, 0.98, 0.97, 0.95)
+                    };
+
+                    let pt = |dx: f32, dy: f32| {
+                        vec2(
+                            (base_x + dx * s).clamp(min_x, max_x),
+                            (cy + dy * s).clamp(top_y, bot_y),
+                        )
+                    };
+                    let quad = |p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), steps: usize| {
+                        let mut v = Vec::with_capacity(steps + 1);
+                        for i in 0..=steps {
+                            let t = i as f32 / steps as f32;
+                            let u = 1.0 - t;
+                            let x = u * u * p0.0 + 2.0 * u * t * p1.0 + t * t * p2.0;
+                            let y = u * u * p0.1 + 2.0 * u * t * p1.1 + t * t * p2.1;
+                            v.push(pt(x, y));
+                        }
+                        v
+                    };
+
+                    // Iconic pear/blob meme hamster silhouette: narrow rounded top -> wide sloping cheeks.
+                    let mut body = Vec::new();
+                    body.extend(quad((-15.8, 9.0), (-14.2, 1.8), (-7.8, -5.8), 12));
+                    body.extend(quad((-7.8, -5.8), (-4.4, -10.8), (0.0, -11.0), 8));
+                    body.extend(quad((0.0, -11.0), (4.4, -10.8), (7.8, -5.8), 8));
+                    body.extend(quad((7.8, -5.8), (14.2, 1.8), (15.8, 9.0), 12));
+
+                    self.brush.SetColor(&rgba(gr, gg, gb, 0.22));
+                    for w in body.windows(2) {
+                        self.d2d_ctx
+                            .DrawLine(w[0], w[1], &self.brush, 3.0 * s, &self.round_stroke);
+                    }
+                    self.brush.SetColor(&rgba(lr, lg, lb, 0.96));
+                    for w in body.windows(2) {
+                        self.d2d_ctx
+                            .DrawLine(w[0], w[1], &self.brush, 1.35 * s, &self.round_stroke);
+                    }
+
+                    // Soft rosy pink blush ovals on cheeks.
+                    self.brush.SetColor(&rgba(1.0, 0.56, 0.72, 0.34));
+                    for dir in [-1.0f32, 1.0] {
+                        let blush = D2D1_ELLIPSE {
+                            point: pt(dir * 7.8, 1.6),
+                            radiusX: 2.6 * s,
+                            radiusY: 1.45 * s,
+                        };
+                        self.d2d_ctx.FillEllipse(&blush, &self.brush);
+                    }
+
+                    // Cute small pink hamster nose right below center.
+                    let ny = (cy + 2.4 * s).min(bot_y - 4.0 * s);
+                    self.brush.SetColor(&rgba(1.0, 0.62, 0.76, 0.96));
+                    let nose = D2D1_ELLIPSE {
+                        point: vec2(base_x, ny),
+                        radiusX: 1.75 * s,
+                        radiusY: 1.2 * s,
+                    };
+                    self.d2d_ctx.FillEllipse(&nose, &self.brush);
+
+                    // Tiny cute smile curve underneath the nose.
+                    let my_rel = ((ny + 2.0 * s).min(bot_y - 1.4 * s) - cy) / s;
+                    let smile = quad((-2.2, my_rel - 0.5), (0.0, my_rel + 1.5), (2.2, my_rel - 0.5), 8);
+                    self.brush.SetColor(&rgba(lr, lg, lb, 0.94));
+                    for w in smile.windows(2) {
+                        self.d2d_ctx
+                            .DrawLine(w[0], w[1], &self.brush, 1.05 * s, &self.round_stroke);
                     }
                 }
                 Some(CustomSkinShape::BunnyEars) => {
@@ -6006,7 +6679,7 @@ impl DCompRenderer {
         alpha: f32,
     ) {
         unsafe {
-            self.fill_round_rect(layout.lyrics_rect, 10.0, rgba(1.0, 1.0, 1.0, 0.05 * alpha));
+            self.draw_bento_card(layout.lyrics_rect, 11.0, (ar, ag, ab), alpha);
         }
         let line1_rect = D2D_RECT_F {
             left: layout.lyrics_rect.left + 8.0,
@@ -6156,6 +6829,12 @@ impl DCompRenderer {
     ) {
         unsafe {
             self.fill_round_rect(layout.prev_hit, 12.0, rgba(1.0, 1.0, 1.0, 0.08 * alpha));
+            self.stroke_round_rect(
+                layout.prev_hit,
+                12.0,
+                rgba(1.0, 1.0, 1.0, 0.14 * alpha),
+                1.0,
+            );
             let px = (layout.prev_hit.left + layout.prev_hit.right) * 0.5;
             let py = (layout.prev_hit.top + layout.prev_hit.bottom) * 0.5;
             self.brush.SetColor(&rgba(0.92, 0.95, 1.0, 0.9 * alpha));
@@ -6185,11 +6864,23 @@ impl DCompRenderer {
                 layout.play_pause_hit,
                 14.0,
                 state.media.is_playing,
-                rgba(ar, ag, ab, 0.24 * alpha),
-                rgba(0.96, 0.98, 1.0, 0.96 * alpha),
+                rgba(ar, ag, ab, if state.media.is_playing { 0.30 } else { 0.22 } * alpha),
+                rgba(0.98, 0.99, 1.0, 0.98 * alpha),
+            );
+            self.stroke_round_rect(
+                layout.play_pause_hit,
+                14.0,
+                rgba(ar, ag, ab, if state.media.is_playing { 0.58 } else { 0.28 } * alpha),
+                1.0,
             );
 
             self.fill_round_rect(layout.next_hit, 12.0, rgba(1.0, 1.0, 1.0, 0.08 * alpha));
+            self.stroke_round_rect(
+                layout.next_hit,
+                12.0,
+                rgba(1.0, 1.0, 1.0, 0.14 * alpha),
+                1.0,
+            );
             let nx = (layout.next_hit.left + layout.next_hit.right) * 0.5;
             let ny = (layout.next_hit.top + layout.next_hit.bottom) * 0.5;
             self.brush.SetColor(&rgba(0.92, 0.95, 1.0, 0.9 * alpha));
@@ -6307,6 +6998,146 @@ impl DCompRenderer {
         }
     }
 
+    unsafe fn draw_bento_card(
+        &self,
+        rect: DipRect,
+        radius: f32,
+        accent_rgb: (f32, f32, f32),
+        alpha: f32,
+    ) {
+        let (cr, cg, cb) = accent_rgb;
+        let rr = D2D1_ROUNDED_RECT {
+            rect: to_d2d_rect(rect),
+            radiusX: radius,
+            radiusY: radius,
+        };
+        unsafe {
+            // Deep obsidian glass base.
+            self.fill_round_rect(rect, radius, rgba(0.045, 0.052, 0.082, 0.72 * alpha));
+            // Smooth top specular sheen fading into a delicate bottom accent glow.
+            let stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: rgba(1.0, 1.0, 1.0, 0.075 * alpha),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.42,
+                    color: rgba(1.0, 1.0, 1.0, 0.0),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: rgba(cr, cg, cb, 0.11 * alpha),
+                },
+            ];
+            if let Ok(sc) = self.d2d_ctx.CreateGradientStopCollection(
+                &stops,
+                D2D1_COLOR_SPACE_SRGB,
+                D2D1_COLOR_SPACE_SRGB,
+                D2D1_BUFFER_PRECISION_8BPC_UNORM,
+                D2D1_EXTEND_MODE_CLAMP,
+                D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
+            ) {
+                let gp = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: vec2(rect.left, rect.top),
+                    endPoint: vec2(rect.left, rect.bottom),
+                };
+                if let Ok(gb) = self.d2d_ctx.CreateLinearGradientBrush(&gp, None, &sc) {
+                    self.d2d_ctx.FillRoundedRectangle(&rr, &gb);
+                }
+            }
+            // Crisp hairline anodized rim.
+            self.stroke_round_rect(rect, radius, rgba(1.0, 1.0, 1.0, 0.11 * alpha), 1.0);
+        }
+    }
+
+    unsafe fn draw_radial_gauge(
+        &self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        stroke_w: f32,
+        frac: f32,
+        cr: f32,
+        cg: f32,
+        cb: f32,
+        alpha: f32,
+    ) {
+        let clamped = frac.clamp(0.0, 1.0);
+        unsafe {
+            // Subtle background track circle.
+            self.brush.SetColor(&rgba(1.0, 1.0, 1.0, 0.11 * alpha));
+            self.d2d_ctx.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: vec2(cx, cy),
+                    radiusX: radius,
+                    radiusY: radius,
+                },
+                &self.brush,
+                stroke_w,
+                None,
+            );
+            if clamped <= 0.01 {
+                return;
+            }
+            // Smooth glowing arc starting from 12 o'clock.
+            let steps = ((clamped * 28.0).ceil() as usize).max(2);
+            let start = -std::f32::consts::FRAC_PI_2;
+            let sweep = clamped * std::f32::consts::TAU;
+            let mut pts = Vec::with_capacity(steps + 1);
+            for i in 0..=steps {
+                let ang = start + (i as f32 / steps as f32) * sweep;
+                pts.push(vec2(cx + ang.cos() * radius, cy + ang.sin() * radius));
+            }
+            // Soft neon halo pass.
+            self.brush.SetColor(&rgba(cr, cg, cb, 0.24 * alpha));
+            for w in pts.windows(2) {
+                self.d2d_ctx
+                    .DrawLine(w[0], w[1], &self.brush, stroke_w * 2.1, &self.round_stroke);
+            }
+            // Crisp bright progress core.
+            self.brush.SetColor(&rgba(cr, cg, cb, 0.96 * alpha));
+            for w in pts.windows(2) {
+                self.d2d_ctx
+                    .DrawLine(w[0], w[1], &self.brush, stroke_w, &self.round_stroke);
+            }
+        }
+    }
+
+    unsafe fn draw_capsule_meter(
+        &self,
+        rect: DipRect,
+        frac: f32,
+        cr: f32,
+        cg: f32,
+        cb: f32,
+        alpha: f32,
+    ) {
+        let width = (rect.right - rect.left).max(1.0);
+        let pitch = 4.6;
+        let bar_w = 2.4;
+        let count = ((width / pitch).floor() as usize).clamp(4, 28);
+        let filled = (frac.clamp(0.0, 1.0) * count as f32).round() as usize;
+        unsafe {
+            for i in 0..count {
+                let bx = rect.left + (i as f32) * pitch;
+                if bx + bar_w > rect.right {
+                    break;
+                }
+                let tick = DipRect {
+                    left: bx,
+                    top: rect.top,
+                    right: bx + bar_w,
+                    bottom: rect.bottom,
+                };
+                if i < filled {
+                    self.fill_round_rect(tick, 1.2, rgba(cr, cg, cb, 0.92 * alpha));
+                } else {
+                    self.fill_round_rect(tick, 1.2, rgba(1.0, 1.0, 1.0, 0.11 * alpha));
+                }
+            }
+        }
+    }
+
     unsafe fn draw_pill_button(
         &self,
         rect: DipRect,
@@ -6317,6 +7148,7 @@ impl DCompRenderer {
         let radius = ((rect.bottom - rect.top) * 0.5).min(10.0);
         unsafe {
             self.fill_round_rect(rect, radius, bg);
+            self.stroke_round_rect(rect, radius, rgba(1.0, 1.0, 1.0, 0.13 * fg.a), 0.9);
             let text_rect = D2D_RECT_F {
                 left: rect.left + 3.0,
                 top: rect.top + ((rect.bottom - rect.top - 13.0) * 0.5).max(1.0),

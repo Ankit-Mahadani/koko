@@ -20,6 +20,7 @@ pub enum IslandTab {
 }
 
 impl IslandTab {
+    #[allow(dead_code)]
     pub const ALL: [IslandTab; 7] = [
         IslandTab::Home,
         IslandTab::System,
@@ -216,6 +217,7 @@ pub enum HitZone {
     LockButton,
     ReorientButton,
     CollapseButton,
+    #[allow(dead_code)]
     Tab(IslandTab),
     SubTab(usize),
     MediaPrev,
@@ -287,6 +289,8 @@ pub enum HitZone {
     AppPinLast,
     AppLaunch(usize),
     AppToggleFav(usize),
+    AppSearch,
+    ShelfConvert,
     ShelfClearAll,
     ShelfOpen(usize),
     ShelfCopy(usize),
@@ -406,6 +410,7 @@ pub struct IslandLayout {
     pub lock_hit: DipRect,
     pub reorient_hit: DipRect,
     pub collapse_hit: DipRect,
+    #[allow(dead_code)]
     pub tabs: [DipRect; 7],
     pub top_icons: [DipRect; 16],
     pub sub_tabs: [DipRect; 3],
@@ -500,6 +505,8 @@ pub struct IslandLayout {
     pub app_tiles: [DipRect; 6],
     pub app_fav_btns: [DipRect; 6],
     // Shelf tab
+    pub app_search_btn: DipRect,
+    pub shelf_convert: DipRect,
     pub shelf_clear_all: DipRect,
     pub shelf_rows: [DipRect; 4],
     pub shelf_copies: [DipRect; 4],
@@ -624,7 +631,7 @@ impl IslandLayout {
         };
         let mut top_icons = [dummy_rect; 16];
         let icons_left = pill.left + 12.0;
-        let icons_right = collapse_hit.left - 6.0;
+        let icons_right = collapse_hit.left - 8.0;
         let icon_gap = 2.0;
         let icon_w = ((icons_right - icons_left) - icon_gap * 15.0) / 16.0;
         for (i, slot) in top_icons.iter_mut().enumerate() {
@@ -1191,6 +1198,12 @@ impl IslandLayout {
             right: sub_body.right,
             bottom: sub_body.top + 22.0,
         };
+        let app_search_btn = DipRect {
+            left: app_pin_last.left - 70.0,
+            top: sub_body.top,
+            right: app_pin_last.left - 6.0,
+            bottom: sub_body.top + 22.0,
+        };
         let mut app_tiles = [dummy_rect; 6];
         let mut app_fav_btns = [dummy_rect; 6];
         let tile_w = (sub_body.right - sub_body.left - 8.0) / 2.0;
@@ -1219,6 +1232,12 @@ impl IslandLayout {
             left: sub_body.right - 68.0,
             top: sub_body.top,
             right: sub_body.right,
+            bottom: sub_body.top + 22.0,
+        };
+        let shelf_convert = DipRect {
+            left: shelf_clear_all.left - 76.0,
+            top: sub_body.top,
+            right: shelf_clear_all.left - 6.0,
             bottom: sub_body.top + 22.0,
         };
         let mut shelf_rows = [dummy_rect; 4];
@@ -1299,10 +1318,10 @@ impl IslandLayout {
             };
         }
 
-        // Games tab (leaves left side `26..98` open for Koko)
+        // Games tab (leaves left side `26..98` open for Koko, clears games_sub_tabs at top)
         let games_arena = DipRect {
             left: home_text_rect.left,
-            top: sub_body.top + 22.0,
+            top: sub_body.top + 48.0,
             right: body.right,
             bottom: body.bottom - 34.0,
         };
@@ -1688,8 +1707,10 @@ impl IslandLayout {
             cal_quick_notes,
             app_toggle_recent,
             app_pin_last,
+            app_search_btn,
             app_tiles,
             app_fav_btns,
+            shelf_convert,
             shelf_clear_all,
             shelf_rows,
             shelf_copies,
@@ -1886,11 +1907,6 @@ impl IslandLayout {
                 return HitZone::TopIcon(idx);
             }
         }
-        for (idx, rect) in self.tabs.iter().enumerate() {
-            if rect.contains(x, y) {
-                return HitZone::Tab(IslandTab::ALL[idx]);
-            }
-        }
         if tab == IslandTab::Games {
             for (idx, rect) in self.games_sub_tabs.iter().enumerate() {
                 if rect.contains(x, y) {
@@ -1993,7 +2009,16 @@ impl IslandLayout {
                     }
                 }
                 SystemSubView::Settings => {
-                    if self.sub_body.contains(x, y) {
+                    let card_l = self.sub_body.left + 12.0;
+                    let card_r = self.sub_body.right - 12.0;
+                    let card_b = self.sub_body.bottom - 18.0;
+                    let btn = DipRect {
+                        left: (card_l + card_r) * 0.5 - 88.0,
+                        top: card_b - 44.0,
+                        right: (card_l + card_r) * 0.5 + 88.0,
+                        bottom: card_b - 14.0,
+                    };
+                    if btn.contains(x, y) {
                         return HitZone::OpenSettingsApp;
                     }
                     if settings_creator_open {
@@ -2199,6 +2224,9 @@ impl IslandLayout {
             }
             IslandTab::Dock => match dock_sub_view {
                 DockSubView::Apps => {
+                    if self.app_search_btn.contains(x, y) {
+                        return HitZone::AppSearch;
+                    }
                     if self.app_toggle_recent.contains(x, y) {
                         return HitZone::AppToggleRecent;
                     }
@@ -2215,6 +2243,9 @@ impl IslandLayout {
                     }
                 }
                 DockSubView::Shelf => {
+                    if self.shelf_convert.contains(x, y) {
+                        return HitZone::ShelfConvert;
+                    }
                     if self.shelf_clear_all.contains(x, y) {
                         return HitZone::ShelfClearAll;
                     }

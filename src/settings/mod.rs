@@ -106,6 +106,8 @@ pub struct DailyScreenEntry {
 pub enum PetSkin {
     Classic,
     Cat,
+    Doggu,
+    Hamster,
     Cyber,
     Ghost,
 }
@@ -115,6 +117,8 @@ impl PetSkin {
         match self {
             Self::Classic => "Classic",
             Self::Cat => "Cat",
+            Self::Doggu => "Doggu",
+            Self::Hamster => "Hamster",
             Self::Cyber => "Cyber",
             Self::Ghost => "Ghost",
         }
@@ -123,9 +127,22 @@ impl PetSkin {
     pub fn next(self) -> Self {
         match self {
             Self::Classic => Self::Cat,
-            Self::Cat => Self::Cyber,
+            Self::Cat => Self::Doggu,
+            Self::Doggu => Self::Hamster,
+            Self::Hamster => Self::Cyber,
             Self::Cyber => Self::Ghost,
             Self::Ghost => Self::Classic,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Classic => Self::Ghost,
+            Self::Cat => Self::Classic,
+            Self::Doggu => Self::Cat,
+            Self::Hamster => Self::Doggu,
+            Self::Cyber => Self::Hamster,
+            Self::Ghost => Self::Cyber,
         }
     }
 }
@@ -177,6 +194,8 @@ pub enum CustomSkinShape {
     BunnyEars = 1,
     CyberVisor = 2,
     HaloAura = 3,
+    DogguEars = 4,
+    Hamster = 5,
 }
 
 impl CustomSkinShape {
@@ -187,13 +206,17 @@ impl CustomSkinShape {
             Self::BunnyEars => "Bunny Ears",
             Self::CyberVisor => "Cyber Visor",
             Self::HaloAura => "Halo Aura",
+            Self::DogguEars => "Doggu Ears",
+            Self::Hamster => "Hamster",
         }
     }
 
     pub fn next(self) -> Self {
         match self {
             Self::CatEars => Self::BunnyEars,
-            Self::BunnyEars => Self::CyberVisor,
+            Self::BunnyEars => Self::DogguEars,
+            Self::DogguEars => Self::Hamster,
+            Self::Hamster => Self::CyberVisor,
             Self::CyberVisor => Self::HaloAura,
             Self::HaloAura => Self::CatEars,
         }
@@ -237,6 +260,73 @@ pub struct CustomThemePreset {
     pub accent_rgb: (u8, u8, u8),
 }
 
+/// Selectable ambient light glow mode inside the Dynamic Island.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AmbientStyle {
+    Off,
+    Reactive,
+    Rainbow,
+    NeonCyan,
+    Sunset,
+    Emerald,
+    Violet,
+    Ice,
+}
+
+impl AmbientStyle {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Reactive => "Reactive",
+            Self::Rainbow => "Rainbow",
+            Self::NeonCyan => "Neon Cyan",
+            Self::Sunset => "Sunset",
+            Self::Emerald => "Emerald",
+            Self::Violet => "Violet",
+            Self::Ice => "Ice",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Reactive => "reactive",
+            Self::Rainbow => "rainbow",
+            Self::NeonCyan => "cyan",
+            Self::Sunset => "sunset",
+            Self::Emerald => "emerald",
+            Self::Violet => "violet",
+            Self::Ice => "ice",
+        }
+    }
+
+    pub fn from_key(k: &str) -> Self {
+        match k {
+            "off" => Self::Off,
+            "rainbow" => Self::Rainbow,
+            "cyan" | "neoncyan" => Self::NeonCyan,
+            "sunset" => Self::Sunset,
+            "emerald" => Self::Emerald,
+            "violet" => Self::Violet,
+            "ice" => Self::Ice,
+            _ => Self::Reactive,
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Reactive,
+            Self::Reactive => Self::Rainbow,
+            Self::Rainbow => Self::NeonCyan,
+            Self::NeonCyan => Self::Sunset,
+            Self::Sunset => Self::Emerald,
+            Self::Emerald => Self::Violet,
+            Self::Violet => Self::Ice,
+            Self::Ice => Self::Off,
+        }
+    }
+}
+
 /// Selectable color theme preset for the Dynamic Island pill.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemePreset {
@@ -244,6 +334,9 @@ pub enum ThemePreset {
     Frosted,
     Neon,
     Rose,
+    Glassmorphism,
+    Violet,
+    Emerald,
 }
 
 impl ThemePreset {
@@ -253,6 +346,9 @@ impl ThemePreset {
             Self::Frosted => "Frosted",
             Self::Neon => "Neon",
             Self::Rose => "Rose",
+            Self::Glassmorphism => "Glass",
+            Self::Violet => "Violet",
+            Self::Emerald => "Emerald",
         }
     }
 
@@ -261,7 +357,10 @@ impl ThemePreset {
             Self::Obsidian => Self::Frosted,
             Self::Frosted => Self::Neon,
             Self::Neon => Self::Rose,
-            Self::Rose => Self::Obsidian,
+            Self::Rose => Self::Glassmorphism,
+            Self::Glassmorphism => Self::Violet,
+            Self::Violet => Self::Emerald,
+            Self::Emerald => Self::Obsidian,
         }
     }
 }
@@ -292,6 +391,9 @@ pub struct KokoStore {
     pub active_custom_theme: Option<usize>,
     pub interact_freq: InteractionFreq,
     pub ambient_light_enabled: bool,
+    pub ambient_style: AmbientStyle,
+    pub toggle_hotkey: String,
+    pub game_overlay_enabled: bool,
     pub koko_talk_enabled: bool,
     pub sound_fx_enabled: bool,
     pub voice_tts_enabled: bool,
@@ -351,6 +453,9 @@ impl Default for KokoStore {
             active_custom_theme: None,
             interact_freq: InteractionFreq::Balanced,
             ambient_light_enabled: true,
+            ambient_style: AmbientStyle::Reactive,
+            toggle_hotkey: "Alt+K".to_string(),
+            game_overlay_enabled: true,
             koko_talk_enabled: true,
             sound_fx_enabled: true,
             voice_tts_enabled: true,
@@ -433,6 +538,9 @@ impl KokoStore {
             active_custom_theme: None,
             interact_freq: InteractionFreq::Balanced,
             ambient_light_enabled: true,
+            ambient_style: AmbientStyle::Reactive,
+            toggle_hotkey: "Alt+K".to_string(),
+            game_overlay_enabled: true,
             koko_talk_enabled: true,
             sound_fx_enabled: true,
             voice_tts_enabled: true,
@@ -503,6 +611,8 @@ impl KokoStore {
                 Some("SKIN") if parts.len() >= 2 => {
                     store.pet_skin = match parts[1] {
                         "cat" => PetSkin::Cat,
+                        "doggu" => PetSkin::Doggu,
+                        "hamster" => PetSkin::Hamster,
                         "cyber" => PetSkin::Cyber,
                         "ghost" => PetSkin::Ghost,
                         _ => PetSkin::Classic,
@@ -513,6 +623,9 @@ impl KokoStore {
                         "frosted" => ThemePreset::Frosted,
                         "neon" => ThemePreset::Neon,
                         "rose" => ThemePreset::Rose,
+                        "glass" | "glassmorphism" => ThemePreset::Glassmorphism,
+                        "violet" => ThemePreset::Violet,
+                        "emerald" => ThemePreset::Emerald,
                         _ => ThemePreset::Obsidian,
                     };
                 }
@@ -531,6 +644,8 @@ impl KokoStore {
                     let name = unescape_field(parts[1]);
                     let shape = match parts[2] {
                         "bunny" => CustomSkinShape::BunnyEars,
+                        "doggu" => CustomSkinShape::DogguEars,
+                        "hamster" => CustomSkinShape::Hamster,
                         "visor" => CustomSkinShape::CyberVisor,
                         "halo" => CustomSkinShape::HaloAura,
                         _ => CustomSkinShape::CatEars,
@@ -629,6 +744,22 @@ impl KokoStore {
                 }
                 Some("AMBIENT") if parts.len() >= 2 => {
                     store.ambient_light_enabled = parts[1] == "1";
+                    if !store.ambient_light_enabled {
+                        store.ambient_style = AmbientStyle::Off;
+                    }
+                }
+                Some("AMB_STYLE") if parts.len() >= 2 => {
+                    store.ambient_style = AmbientStyle::from_key(parts[1]);
+                    store.ambient_light_enabled = store.ambient_style != AmbientStyle::Off;
+                }
+                Some("HOTKEY") if parts.len() >= 2 => {
+                    let hk = unescape_field(parts[1]);
+                    if !hk.trim().is_empty() {
+                        store.toggle_hotkey = hk;
+                    }
+                }
+                Some("GAME_OVERLAY") if parts.len() >= 2 => {
+                    store.game_overlay_enabled = parts[1] == "1";
                 }
                 Some("RECENT_OPT_IN") if parts.len() >= 2 => {
                     store.recent_capture_enabled = parts[1] == "1";
@@ -846,6 +977,8 @@ impl KokoStore {
             match self.pet_skin {
                 PetSkin::Classic => "classic",
                 PetSkin::Cat => "cat",
+                PetSkin::Doggu => "doggu",
+                PetSkin::Hamster => "hamster",
                 PetSkin::Cyber => "cyber",
                 PetSkin::Ghost => "ghost",
             }
@@ -857,9 +990,15 @@ impl KokoStore {
                 ThemePreset::Frosted => "frosted",
                 ThemePreset::Neon => "neon",
                 ThemePreset::Rose => "rose",
+                ThemePreset::Glassmorphism => "glass",
+                ThemePreset::Violet => "violet",
+                ThemePreset::Emerald => "emerald",
             }
         ));
         out.push_str(&format!("AMBIENT\t{}\n", b01(self.ambient_light_enabled)));
+        out.push_str(&format!("AMB_STYLE\t{}\n", self.ambient_style.key()));
+        out.push_str(&format!("HOTKEY\t{}\n", escape_field(&self.toggle_hotkey)));
+        out.push_str(&format!("GAME_OVERLAY\t{}\n", b01(self.game_overlay_enabled)));
         out.push_str(&format!("KOKO_TALK\t{}\n", b01(self.koko_talk_enabled)));
         out.push_str(&format!(
             "INTERACT_FREQ\t{}\n",
@@ -877,6 +1016,8 @@ impl KokoStore {
                 match sk.shape {
                     CustomSkinShape::CatEars => "cat",
                     CustomSkinShape::BunnyEars => "bunny",
+                    CustomSkinShape::DogguEars => "doggu",
+                    CustomSkinShape::Hamster => "hamster",
                     CustomSkinShape::CyberVisor => "visor",
                     CustomSkinShape::HaloAura => "halo",
                 },

@@ -31,9 +31,9 @@ use crate::providers::weather::WeatherState;
 use crate::providers::{MediaCommand, MediaSnapshot};
 use crate::render::Spring;
 use crate::settings::{
-    parse_ymd_days, ymd_to_days, AppShortcut, CalEvent, CollapsedStyle, CustomPetSkin,
-    CustomSkinShape, CustomThemePreset, DailyScreenEntry, InteractionFreq, KokoStore, RingLogger,
-    ScreenTimeEntry, TodoItem, STYLE_PALETTE, THEME_BG_PALETTE,
+    parse_ymd_days, ymd_to_days, AmbientStyle, AppShortcut, CalEvent, CollapsedStyle,
+    CustomPetSkin, CustomSkinShape, CustomThemePreset, DailyScreenEntry, InteractionFreq,
+    KokoStore, RingLogger, ScreenTimeEntry, TodoItem, STYLE_PALETTE, THEME_BG_PALETTE,
 };
 use crate::ui::{
     collapsed_metrics_width, AiSubView, DockSubView, FocusSubView, GamesSubView, HitZone,
@@ -99,6 +99,8 @@ pub enum UiAction {
     ReorientPosition,
     OpenSoundSettings,
     OpenSettingsWindow,
+    OpenAppSearch,
+    OpenShelfConverter,
     InstallUpdate,
     RecheckUpdate,
     OpenUrl(String),
@@ -147,11 +149,13 @@ pub struct SystemVitals {
     pub ac_online: bool,
 }
 
-/// Single clipboard text entry stored in memory.
+/// Single clipboard entry stored in memory and persisted for 7 days.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClipEntry {
     pub text: String,
     pub time_label: String,
+    pub kind: crate::providers::clipboard::ClipKind,
+    pub ts_secs: u64,
 }
 
 /// Single dropped file item stored in memory for the drag-and-drop shelf.
@@ -1010,6 +1014,8 @@ pub struct AppState {
     rizz_line_count: u32,
     game_play_rounds: u32,
     game_active_secs: u32,
+    pub in_game_mode: bool,
+    pub active_game_name: Option<String>,
     last_overgame_roast_at: Option<Instant>,
 }
 
@@ -1093,7 +1099,15 @@ impl AppState {
             notifications: NotificationSnapshot::default(),
             active_notif_toast: None,
             clipboard_capture_enabled,
-            clipboard_items: Vec::new(),
+            clipboard_items: crate::providers::clipboard::load_clip_history()
+                .into_iter()
+                .map(|p| ClipEntry {
+                    text: p.text,
+                    time_label: p.time_label,
+                    kind: p.kind,
+                    ts_secs: p.ts_secs,
+                })
+                .collect(),
             clip_page: 0,
             clip_copied_flash_until: None,
             running_ai_apps: HashSet::new(),
@@ -1171,6 +1185,8 @@ impl AppState {
             rizz_line_count: 0,
             game_play_rounds: 0,
             game_active_secs: 0,
+            in_game_mode: false,
+            active_game_name: None,
             last_overgame_roast_at: None,
         };
         state.sync_targets();
@@ -1222,6 +1238,7 @@ impl AppState {
     /// Queues a low-volume situational SFX with tier cooldown and voice/audio conflict guards.
     pub fn trigger_situational_sfx(&mut self, sfx: SituationalSfx) -> bool {
         if !self.store.sound_fx_enabled
+            || self.in_game_mode
             || self.is_onboarding()
             || self.media.is_playing
             || self.privacy.mic_active
@@ -1339,6 +1356,9 @@ impl AppState {
 
     /// Displays a short speech bubble line for `secs` seconds and queues matching voice/SFX audio.
     pub fn say(&mut self, text: impl Into<String>, secs: u64) {
+        if self.in_game_mode || !self.store.koko_talk_enabled {
+            return;
+        }
         let msg = text.into();
         if self.store.sound_fx_enabled {
             let lower = msg.to_ascii_lowercase();
@@ -1646,15 +1666,42 @@ impl AppState {
         self.is_visible && self.store.ambient_light_enabled
     }
 
+    /// Returns true when the compact top-right game telemetry overlay should be shown.
+    pub fn game_overlay_active(&self) -> bool {
+        self.in_game_mode && self.store.game_overlay_enabled
+    }
+
+    /// Approximate frame time latency in milliseconds from the latest FPS sample.
+    pub fn frame_latency_ms(&self) -> f32 {
+        let fps = self.metrics.fps.max(self.metrics.refresh_hz).max(1);
+        1000.0 / (fps as f32)
+    }
+
     /// Computes primary and secondary reactive ambient light colors plus intensity `0..1`.
     pub fn ambient_light(&self) -> Option<((f32, f32, f32), (f32, f32, f32), f32)> {
-        if !self.store.ambient_light_enabled {
+        if !self.store.ambient_light_enabled || self.store.ambient_style == AmbientStyle::Off {
             return None;
         }
-        let intensity = (0.12 + self.ambient_energy * 0.88).clamp(0.12, 1.0);
-        let c1 = hsl_to_rgb(self.ambient_hue, 0.86, 0.58);
-        let stereo_shift = 44.0 + (self.audio.right - self.audio.left).abs() * 70.0;
-        let c2 = hsl_to_rgb((self.ambient_hue + stereo_shift) % 360.0, 0.88, 0.60);
+        let intensity = (0.16 + self.ambient_energy * 0.84).clamp(0.16, 1.0);
+        let (c1, c2) = match self.store.ambient_style {
+            AmbientStyle::Off => return None,
+            AmbientStyle::Reactive => {
+                let stereo_shift = 44.0 + (self.audio.right - self.audio.left).abs() * 70.0;
+                (
+                    hsl_to_rgb(self.ambient_hue, 0.86, 0.58),
+                    hsl_to_rgb((self.ambient_hue + stereo_shift) % 360.0, 0.88, 0.60),
+                )
+            }
+            AmbientStyle::Rainbow => {
+                let h = (self.ambient_hue * 2.2) % 360.0;
+                (hsl_to_rgb(h, 0.94, 0.58), hsl_to_rgb((h + 120.0) % 360.0, 0.94, 0.60))
+            }
+            AmbientStyle::NeonCyan => ((0.14, 0.88, 1.0), (0.34, 0.52, 1.0)),
+            AmbientStyle::Sunset => ((1.0, 0.44, 0.24), (0.98, 0.26, 0.56)),
+            AmbientStyle::Emerald => ((0.10, 0.92, 0.56), (0.20, 0.78, 0.92)),
+            AmbientStyle::Violet => ((0.64, 0.30, 1.0), (0.96, 0.32, 0.76)),
+            AmbientStyle::Ice => ((0.76, 0.92, 1.0), (0.48, 0.72, 0.98)),
+        };
         Some((c1, c2, intensity))
     }
 
@@ -2409,7 +2456,7 @@ impl AppState {
         if self.mode == IslandMode::Expanded {
             match (self.active_tab, self.sys_sub_view, self.focus_sub_view, self.ai_sub_view, self.dock_sub_view) {
                 (IslandTab::System, SystemSubView::Notif, _, _, _) => {
-                    let max_off = self.notifications.items.len().saturating_sub(3);
+                    let max_off = self.notifications.items.len().saturating_sub(4);
                     self.scroll_notif = if delta_steps < 0 {
                         (self.scroll_notif + 1).min(max_off)
                     } else {
@@ -2533,7 +2580,11 @@ impl AppState {
     /// Toggles audio-reactive ambient light on or off.
     pub fn toggle_ambient_light(&mut self) {
         self.store.ambient_light_enabled = !self.store.ambient_light_enabled;
-        if !self.store.ambient_light_enabled {
+        if self.store.ambient_light_enabled {
+            if self.store.ambient_style == AmbientStyle::Off {
+                self.store.ambient_style = AmbientStyle::Reactive;
+            }
+        } else {
             self.ambient_energy = 0.0;
         }
         self.store.save();
@@ -2599,10 +2650,31 @@ impl AppState {
         }
         self.clipboard_items.retain(|c| c.text != text);
         let time_label = format!("{:02}:{:02}", self.now_local.hour, self.now_local.minute);
-        self.clipboard_items.insert(0, ClipEntry { text, time_label });
-        if self.clipboard_items.len() > 12 {
-            self.clipboard_items.truncate(12);
+        let kind = crate::providers::clipboard::classify_clip(&text);
+        let ts_secs = crate::providers::clipboard::now_unix_secs();
+        self.clipboard_items.insert(
+            0,
+            ClipEntry {
+                text,
+                time_label,
+                kind,
+                ts_secs,
+            },
+        );
+        if self.clipboard_items.len() > 200 {
+            self.clipboard_items.truncate(200);
         }
+        let persisted: Vec<crate::providers::clipboard::PersistedClip> = self
+            .clipboard_items
+            .iter()
+            .map(|c| crate::providers::clipboard::PersistedClip {
+                text: c.text.clone(),
+                time_label: c.time_label.clone(),
+                kind: c.kind,
+                ts_secs: c.ts_secs,
+            })
+            .collect();
+        crate::providers::clipboard::save_clip_history(&persisted);
         self.clip_page = 0;
     }
 
@@ -2689,6 +2761,7 @@ impl AppState {
             self.opencode_today = opencode_today;
         }
 
+        let mut fg_game: Option<&'static str> = None;
         if idle_ms < SLEEP_IDLE_MS && elapsed_s > 0 {
             let mut fg_is_ai = false;
             if let Some(path) = foreground_exe {
@@ -2705,10 +2778,8 @@ impl AppState {
                     fg_is_ai = is_ai;
                     self.add_screen_time(&today, &label, elapsed_s, is_ai);
                     if let Some(game_name) = classify_game_app(stem) {
+                        fg_game = Some(game_name);
                         self.game_active_secs = self.game_active_secs.saturating_add(elapsed_s);
-                        if self.game_active_secs >= 1800 {
-                            self.maybe_roast_overgaming(Some(game_name));
-                        }
                     }
                 }
             }
@@ -2723,6 +2794,29 @@ impl AppState {
                     self.maybe_roast_overgaming(None);
                 }
             }
+        } else if let Some(path) = foreground_exe {
+            let stem = std::path::Path::new(path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            fg_game = classify_game_app(stem);
+        }
+
+        // Auto-mute & minimize Koko when a game is active; restore when game closes.
+        if let Some(game_name) = fg_game {
+            if !self.in_game_mode {
+                self.in_game_mode = true;
+                self.active_game_name = Some(game_name.to_string());
+                self.speech_bubble = None;
+                self.pending_audio_cue = None;
+                self.sfx_stop_at = None;
+                self.mode = IslandMode::Collapsed;
+                self.sync_targets();
+            }
+        } else if self.in_game_mode {
+            self.in_game_mode = false;
+            self.active_game_name = None;
+            self.sync_targets();
         }
         self.running_ai_apps = running_ai;
 
@@ -3567,7 +3661,7 @@ impl AppState {
                 let idx = self.scroll_notif.saturating_add(row);
                 if idx < self.notifications.items.len() {
                     let removed = self.notifications.items.remove(idx);
-                    let max_off = self.notifications.items.len().saturating_sub(3);
+                    let max_off = self.notifications.items.len().saturating_sub(4);
                     self.scroll_notif = self.scroll_notif.min(max_off);
                     return UiAction::DismissNotification(removed.id);
                 }
@@ -3795,6 +3889,12 @@ impl AppState {
                     self.store.save();
                 }
                 UiAction::None
+            }
+            HitZone::AppSearch => {
+                return UiAction::OpenAppSearch;
+            }
+            HitZone::ShelfConvert => {
+                return UiAction::OpenShelfConverter;
             }
             HitZone::ShelfClearAll => {
                 self.shelf_files.clear();
@@ -4174,7 +4274,7 @@ impl AppState {
                 self.store.active_custom_theme = None;
                 self.store.theme_preset = crate::settings::ThemePreset::Obsidian;
             }
-        } else if self.store.theme_preset == crate::settings::ThemePreset::Rose
+        } else if self.store.theme_preset == crate::settings::ThemePreset::Emerald
             && !self.store.custom_themes.is_empty()
         {
             self.store.active_custom_theme = Some(0);

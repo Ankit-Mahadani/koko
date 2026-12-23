@@ -4,6 +4,7 @@ pub mod agent;
 pub mod audio;
 pub mod auth;
 pub mod clipboard;
+pub mod converter;
 pub mod dev;
 pub mod hud;
 pub mod icons;

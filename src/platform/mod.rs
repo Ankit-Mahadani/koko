@@ -31,8 +31,9 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetLastInputInfo, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent,
-    LASTINPUTINFO, TME_LEAVE, TRACKMOUSEEVENT,
+    GetAsyncKeyState, GetLastInputInfo, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus,
+    TrackMouseEvent, UnregisterHotKey, HOT_KEY_MODIFIERS, LASTINPUTINFO, MOD_ALT, MOD_CONTROL,
+    MOD_SHIFT, MOD_WIN, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, ShellExecuteW, Shell_NotifyIconW, HDROP,
@@ -50,7 +51,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNORMAL,
     SW_SHOWNOACTIVATE,
     TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND,
-    WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_RBUTTONUP, WM_SETCURSOR,
     WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP,
@@ -108,6 +109,7 @@ const WM_HUD_UPDATED: u32 = WM_APP + 108;
 const WM_AGENT_UPDATED: u32 = WM_APP + 109;
 const WM_STT_UPDATED: u32 = WM_APP + 110;
 const WM_SETTINGS_CHANGED: u32 = WM_APP + 111;
+const HOTKEY_TOGGLE_ID: i32 = 1;
 const WM_AUTH_UPDATED: u32 = WM_APP + 112;
 
 const CMD_OPEN_SETTINGS: usize = 1015;
@@ -193,6 +195,8 @@ struct WindowController {
     drag_start_pt: POINT,
     win_start_pt: POINT,
     last_rgn: Option<[i32; 5]>,
+    in_game_overlay_pos: bool,
+    applied_hotkey: String,
     tray_icon: Option<TrayIcon>,
 }
 
@@ -282,8 +286,13 @@ impl WindowController {
             drag_start_pt: POINT::default(),
             win_start_pt: POINT::default(),
             last_rgn: None,
+            in_game_overlay_pos: false,
+            applied_hotkey: String::new(),
             tray_icon,
         };
+
+        apply_toggle_hotkey(hwnd, &controller.state.store.toggle_hotkey);
+        controller.applied_hotkey = controller.state.store.toggle_hotkey.clone();
 
         controller.sync_region_and_render();
         controller.renderer.trim_memory();
@@ -356,16 +365,42 @@ impl WindowController {
     }
 
     fn sync_region_and_render(&mut self) {
+        let want_game_hud = self.state.game_overlay_active();
+        if want_game_hud && !self.in_game_overlay_pos {
+            self.in_game_overlay_pos = true;
+            position_window_top_right(self.hwnd, self.dpi);
+        } else if !want_game_hud && self.in_game_overlay_pos {
+            self.in_game_overlay_pos = false;
+            if let Some((sx, sy)) = self.state.store.window_pos {
+                position_window_at(self.hwnd, self.dpi, sx, sy);
+            } else {
+                position_window_top_center(self.hwnd, self.dpi);
+            }
+        }
         let layout = self.state.layout();
         if self.state.is_visible {
             let scale = self.dpi / 96.0;
-            let rgn = [
-                (layout.pill.left * scale).floor() as i32,
-                (layout.pill.top * scale).floor() as i32,
-                (layout.pill.right * scale).ceil() as i32 + 1,
-                (layout.pill.bottom * scale).ceil() as i32 + 1,
-                (layout.radius * 2.0 * scale).round() as i32,
-            ];
+            let rgn = if want_game_hud {
+                let hud_w = 340.0;
+                let hud_h = 26.0;
+                let cx = (layout.pill.left + layout.pill.right) * 0.5;
+                let left = (cx - hud_w * 0.5).max(0.0);
+                [
+                    (left * scale).floor() as i32,
+                    (layout.pill.top * scale).floor() as i32,
+                    ((left + hud_w) * scale).ceil() as i32 + 1,
+                    ((layout.pill.top + hud_h) * scale).ceil() as i32 + 1,
+                    (5.0 * 2.0 * scale).round() as i32,
+                ]
+            } else {
+                [
+                    (layout.pill.left * scale).floor() as i32,
+                    (layout.pill.top * scale).floor() as i32,
+                    (layout.pill.right * scale).ceil() as i32 + 1,
+                    (layout.pill.bottom * scale).ceil() as i32 + 1,
+                    (layout.radius * 2.0 * scale).round() as i32,
+                ]
+            };
             let rgn_changed = match self.last_rgn {
                 None => true,
                 Some(prev) if !self.anim_running => prev != rgn,
@@ -480,6 +515,29 @@ impl WindowController {
                     WM_SETTINGS_CHANGED,
                     WM_AUTH_UPDATED,
                     self.state.store.clone(),
+                );
+            }
+            UiAction::OpenAppSearch => {
+                crate::settings_window::open_app_search(
+                    self.hwnd,
+                    WM_SETTINGS_CHANGED,
+                    WM_AUTH_UPDATED,
+                    self.state.store.clone(),
+                );
+            }
+            UiAction::OpenShelfConverter => {
+                let files: Vec<std::path::PathBuf> = self
+                    .state
+                    .shelf_files
+                    .iter()
+                    .map(|it| std::path::PathBuf::from(&it.path))
+                    .collect();
+                crate::settings_window::open_converter_with_files(
+                    self.hwnd,
+                    WM_SETTINGS_CHANGED,
+                    WM_AUTH_UPDATED,
+                    self.state.store.clone(),
+                    files,
                 );
             }
             UiAction::AgentDownload => {
@@ -888,6 +946,83 @@ fn position_window_top_center(hwnd: HWND, dpi: f32) {
             phys_h as i32,
             SWP_NOACTIVATE | SWP_NOREDRAW,
         );
+    }
+}
+
+fn position_window_top_right(hwnd: HWND, dpi: f32) {
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY) };
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let (mon_left, mon_top, mon_width) = if unsafe { GetMonitorInfoW(monitor, &mut mi) }.as_bool() {
+        (
+            mi.rcMonitor.left,
+            mi.rcMonitor.top,
+            mi.rcMonitor.right - mi.rcMonitor.left,
+        )
+    } else {
+        (0, 0, 1920)
+    };
+    let (phys_w, phys_h) = canvas_physical_size(dpi);
+    let hud_w = (340.0 * dpi / 96.0).round() as i32;
+    let margin = (14.0 * dpi / 96.0).round() as i32;
+    let x = mon_left + mon_width - (phys_w as i32 + hud_w) / 2 - margin;
+    let y = mon_top + margin;
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            phys_w as i32,
+            phys_h as i32,
+            SWP_NOACTIVATE | SWP_NOREDRAW,
+        );
+    }
+}
+
+fn parse_hotkey(spec: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
+    let mut mods = HOT_KEY_MODIFIERS(0);
+    let mut vk: Option<u32> = None;
+    for raw in spec.split('+') {
+        let tok = raw.trim().to_ascii_uppercase();
+        if tok.is_empty() {
+            continue;
+        }
+        match tok.as_str() {
+            "ALT" => mods |= MOD_ALT,
+            "CTRL" | "CONTROL" => mods |= MOD_CONTROL,
+            "SHIFT" => mods |= MOD_SHIFT,
+            "WIN" | "SUPER" | "META" => mods |= MOD_WIN,
+            "SPACE" => vk = Some(0x20),
+            "TAB" => vk = Some(0x09),
+            "ENTER" => vk = Some(0x0D),
+            s if s.len() == 1 => {
+                let b = s.as_bytes()[0];
+                if b.is_ascii_alphanumeric() {
+                    vk = Some(b as u32);
+                }
+            }
+            s if s.starts_with('F') => {
+                if let Ok(n) = s[1..].parse::<u32>() {
+                    if (1..=12).contains(&n) {
+                        vk = Some(0x6F + n);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Some((mods, vk?))
+}
+
+fn apply_toggle_hotkey(hwnd: HWND, spec: &str) {
+    unsafe {
+        let _ = UnregisterHotKey(Some(hwnd), HOTKEY_TOGGLE_ID);
+        if let Some((mods, vk)) = parse_hotkey(spec) {
+            let _ = RegisterHotKey(Some(hwnd), HOTKEY_TOGGLE_ID, mods, vk);
+        }
     }
 }
 
@@ -1618,11 +1753,35 @@ unsafe extern "system" fn island_wnd_proc(
             ctrl.sync_region_and_render();
             LRESULT(0)
         }
+        WM_HOTKEY => {
+            if wparam.0 as i32 == HOTKEY_TOGGLE_ID {
+                let Ok(mut ctrl) = cell.try_borrow_mut() else {
+                    return LRESULT(0);
+                };
+                if !ctrl.state.is_visible {
+                    ctrl.state.is_visible = true;
+                    ctrl.state.set_mode(IslandMode::Expanded);
+                } else if ctrl.state.mode == IslandMode::Expanded {
+                    ctrl.state.clear_input_focus();
+                    ctrl.state.set_mode(IslandMode::Collapsed);
+                    set_keyboard_focus_mode(hwnd, false);
+                } else {
+                    ctrl.state.set_mode(IslandMode::Expanded);
+                }
+                ctrl.sync_animation_timer();
+                ctrl.sync_region_and_render();
+            }
+            LRESULT(0)
+        }
         WM_SETTINGS_CHANGED => {
             let Ok(mut ctrl) = cell.try_borrow_mut() else {
                 return LRESULT(0);
             };
             ctrl.state.reload_store_from_disk();
+            if ctrl.applied_hotkey != ctrl.state.store.toggle_hotkey {
+                apply_toggle_hotkey(hwnd, &ctrl.state.store.toggle_hotkey);
+                ctrl.applied_hotkey = ctrl.state.store.toggle_hotkey.clone();
+            }
             ctrl.sync_region_and_render();
             LRESULT(0)
         }
