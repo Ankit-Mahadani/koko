@@ -5078,7 +5078,7 @@ mod tests {
         assert_eq!(state.mode, IslandMode::Collapsed);
         assert!(!state.media.is_playing);
 
-        // Background live AI apps keep accumulating runtime across heartbeats (not stuck at 2s).
+        // Foreground AI app accumulates runtime across heartbeats without crediting idle background AI apps.
         let mut live_ai = HashSet::new();
         live_ai.insert("Codex".to_string());
         live_ai.insert("Antigravity".to_string());
@@ -5110,16 +5110,22 @@ mod tests {
             None,
             None,
         );
-        let codex_secs = state
-            .ai_usage_rows()
-            .into_iter()
+        let ai_rows = state.ai_usage_rows();
+        let antigravity_secs = ai_rows
+            .iter()
+            .find(|r| r.name == "Antigravity")
+            .map(|r| r.secs)
+            .unwrap_or(0);
+        let codex_secs = ai_rows
+            .iter()
             .find(|r| r.name == "Codex")
             .map(|r| r.secs)
             .unwrap_or(0);
-        assert!(codex_secs >= 7);
+        assert!(antigravity_secs >= 7);
+        assert_eq!(codex_secs, 0);
 
         // Concurrent AI apps don't double-count wall-clock today secs, and active 1m never shows 0% on 4h budget.
-        assert_eq!(state.today_ai_wall_secs(), codex_secs);
+        assert_eq!(state.today_ai_wall_secs(), antigravity_secs);
         state.store.ai_budget_minutes = 240;
         let oc_stats = OpenCodeTodayStats {
             active_secs: 65,
