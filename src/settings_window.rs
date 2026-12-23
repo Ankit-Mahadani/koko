@@ -1869,33 +1869,6 @@ pub fn refresh_settings_window(store: KokoStore) {
 }
 
 /// Opens (or brings to front) the unified Koko Settings & App Search window.
-/// Opens the Settings window directly focused on the instant PC app search box.
-pub fn open_app_search(
-    island_hwnd: HWND,
-    notify_msg: u32,
-    auth_notify_msg: u32,
-    store: KokoStore,
-) {
-    open_settings_window(island_hwnd, notify_msg, auth_notify_msg, store);
-    SETTINGS_HWND.with(|c| {
-        if let Some(hwnd) = *c.borrow() {
-            unsafe {
-                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Rc<RefCell<SettingsState>>;
-                if !ptr.is_null() {
-                    if let Ok(mut st) = (*ptr).try_borrow_mut() {
-                        st.search_focused = true;
-                        st.capturing_hotkey = false;
-                        st.search.clear();
-                    }
-                    let _ = InvalidateRect(Some(hwnd), None, true);
-                }
-                let _ = ShowWindow(hwnd, SW_SHOW);
-                let _ = SetForegroundWindow(hwnd);
-            }
-        }
-    });
-}
-
 /// Opens the Settings window directly on the File Converter tab, pre-loaded with `files`.
 pub fn open_converter_with_files(
     island_hwnd: HWND,

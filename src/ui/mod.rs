@@ -409,6 +409,7 @@ pub struct IslandLayout {
     pub ambient_hit: DipRect,
     pub lock_hit: DipRect,
     pub reorient_hit: DipRect,
+    pub header_search_hit: DipRect,
     pub collapse_hit: DipRect,
     #[allow(dead_code)]
     pub tabs: [DipRect; 7],
@@ -604,6 +605,12 @@ impl IslandLayout {
             right: pill.right - 12.0,
             bottom: pill.top + 30.0,
         };
+        let header_search_hit = DipRect {
+            left: collapse_hit.left - 24.0,
+            top: pill.top + 10.0,
+            right: collapse_hit.left - 4.0,
+            bottom: pill.top + 30.0,
+        };
         let reorient_hit = DipRect {
             left: pill.left + 68.0,
             top: pill.bottom - 32.0,
@@ -631,7 +638,7 @@ impl IslandLayout {
         };
         let mut top_icons = [dummy_rect; 16];
         let icons_left = pill.left + 12.0;
-        let icons_right = collapse_hit.left - 8.0;
+        let icons_right = header_search_hit.left - 6.0;
         let icon_gap = 2.0;
         let icon_w = ((icons_right - icons_left) - icon_gap * 15.0) / 16.0;
         for (i, slot) in top_icons.iter_mut().enumerate() {
@@ -1628,6 +1635,7 @@ impl IslandLayout {
             ambient_hit,
             lock_hit,
             reorient_hit,
+            header_search_hit,
             collapse_hit,
             tabs,
             top_icons,
@@ -1888,6 +1896,9 @@ impl IslandLayout {
             return HitZone::Island;
         }
 
+        if self.header_search_hit.contains(x, y) {
+            return HitZone::AppSearch;
+        }
         if self.collapse_hit.contains(x, y) {
             return HitZone::CollapseButton;
         }

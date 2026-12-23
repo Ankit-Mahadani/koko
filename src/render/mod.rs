@@ -1472,6 +1472,38 @@ impl DCompRenderer {
             }
 
             // Collapse chevron ("^").
+            // Fast App Search magnifying-glass button in the top horizontal row.
+            let sx = (layout.header_search_hit.left + layout.header_search_hit.right) * 0.5;
+            let sy = (layout.header_search_hit.top + layout.header_search_hit.bottom) * 0.5;
+            let sbtn = D2D1_ELLIPSE {
+                point: vec2(sx, sy),
+                radiusX: 10.0,
+                radiusY: 10.0,
+            };
+            self.brush.SetColor(&rgba(0.38, 0.78, 1.0, 0.16 * alpha));
+            self.d2d_ctx.FillEllipse(&sbtn, &self.brush);
+            self.brush.SetColor(&rgba(0.38, 0.78, 1.0, 0.42 * alpha));
+            self.d2d_ctx.DrawEllipse(&sbtn, &self.brush, 0.9, None);
+            // Magnifying glass lens + handle
+            self.brush.SetColor(&rgba(0.92, 0.97, 1.0, 0.95 * alpha));
+            self.d2d_ctx.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: vec2(sx - 1.2, sy - 1.2),
+                    radiusX: 3.3,
+                    radiusY: 3.3,
+                },
+                &self.brush,
+                1.35,
+                None,
+            );
+            let _ = self.d2d_ctx.DrawLine(
+                vec2(sx + 1.3, sy + 1.3),
+                vec2(sx + 4.1, sy + 4.1),
+                &self.brush,
+                1.45,
+                &self.round_stroke,
+            );
+
             let cx = (layout.collapse_hit.left + layout.collapse_hit.right) * 0.5;
             let cy = (layout.collapse_hit.top + layout.collapse_hit.bottom) * 0.5;
             let btn = D2D1_ELLIPSE {

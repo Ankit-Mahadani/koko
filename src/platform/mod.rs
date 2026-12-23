@@ -518,12 +518,7 @@ impl WindowController {
                 );
             }
             UiAction::OpenAppSearch => {
-                crate::settings_window::open_app_search(
-                    self.hwnd,
-                    WM_SETTINGS_CHANGED,
-                    WM_AUTH_UPDATED,
-                    self.state.store.clone(),
-                );
+                crate::search_popup::open_search_popup(self.hwnd);
             }
             UiAction::OpenShelfConverter => {
                 let files: Vec<std::path::PathBuf> = self

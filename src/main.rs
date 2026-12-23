@@ -9,6 +9,7 @@ mod pet;
 mod platform;
 mod providers;
 mod render;
+mod search_popup;
 mod settings;
 mod settings_window;
 mod ui;
