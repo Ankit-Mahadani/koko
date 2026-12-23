@@ -2,41 +2,50 @@
 //! Opens only a sleek floating search bar — never opens the Settings window.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::OnceLock;
 
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F, D2D_SIZE_U};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
+};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
-    D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_ELLIPSE,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
-    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
 };
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, InvalidateRect, SetWindowRgn};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetSystemMetrics,
-    GetWindowLongPtrW, LoadCursorW, RegisterClassW, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, CREATESTRUCTW, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, SM_CXSCREEN,
-    SWP_NOMOVE, SWP_NOZORDER, SW_SHOW, WM_ACTIVATE, WM_CHAR, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_NCCREATE, WM_PAINT, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetWindowLongPtrW, GetWindowRect, LoadCursorW, RegisterClassW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, CREATESTRUCTW, GWLP_USERDATA, HWND_TOPMOST,
+    IDC_ARROW, SM_CXSCREEN, SWP_NOMOVE, SWP_NOZORDER, SW_SHOW, WM_ACTIVATE, WM_CHAR, WM_DESTROY,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_NCCREATE, WM_PAINT, WNDCLASSW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_numerics::Vector2;
 
+use crate::settings::ThemePreset;
+
 const POPUP_CLASS: PCWSTR = w!("KokoQuickSearchPopup");
-const POPUP_W: i32 = 520;
-const BAR_H: f32 = 54.0;
-const ROW_H: f32 = 40.0;
-const MAX_RESULTS: usize = 6;
+const POPUP_W: i32 = 340;
+const BAR_H: f32 = 38.0;
+const ROW_H: f32 = 32.0;
+const MAX_RESULTS: usize = 5;
 
 #[derive(Debug, Clone)]
 struct AppEntry {
@@ -104,20 +113,23 @@ fn col(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
 
 struct PopupState {
     query: String,
+    theme: ThemePreset,
+    icon_cache: HashMap<String, Option<ID2D1Bitmap>>,
     d2d: ID2D1Factory,
     rt: Option<ID2D1HwndRenderTarget>,
     brush: Option<ID2D1SolidColorBrush>,
     fmt_query: IDWriteTextFormat,
     fmt_row: IDWriteTextFormat,
     fmt_sub: IDWriteTextFormat,
+    fmt_center: IDWriteTextFormat,
 }
 
 impl PopupState {
-    fn new() -> windows::core::Result<Self> {
+    fn new(theme: ThemePreset) -> windows::core::Result<Self> {
         let d2d: ID2D1Factory =
             unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
         let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
-        let make_fmt = |size: f32, weight| -> windows::core::Result<IDWriteTextFormat> {
+        let make_fmt = |size: f32, weight, align| -> windows::core::Result<IDWriteTextFormat> {
             unsafe {
                 let f = dwrite.CreateTextFormat(
                     w!("Segoe UI Variable Text"),
@@ -128,20 +140,67 @@ impl PopupState {
                     size,
                     w!("en-US"),
                 )?;
-                f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+                f.SetTextAlignment(align)?;
                 f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
                 Ok(f)
             }
         };
         Ok(Self {
             query: String::new(),
+            theme,
+            icon_cache: HashMap::new(),
             d2d,
             rt: None,
             brush: None,
-            fmt_query: make_fmt(17.0, DWRITE_FONT_WEIGHT_NORMAL)?,
-            fmt_row: make_fmt(13.5, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
-            fmt_sub: make_fmt(11.0, DWRITE_FONT_WEIGHT_NORMAL)?,
+            fmt_query: make_fmt(13.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING)?,
+            fmt_row: make_fmt(12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING)?,
+            fmt_sub: make_fmt(9.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER)?,
+            fmt_center: make_fmt(11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER)?,
         })
+    }
+
+    fn get_app_icon(&mut self, rt: &ID2D1HwndRenderTarget, name: &str) -> Option<ID2D1Bitmap> {
+        let key = name.to_ascii_lowercase();
+        if let Some(cached) = self.icon_cache.get(&key) {
+            return cached.clone();
+        }
+        let img = crate::providers::icons::resolve_app_icon(name, 24);
+        let bmp = img.and_then(|ic| {
+            let props = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+            };
+            unsafe {
+                rt.CreateBitmap(
+                    D2D_SIZE_U {
+                        width: ic.width,
+                        height: ic.height,
+                    },
+                    Some(ic.bgra.as_ptr().cast()),
+                    ic.width * 4,
+                    &props,
+                )
+                .ok()
+            }
+        });
+        self.icon_cache.insert(key, bmp.clone());
+        bmp
+    }
+
+    fn theme_colors(&self) -> (D2D1_COLOR_F, (f32, f32, f32)) {
+        match self.theme {
+            ThemePreset::Obsidian => (col(0.032, 0.036, 0.052, 1.0), (0.58, 0.78, 1.0)),
+            ThemePreset::Frosted => (col(0.085, 0.105, 0.155, 1.0), (0.84, 0.92, 1.0)),
+            ThemePreset::Neon => (col(0.024, 0.032, 0.092, 1.0), (0.28, 0.88, 1.0)),
+            ThemePreset::Rose => (col(0.105, 0.036, 0.072, 1.0), (1.0, 0.42, 0.68)),
+            ThemePreset::Glassmorphism => (col(0.075, 0.082, 0.155, 1.0), (0.76, 0.84, 1.0)),
+            ThemePreset::Violet => (col(0.052, 0.030, 0.108, 1.0), (0.72, 0.46, 1.0)),
+            ThemePreset::Emerald => (col(0.022, 0.068, 0.054, 1.0), (0.18, 0.94, 0.62)),
+        }
     }
 
     fn matches(&self) -> Vec<&'static AppEntry> {
@@ -149,11 +208,17 @@ impl PopupState {
         if q.is_empty() {
             return Vec::new();
         }
-        cached_apps()
-            .iter()
-            .filter(|a| a.lower.contains(&q))
-            .take(MAX_RESULTS)
-            .collect()
+        // Rank prefix matches first, then substring matches.
+        let mut prefix = Vec::new();
+        let mut sub = Vec::new();
+        for a in cached_apps() {
+            if a.lower.starts_with(&q) {
+                prefix.push(a);
+            } else if a.lower.contains(&q) {
+                sub.push(a);
+            }
+        }
+        prefix.into_iter().chain(sub).take(MAX_RESULTS).collect()
     }
 
     fn target_height(&self) -> f32 {
@@ -254,74 +319,150 @@ impl PopupState {
             );
         };
 
+        let (bg, (ar, ag, ab)) = self.theme_colors();
         unsafe {
             rt.BeginDraw();
-            rt.Clear(Some(&col(0.055, 0.060, 0.088, 1.0)));
+            rt.Clear(Some(&bg));
 
-            // Outer hairline border
-            brush.SetColor(&col(0.42, 0.78, 1.0, 0.34));
+            // Outer theme-matched luminous border
+            brush.SetColor(&col(ar, ag, ab, 0.52));
             rt.DrawRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F { left: 0.75, top: 0.75, right: w - 0.75, bottom: h - 0.75 },
-                    radiusX: 14.0,
-                    radiusY: 14.0,
+                    radiusX: 12.0,
+                    radiusY: 12.0,
                 },
                 &brush,
                 1.2,
                 None,
             );
 
-            // Magnifying glass icon on left
-            let ix = 26.0;
+            // Magnifying glass icon on left (theme-accented)
+            let ix = 22.0;
             let iy = BAR_H * 0.5;
-            brush.SetColor(&col(0.48, 0.84, 1.0, 0.95));
+            brush.SetColor(&col(ar, ag, ab, 0.96));
             rt.DrawEllipse(
-                &D2D1_ELLIPSE { point: Vector2 { x: ix - 1.5, y: iy - 1.5 }, radiusX: 6.2, radiusY: 6.2 },
+                &D2D1_ELLIPSE { point: Vector2 { x: ix - 1.2, y: iy - 1.2 }, radiusX: 5.2, radiusY: 5.2 },
                 &brush,
-                1.8,
+                1.6,
                 None,
             );
             rt.DrawLine(
-                Vector2 { x: ix + 3.0, y: iy + 3.0 },
-                Vector2 { x: ix + 8.0, y: iy + 8.0 },
+                Vector2 { x: ix + 2.5, y: iy + 2.5 },
+                Vector2 { x: ix + 6.8, y: iy + 6.8 },
                 &brush,
-                1.9,
+                1.7,
                 None,
             );
 
             // Query text or placeholder
             let (shown, c) = if self.query.is_empty() {
-                ("Search any app...  (Enter to open, Esc to close)", col(0.62, 0.67, 0.76, 0.85))
+                ("Search apps...", col(0.72, 0.76, 0.84, 0.72))
             } else {
-                (self.query.as_str(), col(0.97, 0.98, 1.0, 1.0))
+                (self.query.as_str(), col(0.98, 0.99, 1.0, 1.0))
             };
-            draw_txt(shown, &self.fmt_query, 48.0, 0.0, w - 16.0, BAR_H, c);
+            draw_txt(shown, &self.fmt_query, 40.0, 0.0, w - 54.0, BAR_H, c);
+
+            // Subtle centered ESC keycap badge on right of search bar
+            let esc_l = w - 42.0;
+            let esc_r = w - 10.0;
+            let esc_t = (BAR_H - 18.0) * 0.5;
+            let esc_b = esc_t + 18.0;
+            brush.SetColor(&col(1.0, 1.0, 1.0, 0.08));
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F { left: esc_l, top: esc_t, right: esc_r, bottom: esc_b },
+                    radiusX: 5.0,
+                    radiusY: 5.0,
+                },
+                &brush,
+            );
+            brush.SetColor(&col(1.0, 1.0, 1.0, 0.16));
+            rt.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F { left: esc_l, top: esc_t, right: esc_r, bottom: esc_b },
+                    radiusX: 5.0,
+                    radiusY: 5.0,
+                },
+                &brush,
+                1.0,
+                None,
+            );
+            draw_txt("ESC", &self.fmt_sub, esc_l, esc_t, esc_r, esc_b, col(0.86, 0.89, 0.94, 0.82));
 
             if !matches.is_empty() {
                 brush.SetColor(&col(1.0, 1.0, 1.0, 0.10));
                 rt.DrawLine(
-                    Vector2 { x: 14.0, y: BAR_H },
-                    Vector2 { x: w - 14.0, y: BAR_H },
+                    Vector2 { x: 12.0, y: BAR_H },
+                    Vector2 { x: w - 12.0, y: BAR_H },
                     &brush,
                     1.0,
                     None,
                 );
                 for (i, app) in matches.iter().enumerate() {
-                    let y0 = BAR_H + 8.0 + (i as f32) * ROW_H;
+                    let y0 = BAR_H + 6.0 + (i as f32) * ROW_H;
+                    let row_b = y0 + ROW_H - 2.0;
                     if i == 0 {
-                        brush.SetColor(&col(0.38, 0.78, 1.0, 0.18));
+                        brush.SetColor(&col(ar, ag, ab, 0.18));
                         rt.FillRoundedRectangle(
                             &D2D1_ROUNDED_RECT {
-                                rect: D2D_RECT_F { left: 8.0, top: y0, right: w - 8.0, bottom: y0 + ROW_H - 2.0 },
+                                rect: D2D_RECT_F { left: 8.0, top: y0, right: w - 8.0, bottom: row_b },
                                 radiusX: 8.0,
                                 radiusY: 8.0,
                             },
                             &brush,
                         );
+                        brush.SetColor(&col(ar, ag, ab, 0.42));
+                        rt.DrawRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F { left: 8.0, top: y0, right: w - 8.0, bottom: row_b },
+                                radiusX: 8.0,
+                                radiusY: 8.0,
+                            },
+                            &brush,
+                            1.0,
+                            None,
+                        );
                     }
-                    draw_txt(&app.name, &self.fmt_row, 20.0, y0, w - 70.0, y0 + ROW_H - 2.0, col(0.96, 0.98, 1.0, 0.98));
+                    // Original app logo icon (fallback to centered initial if unavailable)
+                    let ic_l = 14.0;
+                    let ic_sz = 20.0;
+                    let ic_t = y0 + (ROW_H - 2.0 - ic_sz) * 0.5;
+                    let ic_r = ic_l + ic_sz;
+                    let ic_b = ic_t + ic_sz;
+                    if let Some(bmp) = self.get_app_icon(&rt, &app.name) {
+                        let dst = D2D_RECT_F { left: ic_l, top: ic_t, right: ic_r, bottom: ic_b };
+                        rt.DrawBitmap(&bmp, Some(&dst), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                    } else {
+                        brush.SetColor(&col(ar, ag, ab, if i == 0 { 0.30 } else { 0.16 }));
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F { left: ic_l, top: ic_t, right: ic_r, bottom: ic_b },
+                                radiusX: 5.0,
+                                radiusY: 5.0,
+                            },
+                            &brush,
+                        );
+                        let initial = app.name.chars().next().unwrap_or('A').to_ascii_uppercase().to_string();
+                        draw_txt(&initial, &self.fmt_center, ic_l, ic_t, ic_r, ic_b, col(1.0, 1.0, 1.0, 0.96));
+                    }
+
+                    draw_txt(&app.name, &self.fmt_row, 42.0, y0, w - 62.0, row_b, col(0.97, 0.98, 1.0, 0.98));
                     if i == 0 {
-                        draw_txt("Enter", &self.fmt_sub, w - 60.0, y0, w - 16.0, y0 + ROW_H - 2.0, col(0.68, 0.86, 1.0, 0.85));
+                        let el = w - 54.0;
+                        let er = w - 14.0;
+                        let et = y0 + 6.0;
+                        let eb = row_b - 6.0;
+                        brush.SetColor(&col(ar, ag, ab, 0.24));
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F { left: el, top: et, right: er, bottom: eb },
+                                radiusX: 5.0,
+                                radiusY: 5.0,
+                            },
+                            &brush,
+                        );
+                        draw_txt("Enter", &self.fmt_sub, el, et, er, eb, col(1.0, 1.0, 1.0, 0.95));
                     }
                 }
             }
@@ -335,13 +476,20 @@ thread_local! {
     static SEARCH_HWND: RefCell<Option<HWND>> = const { RefCell::new(None) };
 }
 
-/// Opens the standalone Spotlight-style quick search bar popup.
-pub fn open_search_popup(_owner: HWND) {
+/// Opens the standalone Spotlight-style quick search bar popup centered on the island.
+pub fn open_search_popup(owner: HWND, theme: ThemePreset) {
     // Warm up the cache once so subsequent opens are instant.
     let _ = cached_apps();
 
     if let Some(existing) = SEARCH_HWND.with(|c| *c.borrow()) {
         unsafe {
+            let ptr = GetWindowLongPtrW(existing, GWLP_USERDATA) as *mut Rc<RefCell<PopupState>>;
+            if !ptr.is_null() {
+                if let Ok(mut st) = (*ptr).try_borrow_mut() {
+                    st.theme = theme;
+                }
+            }
+            let _ = InvalidateRect(Some(existing), None, false);
             let _ = ShowWindow(existing, SW_SHOW);
             let _ = SetForegroundWindow(existing);
         }
@@ -362,13 +510,18 @@ pub fn open_search_popup(_owner: HWND) {
         RegisterClassW(&wc);
     }
 
-    let Ok(state) = PopupState::new() else {
+    let Ok(state) = PopupState::new(theme) else {
         return;
     };
     let raw = Box::into_raw(Box::new(Rc::new(RefCell::new(state))));
-    let sx = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-    let x = ((sx - POPUP_W) / 2).max(0);
-    let y = 110;
+    let mut owner_rc = RECT::default();
+    let (x, y) = if unsafe { GetWindowRect(owner, &mut owner_rc) }.is_ok() {
+        let cx = (owner_rc.left + owner_rc.right) / 2;
+        ((cx - POPUP_W / 2).max(0), (owner_rc.top + 48).max(8))
+    } else {
+        let sx = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+        (((sx - POPUP_W) / 2).max(0), 60)
+    };
 
     let Ok(hwnd) = (unsafe {
         CreateWindowExW(

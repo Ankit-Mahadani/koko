@@ -130,6 +130,10 @@ enum Action {
     ToggleLock,
     CycleAmbientStyle,
     ToggleGameOverlay,
+    ToggleAmbientLight,
+    ToggleWeatherEnabled,
+    ToggleRecentApps,
+    CycleAiBudget,
     StartHotkeyCapture,
     ToggleStartup,
     ToggleStatsInPill,
@@ -580,6 +584,30 @@ impl SettingsState {
             }
             Action::ToggleGameOverlay => {
                 self.store.game_overlay_enabled = !self.store.game_overlay_enabled;
+            }
+            Action::ToggleAmbientLight => {
+                self.store.ambient_light_enabled = !self.store.ambient_light_enabled;
+                if self.store.ambient_light_enabled
+                    && self.store.ambient_style == AmbientStyle::Off
+                {
+                    self.store.ambient_style = AmbientStyle::Reactive;
+                }
+            }
+            Action::ToggleWeatherEnabled => {
+                self.store.weather_enabled = !self.store.weather_enabled;
+            }
+            Action::ToggleRecentApps => {
+                self.store.recent_capture_enabled = !self.store.recent_capture_enabled;
+            }
+            Action::CycleAiBudget => {
+                self.store.ai_budget_minutes = match self.store.ai_budget_minutes {
+                    30 => 60,
+                    60 => 90,
+                    90 => 120,
+                    120 => 180,
+                    180 => 240,
+                    _ => 30,
+                };
             }
             Action::StartHotkeyCapture => {
                 self.capturing_hotkey = !self.capturing_hotkey;
@@ -1614,6 +1642,7 @@ impl SettingsState {
                             cur_y += row_h + 8.0;
                         }
                         draw_win_btn(&mut self.hits, &mut cur_y, "\u{E7F4}", col(0.45, 0.72, 1.0, 1.0), "Collapsed Style", "Pill appearance when minimized at top of screen", style_lbl, Action::CycleStyle);
+                        draw_win_toggle(&mut self.hits, &mut cur_y, "\u{E706}", col(0.98, 0.80, 0.30, 1.0), "Ambient Light", "Enable edge glow & audio-reactive lighting", self.store.ambient_light_enabled, Action::ToggleAmbientLight);
                         draw_win_btn(&mut self.hits, &mut cur_y, "\u{E706}", col(0.98, 0.80, 0.30, 1.0), "Ambient Light Style", "Off, Reactive, Rainbow, Neon Cyan, Sunset, Emerald, Violet, Ice", self.store.ambient_style.label(), Action::CycleAmbientStyle);
                         draw_win_btn(&mut self.hits, &mut cur_y, "\u{E72C}", col(0.72, 0.78, 0.90, 1.0), "Reset Position", "Snap Koko back to top-center of primary display", "Reorient", Action::ResetWindowPos);
                     }
@@ -1628,6 +1657,7 @@ impl SettingsState {
                         draw_win_toggle(&mut self.hits, &mut cur_y, "\u{E72E}", col(0.32, 0.88, 0.62, 1.0), "Lock Position", "Prevent dragging the Dynamic Island on desktop", self.store.is_locked, Action::ToggleLock);
                         draw_win_toggle(&mut self.hits, &mut cur_y, "\u{E7E8}", col(0.42, 0.82, 0.98, 1.0), "Run at Startup", "Start Koko automatically when Windows starts", self.store.run_at_startup, Action::ToggleStartup);
                         draw_win_toggle(&mut self.hits, &mut cur_y, "\u{E9D9}", col(0.42, 0.82, 0.98, 1.0), "Stats in Pill", "Show compact CPU/RAM/FPS telemetry in collapsed pill", self.store.stats_in_pill, Action::ToggleStatsInPill);
+                        draw_win_toggle(&mut self.hits, &mut cur_y, "\u{E753}", col(0.98, 0.74, 0.34, 1.0), "Live Weather", "Fetch live temperature & conditions from wttr.in", self.store.weather_enabled, Action::ToggleWeatherEnabled);
                         draw_win_toggle(&mut self.hits, &mut cur_y, "\u{E753}", col(0.98, 0.74, 0.34, 1.0), "Weather in Pill", "Show live temperature badge in collapsed pill", self.store.weather_in_pill, Action::ToggleWeatherInPill);
                         draw_win_toggle(&mut self.hits, &mut cur_y, "\u{EA8F}", col(0.96, 0.52, 0.52, 1.0), "Notification Popups", "Display incoming Windows toast popups briefly", self.store.notif_popup_enabled, Action::ToggleNotifPopup);
                         draw_win_toggle(&mut self.hits, &mut cur_y, "\u{E7BA}", col(0.99, 0.62, 0.28, 1.0), "System Alerts", "React to high CPU, RAM, and low battery alerts", self.store.alerts_enabled, Action::ToggleAlerts);
@@ -1645,7 +1675,9 @@ impl SettingsState {
                             "Not installed yet — download inside Chat tab"
                         };
                         draw_win_btn(&mut self.hits, &mut cur_y, "\u{E916}", col(0.45, 0.72, 1.0, 1.0), "Focus Timer", "Default Pomodoro duration for Focus mode", &format!("{} min", self.store.focus_minutes), Action::CycleFocusMins);
-                        draw_win_toggle(&mut self.hits, &mut cur_y, "\u{E77F}", col(0.84, 0.64, 1.0, 1.0), "Clipboard History", "Keep recent copied snippets in memory under Dock", self.store.clipboard_capture_enabled, Action::ToggleClipboard);
+                        draw_win_toggle(&mut self.hits, &mut cur_y, "\u{E77F}", col(0.84, 0.64, 1.0, 1.0), "Clipboard History", "Keep last 7 days of copied snippets & links", self.store.clipboard_capture_enabled, Action::ToggleClipboard);
+                        draw_win_toggle(&mut self.hits, &mut cur_y, "\u{E71D}", col(0.34, 0.88, 0.62, 1.0), "Recent Apps Tracking", "Show recently used apps inside the Dock tab", self.store.recent_capture_enabled, Action::ToggleRecentApps);
+                        draw_win_btn(&mut self.hits, &mut cur_y, "\u{E823}", col(0.98, 0.76, 0.34, 1.0), "Daily AI Budget", "Daily time limit shown on the AI Usage tracker", &format!("{} min", self.store.ai_budget_minutes), Action::CycleAiBudget);
                         draw_win_btn(&mut self.hits, &mut cur_y, "\u{E8B7}", col(0.76, 0.62, 1.0, 1.0), "Offline AI Models", model_status, "Open Folder", Action::OpenModelsDir);
                     }
                     SettingsPage::Converter => {

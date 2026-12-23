@@ -109,14 +109,157 @@ fn handle_callback_stream(stream: &mut TcpStream, expected_state: &str) -> Optio
 
     match parse_callback_query(query, expected_state) {
         Some(acct) => {
+            let meme_b64 = include_str!("../../assets/login_done.b64");
             let html = format!(
-                "<!doctype html><html><head><meta charset='utf-8'><title>Koko Signed In</title></head>\
-                 <body style='background:#15161e;color:#f5f7ff;font-family:Segoe UI,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0'>\
-                 <div style='background:#1e202c;border:1px solid #353952;border-radius:16px;padding:32px 40px;text-align:center'>\
-                 <h2 style='margin:0 0 8px'>You're signed in to Koko!</h2>\
-                 <p style='margin:0;color:#9aa3b8'>Welcome, {} — you can close this tab and return to Koko.</p>\
-                 </div></body></html>",
-                acct.name
+                r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Done Dana Done — Koko</title>
+<style>
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  body {{
+    min-height: 100vh;
+    background: #060609;
+    color: #fff;
+    font-family: 'Segoe UI Variable Display', 'Segoe UI', system-ui, sans-serif;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    position: relative;
+  }}
+  .orb-red {{
+    position: fixed;
+    width: 640px;
+    height: 640px;
+    left: 12%;
+    top: 50%;
+    transform: translate(-35%, -50%);
+    background: radial-gradient(circle, rgba(255,44,36,0.92) 0%, rgba(215,18,28,0.58) 42%, rgba(0,0,0,0) 74%);
+    filter: blur(72px);
+    pointer-events: none;
+  }}
+  .orb-glow {{
+    position: fixed;
+    width: 340px;
+    height: 340px;
+    left: 34%;
+    bottom: 8%;
+    background: radial-gradient(circle, rgba(255,150,130,0.45) 0%, rgba(0,0,0,0) 70%);
+    filter: blur(60px);
+    pointer-events: none;
+  }}
+  .card {{
+    position: relative;
+    width: min(680px, 92vw);
+    padding: 28px 34px 36px;
+    border-radius: 26px;
+    background: linear-gradient(135deg, rgba(255,255,255,0.12) 0%, rgba(255,255,255,0.04) 100%);
+    border: 1px solid rgba(255,255,255,0.24);
+    box-shadow: 0 32px 90px rgba(0,0,0,0.55), inset 0 1px 0 rgba(255,255,255,0.28);
+    backdrop-filter: blur(32px);
+    -webkit-backdrop-filter: blur(32px);
+  }}
+  .topbar {{
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    margin-bottom: 28px;
+  }}
+  .mark {{
+    font-size: 28px;
+    font-weight: 700;
+    line-height: 1;
+    color: #fff;
+  }}
+  .pill {{
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 9px 18px;
+    border-radius: 999px;
+    border: 1px solid rgba(255,255,255,0.24);
+    background: rgba(255,255,255,0.04);
+    font-size: 11px;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: rgba(255,255,255,0.82);
+  }}
+  .content {{
+    display: flex;
+    align-items: center;
+    gap: 28px;
+    flex-wrap: wrap;
+  }}
+  .meme-wrap {{
+    flex: 0 0 185px;
+    background: #fff;
+    border-radius: 20px;
+    padding: 12px;
+    box-shadow: 0 16px 38px rgba(0,0,0,0.32);
+    transform: rotate(-2deg);
+  }}
+  .meme-wrap img {{
+    display: block;
+    width: 100%;
+    height: auto;
+    border-radius: 12px;
+  }}
+  .text {{
+    flex: 1;
+    min-width: 240px;
+  }}
+  h1 {{
+    font-size: clamp(32px, 5vw, 48px);
+    font-weight: 700;
+    letter-spacing: -0.025em;
+    line-height: 1.05;
+    margin-bottom: 10px;
+  }}
+  .sub {{
+    font-size: 17px;
+    font-weight: 500;
+    color: rgba(255,255,255,0.92);
+    margin-bottom: 14px;
+  }}
+  .meta {{
+    font-size: 13px;
+    color: rgba(255,255,255,0.68);
+    line-height: 1.5;
+  }}
+</style>
+</head>
+<body>
+  <div class="orb-red"></div>
+  <div class="orb-glow"></div>
+  <main class="card">
+    <div class="topbar">
+      <div class="mark">&#10035;</div>
+      <div class="pill">
+        <span>KOKO DESKTOP</span>
+        <span>AUTH VERIFIED</span>
+        <span>READY</span>
+      </div>
+    </div>
+    <div class="content">
+      <div class="meme-wrap">
+        <img src="data:image/png;base64,{meme_b64}" alt="Done Dana Done">
+      </div>
+      <div class="text">
+        <h1>Done Dana Done!</h1>
+        <p class="sub">You are logged in successfully!!</p>
+        <p class="meta">Welcome, {name} &mdash; you can close this tab and return to Koko.</p>
+      </div>
+    </div>
+  </main>
+</body>
+</html>"#,
+                meme_b64 = meme_b64,
+                name = acct.name
             );
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",

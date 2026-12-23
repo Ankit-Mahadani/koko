@@ -89,7 +89,7 @@ const ANIM_TIMER_ID: usize = 1;
 const IDLE_TIMER_ID: usize = 2;
 const OUTSIDE_CLICK_TIMER_ID: usize = 3;
 const THIN_PROXIMITY_TIMER_ID: usize = 4;
-const ANIM_INTERVAL_MS: u32 = 16;
+const ANIM_INTERVAL_MS: u32 = 8;
 const IDLE_INTERVAL_MS: u32 = 2200;
 const OUTSIDE_CLICK_INTERVAL_MS: u32 = 35;
 const THIN_PROXIMITY_INTERVAL_MS: u32 = 55;
@@ -518,7 +518,7 @@ impl WindowController {
                 );
             }
             UiAction::OpenAppSearch => {
-                crate::search_popup::open_search_popup(self.hwnd);
+                crate::search_popup::open_search_popup(self.hwnd, self.state.store.theme_preset);
             }
             UiAction::OpenShelfConverter => {
                 let files: Vec<std::path::PathBuf> = self
