@@ -1,6 +1,6 @@
 [package]
 name = "koko"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 default-run = "koko-app"
 description = "Lightweight Windows 11 Dynamic Island with an animated pet"

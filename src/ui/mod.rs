@@ -414,7 +414,9 @@ pub struct IslandLayout {
     #[allow(dead_code)]
     pub tabs: [DipRect; 7],
     pub top_icons: [DipRect; 16],
+    #[allow(dead_code)]
     pub sub_tabs: [DipRect; 3],
+    #[allow(dead_code)]
     pub sys_sub_tabs: [DipRect; 4],
     pub games_sub_tabs: [DipRect; 8],
     pub body: DipRect,
@@ -1920,18 +1922,6 @@ impl IslandLayout {
         }
         if tab == IslandTab::Games {
             for (idx, rect) in self.games_sub_tabs.iter().enumerate() {
-                if rect.contains(x, y) {
-                    return HitZone::SubTab(idx);
-                }
-            }
-        } else if tab == IslandTab::System {
-            for (idx, rect) in self.sys_sub_tabs.iter().enumerate() {
-                if rect.contains(x, y) {
-                    return HitZone::SubTab(idx);
-                }
-            }
-        } else if matches!(tab, IslandTab::Focus | IslandTab::Dock) {
-            for (idx, rect) in self.sub_tabs.iter().enumerate() {
                 if rect.contains(x, y) {
                     return HitZone::SubTab(idx);
                 }

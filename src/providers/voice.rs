@@ -322,16 +322,40 @@ fn run_voice_worker(
                 let eng = engine.get_or_insert_with(LazyVoiceEngine::init);
                 let mut played_neural = false;
 
-                if let Some((ref player, ref done_signal)) = eng.player_bundle {
-                    if let Some(mp3) = fetch_cute_voice_mp3(&text, &mut eng.mp3_cache) {
+                // Optional local Kokoro 82M worker (opt-in via KOKO_USE_KOKORO_82M=1).
+                // Disabled by default because PyTorch + Kokoro 82M uses ~1.2 GB RAM.
+                if std::env::var("KOKO_USE_KOKORO_82M").as_deref() == Ok("1") {
+                    if let Some(wav_bytes) = try_synthesize_kokoro_82m(&text) {
                         if !sfx_is_active(&sfx_busy_until)
                             && !is_system_audio_active(SYSTEM_AUDIO_SPEECH_THRESHOLD)
                         {
-                            played_neural = play_mp3_blocking(player, done_signal, &mp3);
+                            unsafe {
+                                let _ = PlaySoundW(
+                                    PCWSTR(wav_bytes.as_ptr() as *const u16),
+                                    None,
+                                    SND_MEMORY | SND_SYNC | SND_NODEFAULT,
+                                );
+                            }
+                            played_neural = true;
                         } else {
-                            // External voice started during fetch; abort silently.
                             is_speaking.store(false, Ordering::Release);
                             continue;
+                        }
+                    }
+                }
+
+                if !played_neural {
+                    if let Some((ref player, ref done_signal)) = eng.player_bundle {
+                        if let Some(mp3) = fetch_cute_voice_mp3(&text, &mut eng.mp3_cache) {
+                            if !sfx_is_active(&sfx_busy_until)
+                                && !is_system_audio_active(SYSTEM_AUDIO_SPEECH_THRESHOLD)
+                            {
+                                played_neural = play_mp3_blocking(player, done_signal, &mp3);
+                            } else {
+                                // External voice started during fetch; abort silently.
+                                is_speaking.store(false, Ordering::Release);
+                                continue;
+                            }
                         }
                     }
                 }
@@ -360,6 +384,146 @@ fn run_voice_worker(
                 is_speaking.store(false, Ordering::Release);
             }
         }
+    }
+}
+
+/// Persistent background Kokoro 82M worker — loads PyTorch/Kokoro once to eliminate cold-start delay.
+fn try_synthesize_kokoro_82m(text: &str) -> Option<Vec<u8>> {
+    use std::io::{Read, Write};
+    use std::os::windows::process::CommandExt;
+    use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+    use std::sync::OnceLock;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let trimmed = text.replace(['\r', '\n'], " ").trim().to_string();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    struct KokoroWorker {
+        _child: Child,
+        stdin: ChildStdin,
+        stdout: ChildStdout,
+    }
+
+    fn spawn_worker() -> Option<KokoroWorker> {
+        let script = r#"
+import os, sys, io, wave, struct, warnings
+warnings.filterwarnings("ignore")
+# Keep binary WAV framing isolated from any library print/log output on stdout.
+raw_out = sys.stdout.buffer
+sys.stdout = sys.stderr
+voice = os.environ.get("KOKO_VOICE", "af_bella")
+
+def write_wav_bytes(samples, sr=24000):
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        pcm = bytearray()
+        for s in samples:
+            v = int(max(-1.0, min(1.0, float(s))) * 32767.0)
+            pcm.extend(struct.pack("<h", v))
+        wf.writeframes(pcm)
+    return buf.getvalue()
+
+mode = None
+engine = None
+
+try:
+    from kokoro_onnx import Kokoro
+    appdata = os.environ.get("APPDATA", "")
+    for d in [os.path.join(appdata, "Koko", "models"), os.path.expanduser("~/.cache/kokoro")]:
+        mp = os.path.join(d, "kokoro-v1.0.onnx")
+        vp = os.path.join(d, "voices-v1.0.bin")
+        if os.path.isfile(mp) and os.path.isfile(vp):
+            engine = Kokoro(mp, vp)
+            mode = "onnx"
+            break
+except Exception:
+    pass
+
+if mode is None:
+    try:
+        from kokoro import KPipeline
+        engine = KPipeline(lang_code="a")
+        mode = "torch"
+    except Exception:
+        sys.exit(1)
+
+for line in sys.stdin:
+    txt = line.strip()
+    if not txt:
+        raw_out.write(struct.pack("<I", 0))
+        raw_out.flush()
+        continue
+    try:
+        if mode == "onnx":
+            samples, sr = engine.create(txt, voice=voice, speed=1.08, lang="en-us")
+            data = write_wav_bytes(samples, sr)
+        else:
+            chunks = []
+            for _, _, audio in engine(txt, voice=voice, speed=1.08):
+                chunks.extend(audio)
+            data = write_wav_bytes(chunks, 24000) if chunks else b""
+        raw_out.write(struct.pack("<I", len(data)))
+        if data:
+            raw_out.write(data)
+        raw_out.flush()
+    except Exception:
+        raw_out.write(struct.pack("<I", 0))
+        raw_out.flush()
+"#;
+
+        let mut child = Command::new("python")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["-u", "-c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let stdin = child.stdin.take()?;
+        let stdout = child.stdout.take()?;
+        Some(KokoroWorker {
+            _child: child,
+            stdin,
+            stdout,
+        })
+    }
+
+    static WORKER: OnceLock<Mutex<Option<KokoroWorker>>> = OnceLock::new();
+    let lock = WORKER.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().ok()?;
+    if guard.is_none() {
+        *guard = spawn_worker();
+    }
+    let worker = guard.as_mut()?;
+
+    if writeln!(worker.stdin, "{trimmed}").is_err() || worker.stdin.flush().is_err() {
+        *guard = None;
+        return None;
+    }
+
+    let mut len_buf = [0u8; 4];
+    if worker.stdout.read_exact(&mut len_buf).is_err() {
+        *guard = None;
+        return None;
+    }
+    let wav_len = u32::from_le_bytes(len_buf) as usize;
+    if wav_len <= 44 || wav_len > 8 * 1024 * 1024 {
+        return None;
+    }
+    let mut wav = vec![0u8; wav_len];
+    if worker.stdout.read_exact(&mut wav).is_err() {
+        *guard = None;
+        return None;
+    }
+    if &wav[0..4] == b"RIFF" {
+        Some(wav)
+    } else {
+        None
     }
 }
 

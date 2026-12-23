@@ -2,14 +2,15 @@
 
 <img src="docs/assets/koko-logo.png" alt="Koko Logo" width="112" />
 
-# Koko
+# Koko `v0.2.0`
 
-**A featherweight (~1.23 MB) Windows 11 Dynamic Island with a reactive animated pet, custom skins & themes, synced lyrics, sound-reactive ambient light, live telemetry, AI usage & multi-range screen time, dev companion, drag-and-drop file shelf, and mandatory GitHub auto-updates.**
+**A featherweight Windows 11 Dynamic Island with an expressive animated pet (`Classic`, `Cat`, `Doggu`, `Hamster`, `Cyber`, `Ghost`), 7 jewel-dark themes, File Converter & PDF Merger, Spotlight-style Quick Search, synced lyrics, Bento telemetry, Alt+R Game Mode HUD, 7-day categorized clipboard, and ultra-low RAM (< 30–50 MB).**
 
 Built in pure Rust with Direct2D & DirectComposition — single standalone `.exe`, zero Electron, zero WebView2, zero runtime bloat.
 
 [![Release Koko](https://github.com/Ankit-Mahadani/koko/actions/workflows/release.yml/badge.svg)](https://github.com/Ankit-Mahadani/koko/actions/workflows/release.yml)
 [![Latest Release](https://img.shields.io/github/v/release/Ankit-Mahadani/koko?label=download&color=22c55e)](https://github.com/Ankit-Mahadani/koko/releases/latest)
+![Version](https://img.shields.io/badge/version-v0.2.0-ff4d6d)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-0078D4)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
@@ -18,6 +19,19 @@ Built in pure Rust with Direct2D & DirectComposition — single standalone `.exe
 ![Koko Collapsed Island](docs/assets/island-collapsed.png)
 
 </div>
+
+---
+
+## What's New in `v0.2.0`
+
+- **New Pet Skins (`Doggu` & `Hamster`):** Added glowing neon **Doggu** (floppy ears, Bezier curves, glowing nose & `ω` smile) and the chubby pear-shaped meme **Hamster** skin — with left/right arrow pickers in Settings.
+- **File Converter & PDF Merger:** Upload or drop any file (images, videos, audio, PDFs) via Settings or the island's **Shelf → `Convert`** button. Smart target format suggestions (`PNG → JPG/JPEG/WEBP/BMP/ICO/PDF`, `MP4 → MOV/MPG/MKV/AVI/WEBM/GIF/MP3`, multi-image → **Merge to PDF**, multi-PDF → **Merge PDFs**), saving anywhere with native Win32 dialogs.
+- **Spotlight-Style Quick Search Popup:** Click the magnifying-glass button in the island's top horizontal bar to open a compact, theme-matched floating search bar with **real app logo icons**, smart prefix ranking, and instant launch (`Enter` / click / `Esc`).
+- **Bento UI & Jewel Themes Overhaul:** Upgraded **Stats** with glowing circular radial gauges & segmented vertical capsule meters, **Weather** with a twilight-to-golden-horizon sun arc card, **Shelf** with color-coded Bento extension badges (`AVIF`, `PNG`, `MP4`, `PDF`, etc.), and deepened all **7 themes** (`Obsidian`, `Frosted`, `Neon`, `Rose`, `Glassmorphism`, `Violet`, `Emerald`) with smooth multi-stop gradients.
+- **`Alt+R` Style Game Mode HUD:** Minimal top-right strip (`FPS | GPU | CPU | LAT`) with zero Koko mascot distraction during gameplay.
+- **7-Day Categorized Clipboard History:** Auto-tags copies as **`TXT`**, **`URL`**, or **`IMG`** and persists up to 200 items for 7 days.
+- **Dedicated Settings Window Polish:** Monochrome dark wavy wallpaper, no duplicate Home rows, complete island customization (`Ambient Light`, `Live Weather`, `Recent Apps`, `Daily AI Budget`), and a redesigned red glassmorphism **Done Dana Done!** sign-in page.
+- **120 Hz Fast Smooth Animations & Low-RAM (< 30–50 MB):** Tuned critically-damped springs at `8 ms` (`120 Hz`), fixed invisible ghost sub-tab hitboxes, silenced Talk Off (`hus` + TTS), and kept Kokoro 82M strictly opt-in (`KOKO_USE_KOKORO_82M=1`) so Koko stays featherweight.
 
 ---
 
@@ -52,7 +66,7 @@ Built in pure Rust with Direct2D & DirectComposition — single standalone `.exe
 ## What's Inside
 
 ### 1. Expressive Animated Pet, Skins & Interactive Audio
-- **4 Pet Skins & 4 Glass Themes:** Switch live between **Classic**, **Cat**, **Cyber**, and **Ghost** skins and **Obsidian**, **Frosted**, **Neon**, or **Rose** themes right from the **Home** tab.
+- **6 Pet Skins & 7 Glass Themes:** Switch live between **Classic**, **Cat**, **Doggu**, **Hamster**, **Cyber**, and **Ghost** skins and **Obsidian**, **Frosted**, **Neon**, **Rose**, **Glassmorphism**, **Violet**, and **Emerald** themes (with `<` / `>` arrow pickers in Settings).
 - **Contextual Moods:** Reacts automatically to your activity — **Focused** while typing, **Bored** with winks, hops, and desktop cursor-peeking when idle, **Sleepy** (`z Z`) when away, **Scared** (`"hus hus huss!!"`) when startled awake, **Angry** on network/system alerts, and **Roblox Eyes** whenever `"huss huss huss"` audio/video plays.
 - **Song Sentiment:** Reads live track titles and lyrics to mirror **Happy**, **Sad**, or **Excited** expressions.
 - **Gen-Z Voice, TTS & Situational SFX:** Speaks non-repeating contextual Gen-Z lines via Windows SAPI TTS alongside low-volume, `<= 5s` situational sound effects gated by smart cooldowns (suppressed automatically during sleep or active music playback).
@@ -81,7 +95,7 @@ Koko groups every tool cleanly into 6 top-level tabs with segmented sub-views:
 - **`Dock`** (`Apps` · `File Shelf` · `Clipboard`)
   - **Favorite & Recent Apps:** 1-click launcher with custom favorites and opt-in foreground recent-app tracking.
   - **Drag-and-Drop File Shelf:** Drop files or folders directly onto Koko to pin them locally across restarts (clicking outside on `File Shelf` stays open so you can grab files freely).
-  - **Clipboard History:** Instant `WM_CLIPBOARDUPDATE` listener holding recent text snippets in memory for 1-click re-copy.
+  - **Clipboard History:** Instant `WM_CLIPBOARDUPDATE` listener with color-coded **`TXT` / `URL` / `IMG`** badges and **7-day local persistence** (up to 200 items) for 1-click re-copy.
 - **`Dev`**
   - **Git & Build Watcher:** Monitors a local repository (or drop any `.git` folder onto Koko!) for branch name, dirty file count, and active `cargo` / `rustc` / `npm` / `vite` / `python` builds with completion reactions.
   - **Localhost Dev Radar:** Scans listening local dev ports (`8000`–`5173`, etc.) so you can open running web apps in your browser with one click.
@@ -109,13 +123,16 @@ Koko groups every tool cleanly into 6 top-level tabs with segmented sub-views:
 ```text
 .github/workflows/release.yml   # Automated Windows test, release build & GitHub Release publisher
 build.rs                        # Stamps compile-time KOKO_BUILD_REV & KOKO_GIT_SHA
-assets/                         # Embedded low-volume <= 5s audio clips (onboarding, hus, situational SFX)
+assets/                         # Embedded SFX, settings wallpaper & login meme assets
 src/
 ├── main.rs                     # Entry point, single-instance guard, DPI & priority setup
-├── app/mod.rs                  # State coordinator, springs, focus/breathe timers, SFX cooldowns, update gate
+├── search_popup.rs             # Standalone theme-matched Spotlight-style Quick Search popup
+├── settings_window.rs          # Dedicated Settings & File Converter Win32 + Direct2D window
+├── providers/converter.rs      # Smart file format suggestions, ffmpeg/Pillow conversion & PDF merge
+├── app/mod.rs                  # State coordinator, 120 Hz springs, focus/breathe timers, SFX cooldowns
 ├── pet/mod.rs                  # Procedural eye geometry, skins, blink/gaze/Roblox state, Gen-Z dialogue
-├── ui/mod.rs                   # 6-tab layout geometry, sub-views, dynamic cards, hit-testing
-├── render/mod.rs               # Direct2D + DirectComposition renderer, ambient glow & update blocker UI
+├── ui/mod.rs                   # Tab layout geometry, sub-views, dynamic cards, hit-testing
+├── render/mod.rs               # Direct2D + DirectComposition Bento renderer, gauges & Alt+R game HUD
 ├── platform/mod.rs             # Win32 window, drag/lock/reorient, proximity peek, clipboard, tray menu
 ├── settings/mod.rs             # Atomic per-PC store (state.txt) & ring logger
 └── providers/
