@@ -61,6 +61,10 @@ Built in pure Rust with Direct2D & DirectComposition — single standalone `.exe
 | :---: | :---: |
 | ![Koko Dock](docs/assets/island-dock.png) | ![Koko Dev Companion](docs/assets/island-dev.png) |
 
+| Dedicated Settings & File Converter |
+| :---: |
+| ![Koko Settings](docs/assets/settings-window.png) |
+
 ---
 
 ## What's Inside
