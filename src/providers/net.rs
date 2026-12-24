@@ -131,7 +131,12 @@ pub fn winhttp_download_to_file<F: FnMut(u64, u64)>(
     let mut written: u64 = 0;
     loop {
         let mut avail: u32 = 0;
-        if unsafe { WinHttpQueryDataAvailable(request.0, &mut avail) }.is_err() || avail == 0 {
+        if unsafe { WinHttpQueryDataAvailable(request.0, &mut avail) }.is_err() {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp);
+            return None;
+        }
+        if avail == 0 {
             break;
         }
         let want = (avail as usize).min(buf.len());
@@ -166,9 +171,16 @@ pub fn winhttp_download_to_file<F: FnMut(u64, u64)>(
         }
         on_progress(written, total);
     }
-    let _ = file.flush();
+    if file.flush().is_err() || written == 0 || (total > 0 && written != total) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return None;
+    }
     drop(file);
-    std::fs::rename(&tmp, dest).ok()?;
+    if std::fs::rename(&tmp, dest).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return None;
+    }
     Some(status_code)
 }
 

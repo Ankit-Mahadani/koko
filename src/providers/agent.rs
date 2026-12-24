@@ -68,6 +68,29 @@ fn file_non_empty(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Removes any leftover partial (`.part`) download files from `dir`.
+fn cleanup_incomplete_downloads_in(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_part = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.eq_ignore_ascii_case("part"))
+            .unwrap_or(false);
+        if is_part && path.is_file() {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// Removes any leftover partial (`.part`) model download files in `%LOCALAPPDATA%\koko\models`.
+fn cleanup_incomplete_downloads() {
+    cleanup_incomplete_downloads_in(&models_dir());
+}
+
 /// Current lifecycle status of the standalone local model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentStatus {
@@ -387,6 +410,8 @@ fn run_agent_worker(
     shared: Arc<Mutex<AgentSnapshot>>,
     rx: mpsc::Receiver<WorkerMsg>,
 ) {
+    // Clean up any partial `.part` downloads left behind by a previous crash or disconnect.
+    cleanup_incomplete_downloads();
     let mut loaded: Option<LoadedModel> = None;
 
     while let Ok(msg) = rx.recv() {
@@ -402,7 +427,9 @@ fn run_agent_worker(
                 set_status(&shared, hwnd_raw, notify_msg, st);
             }
             WorkerMsg::Download => {
+                cleanup_incomplete_downloads();
                 if let Err(err) = download_model_files(&shared, hwnd_raw, notify_msg) {
+                    cleanup_incomplete_downloads();
                     set_status(&shared, hwnd_raw, notify_msg, AgentStatus::Error(err));
                 } else {
                     set_status(&shared, hwnd_raw, notify_msg, AgentStatus::Unloaded);
@@ -434,9 +461,47 @@ fn run_agent_worker(
                     set_status(&shared, hwnd_raw, notify_msg, AgentStatus::Loading);
                     match load_qwen3_model() {
                         Ok(m) => loaded = Some(m),
-                        Err(e) => {
-                            set_status(&shared, hwnd_raw, notify_msg, AgentStatus::Error(e));
-                            continue;
+                        Err(err) => {
+                            // If a downloaded model/tokenizer file was truncated or corrupt,
+                            // load_qwen3_model() already deleted it. Auto-redownload once so
+                            // users never have to manually delete anything.
+                            cleanup_incomplete_downloads();
+                            if err.should_redownload() {
+                                if let Err(dl_err) =
+                                    download_model_files(&shared, hwnd_raw, notify_msg)
+                                {
+                                    cleanup_incomplete_downloads();
+                                    set_status(
+                                        &shared,
+                                        hwnd_raw,
+                                        notify_msg,
+                                        AgentStatus::Error(dl_err),
+                                    );
+                                    continue;
+                                }
+                                set_status(&shared, hwnd_raw, notify_msg, AgentStatus::Loading);
+                                match load_qwen3_model() {
+                                    Ok(m) => loaded = Some(m),
+                                    Err(err2) => {
+                                        cleanup_incomplete_downloads();
+                                        set_status(
+                                            &shared,
+                                            hwnd_raw,
+                                            notify_msg,
+                                            AgentStatus::Error(err2.message),
+                                        );
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                set_status(
+                                    &shared,
+                                    hwnd_raw,
+                                    notify_msg,
+                                    AgentStatus::Error(err.message),
+                                );
+                                continue;
+                            }
                         }
                     }
                 }
@@ -473,6 +538,7 @@ fn download_model_files(
 ) -> Result<(), String> {
     let dir = models_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
+    cleanup_incomplete_downloads_in(&dir);
 
     if !file_non_empty(&tokenizer_path()) {
         let mut last_pct: u8 = 255;
@@ -558,18 +624,57 @@ fn download_model_files(
     Ok(())
 }
 
-fn load_qwen3_model() -> Result<LoadedModel, String> {
+struct LoadError {
+    message: String,
+    corrupt_removed: bool,
+}
+
+impl LoadError {
+    fn other(message: String) -> Self {
+        Self {
+            message,
+            corrupt_removed: false,
+        }
+    }
+
+    fn corrupt(path: &Path, message: String) -> Self {
+        let removed = std::fs::remove_file(path).is_ok();
+        Self {
+            message,
+            corrupt_removed: removed,
+        }
+    }
+
+    fn should_redownload(&self) -> bool {
+        self.corrupt_removed
+    }
+}
+
+fn load_qwen3_model() -> Result<LoadedModel, LoadError> {
     let device = Device::Cpu;
     let tok_path = tokenizer_path();
-    let tokenizer = tokenizers::from_file(&tok_path).map_err(|e| format!("tokenizer: {e}"))?;
+    let tokenizer = tokenizers::from_file(&tok_path)
+        .map_err(|e| LoadError::corrupt(&tok_path, format!("tokenizer: {e}")))?;
 
     let g_path = model_path();
-    let file = File::open(&g_path).map_err(|e| format!("open gguf: {e}"))?;
+    let file = File::open(&g_path).map_err(|e| LoadError::other(format!("open gguf: {e}")))?;
     let mut reader = BufReader::new(file);
-    let content =
-        gguf_file::Content::read(&mut reader).map_err(|e| format!("read gguf header: {e}"))?;
-    let weights = ModelWeights::from_gguf(content, &mut reader, &device)
-        .map_err(|e| format!("load weights: {e}"))?;
+    let content = match gguf_file::Content::read(&mut reader) {
+        Ok(c) => c,
+        Err(e) => {
+            // Drop file handle before removing on Windows.
+            drop(reader);
+            return Err(LoadError::corrupt(&g_path, format!("read gguf header: {e}")));
+        }
+    };
+    let weights = match ModelWeights::from_gguf(content, &mut reader, &device) {
+        Ok(w) => w,
+        Err(e) => {
+            // Drop file handle before removing on Windows.
+            drop(reader);
+            return Err(LoadError::corrupt(&g_path, format!("load weights: {e}")));
+        }
+    };
 
     let im_end_id = tokenizer.token_to_id("<|im_end|>");
     let eos_id = tokenizer.token_to_id("<|endoftext|>");
@@ -716,5 +821,30 @@ mod tests {
             Some(AgentAction::TodoAdd("buy milk".to_string()))
         );
         assert_eq!(fast_route_command("how are you?"), None);
+    }
+
+    #[test]
+    fn cleanup_removes_only_part_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "koko_agent_cleanup_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let part_gguf = dir.join("Qwen3-0.6B-Q4_K_M.part");
+        let part_tok = dir.join("tokenizer.part");
+        let real_gguf = dir.join("Qwen3-0.6B-Q4_K_M.gguf");
+        std::fs::write(&part_gguf, b"partial").unwrap();
+        std::fs::write(&part_tok, b"partial").unwrap();
+        std::fs::write(&real_gguf, b"complete").unwrap();
+
+        cleanup_incomplete_downloads_in(&dir);
+
+        assert!(!part_gguf.exists());
+        assert!(!part_tok.exists());
+        assert!(real_gguf.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
