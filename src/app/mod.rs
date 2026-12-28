@@ -2256,6 +2256,17 @@ impl AppState {
         self.sync_contextual_mood();
     }
 
+    /// Always speaks an explicit AI/voice reply via TTS when Voice TTS is enabled
+    /// (regardless of expanded/collapsed mode or recent mic/media state).
+    pub fn speak_reply(&mut self, text: &str) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() || !self.store.voice_tts_enabled {
+            return;
+        }
+        self.pending_audio_cue = Some(AudioCue::Speak(trimmed.to_string()));
+        self.reset_clock();
+    }
+
     /// Applies a snapshot update from the standalone Qwen3-0.6B background worker.
     pub fn apply_agent_snapshot(&mut self, snap: AgentSnapshot) -> UiAction {
         let dl_toggled = matches!(self.agent_status, AgentStatus::Downloading { .. })
@@ -2269,14 +2280,20 @@ impl AppState {
             self.agent_last_reply = snap.last_reply;
             if let Some(action) = snap.completed_action {
                 let ui_act = self.handle_agent_action(action);
+                let msg = self.agent_last_reply.clone();
                 if self.mode == IslandMode::Collapsed {
-                    let msg = self.agent_last_reply.clone();
                     self.say(&msg, 3);
                 }
+                // Always speak AI agent replies back via TTS (expanded or collapsed).
+                self.speak_reply(&msg);
                 return ui_act;
-            } else if self.mode == IslandMode::Collapsed && !self.agent_last_reply.is_empty() {
+            } else if !self.agent_last_reply.is_empty() {
                 let msg = self.agent_last_reply.clone();
-                self.say(&msg, 3);
+                if self.mode == IslandMode::Collapsed {
+                    self.say(&msg, 3);
+                }
+                // Always speak AI agent replies back via TTS (expanded or collapsed).
+                self.speak_reply(&msg);
             }
         }
         UiAction::None
@@ -2320,7 +2337,13 @@ impl AppState {
             AgentAction::OpenApp(target) => {
                 if let Some(cmd) = resolve_allowed_app(&target) {
                     UiAction::LaunchApp(cmd.to_string())
+                } else if let Some((display_name, path)) =
+                    crate::search_popup::find_best_app(&target)
+                {
+                    self.agent_last_reply = format!("gotchu, opening {display_name} rn");
+                    UiAction::LaunchApp(path)
                 } else {
+                    self.agent_last_reply = format!("couldn't find '{target}' on your pc rn");
                     UiAction::None
                 }
             }

@@ -107,6 +107,223 @@ fn index_pc_apps() -> Vec<AppEntry> {
     out
 }
 
+/// Normalizes common Roman numerals (i..x) to Arabic digits for matching titles like
+/// `"Grand Theft Auto VI"` against `"gta 6"`.
+fn normalize_numeral_token(tok: &str) -> &str {
+    match tok {
+        "i" => "1",
+        "ii" => "2",
+        "iii" => "3",
+        "iv" => "4",
+        "v" => "5",
+        "vi" => "6",
+        "vii" => "7",
+        "viii" => "8",
+        "ix" => "9",
+        "x" => "10",
+        "xi" => "11",
+        "xii" => "12",
+        other => other,
+    }
+}
+
+/// Splits text into lowercase alphanumeric tokens, separating letter runs from digit runs
+/// so `"gta6"` becomes `["gta", "6"]` and `"Grand Theft Auto VI"` becomes `["grand", "theft", "auto", "6"]`.
+fn tokenize_app_text(s: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut cur_is_digit: Option<bool> = None;
+
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() {
+            let is_d = ch.is_ascii_digit();
+            if let Some(prev_d) = cur_is_digit {
+                if prev_d != is_d && !cur.is_empty() {
+                    tokens.push(normalize_numeral_token(&cur).to_string());
+                    cur.clear();
+                }
+            }
+            cur.push(ch.to_ascii_lowercase());
+            cur_is_digit = Some(is_d);
+        } else if !cur.is_empty() {
+            tokens.push(normalize_numeral_token(&cur).to_string());
+            cur.clear();
+            cur_is_digit = None;
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(normalize_numeral_token(&cur).to_string());
+    }
+    tokens
+}
+
+fn compact_alnum(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn levenshtein_distance(a: &str, b: &str) -> usize {
+    let a_bytes = a.as_bytes();
+    let b_bytes = b.as_bytes();
+    let m = a_bytes.len();
+    let n = b_bytes.len();
+    if m == 0 {
+        return n;
+    }
+    if n == 0 {
+        return m;
+    }
+    let mut prev: Vec<usize> = (0..=n).collect();
+    let mut curr = vec![0usize; n + 1];
+    for i in 1..=m {
+        curr[0] = i;
+        for j in 1..=n {
+            let cost = usize::from(a_bytes[i - 1] != b_bytes[j - 1]);
+            curr[j] = (prev[j] + 1)
+                .min(curr[j - 1] + 1)
+                .min(prev[j - 1] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[n]
+}
+
+/// Checks whether `q_tok` matches the leading initials of a contiguous slice of `app_tokens`,
+/// e.g. `"gta"` matches `["grand", "theft", "auto"]` starting at index 0.
+fn match_acronym_span(q_tok: &str, app_tokens: &[String], start: usize) -> Option<usize> {
+    if q_tok.len() < 2 || q_tok.len() > app_tokens.len().saturating_sub(start) {
+        return None;
+    }
+    if !q_tok.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    for (i, qb) in q_tok.bytes().enumerate() {
+        let first = app_tokens[start + i].bytes().next()?;
+        if first != qb {
+            return None;
+        }
+    }
+    Some(q_tok.len())
+}
+
+/// Scores how well `query` matches `app_name` using exact, acronym, Roman numeral,
+/// prefix, substring, and typo-tolerant fuzzy matching. Higher is better; `0` means no match.
+pub fn score_app_match(query: &str, app_name: &str) -> u32 {
+    let q_trim = query.trim();
+    let a_trim = app_name.trim();
+    if q_trim.is_empty() || a_trim.is_empty() {
+        return 0;
+    }
+    let q_lower = q_trim.to_ascii_lowercase();
+    let a_lower = a_trim.to_ascii_lowercase();
+    if q_lower == a_lower {
+        return 1000;
+    }
+    let q_compact = compact_alnum(&q_lower);
+    let a_compact = compact_alnum(&a_lower);
+    if !q_compact.is_empty() && q_compact == a_compact {
+        return 960;
+    }
+
+    let q_tokens = tokenize_app_text(&q_lower);
+    let a_tokens = tokenize_app_text(&a_lower);
+    if q_tokens.is_empty() || a_tokens.is_empty() {
+        return 0;
+    }
+
+    // Sequential token alignment: handles `"gta 6"` -> `"Grand Theft Auto VI"`,
+    // `"rdr2"` -> `"Red Dead Redemption 2"`, `"cod mw3"` -> `"Call of Duty Modern Warfare 3"`.
+    let mut a_idx = 0usize;
+    let mut all_matched_in_order = true;
+    let mut used_acronym = false;
+    for qt in &q_tokens {
+        let mut found = false;
+        for pos in a_idx..a_tokens.len() {
+            let at = &a_tokens[pos];
+            if at == qt || (qt.len() >= 3 && at.starts_with(qt.as_str())) {
+                a_idx = pos + 1;
+                found = true;
+                break;
+            }
+            if let Some(span) = match_acronym_span(qt, &a_tokens, pos) {
+                a_idx = pos + span;
+                used_acronym = true;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            all_matched_in_order = false;
+            break;
+        }
+    }
+    if all_matched_in_order {
+        let len_penalty = a_tokens.len().saturating_sub(q_tokens.len()).min(20) as u32 * 4;
+        let base: u32 = if used_acronym { 920 } else { 880 };
+        return base.saturating_sub(len_penalty);
+    }
+
+    // Direct prefix / substring match.
+    if a_lower.starts_with(&q_lower) {
+        return 820u32.saturating_sub((a_lower.len().saturating_sub(q_lower.len())).min(60) as u32);
+    }
+    if q_lower.len() >= 3 && a_lower.contains(&q_lower) {
+        return 740u32.saturating_sub((a_lower.len().saturating_sub(q_lower.len())).min(80) as u32);
+    }
+
+    // Typo-tolerant fallback for voice/keyboard typos on single-token or compact names.
+    if q_compact.len() >= 4 && a_compact.len() >= 4 {
+        let dist = levenshtein_distance(&q_compact, &a_compact);
+        let max_allowed = if q_compact.len() >= 7 { 2 } else { 1 };
+        if dist <= max_allowed {
+            return 660u32.saturating_sub(dist as u32 * 45);
+        }
+    }
+
+    // Per-token fuzzy overlap (e.g. `"discrod app"` -> `"Discord"`).
+    let mut matched = 0u32;
+    for qt in &q_tokens {
+        if a_tokens.iter().any(|at| {
+            at == qt
+                || (qt.len() >= 3 && at.contains(qt.as_str()))
+                || (qt.len() >= 4 && at.len() >= 4 && levenshtein_distance(qt, at) <= 1)
+        }) {
+            matched += 1;
+        }
+    }
+    if matched == q_tokens.len() as u32 {
+        return 600u32.saturating_sub(a_tokens.len().saturating_sub(q_tokens.len()).min(10) as u32 * 5);
+    }
+    0
+}
+
+/// Finds the best-matching installed PC app (Start Menu / Desktop shortcuts) for `query`.
+/// Returns `(display_name, shortcut_path)`.
+pub fn find_best_app(query: &str) -> Option<(String, String)> {
+    const MIN_CONFIDENT_SCORE: u32 = 550;
+    let mut best: Option<(u32, &AppEntry)> = None;
+    for app in cached_apps() {
+        let score = score_app_match(query, &app.name);
+        if score >= MIN_CONFIDENT_SCORE {
+            if best.map(|(bs, _)| score > bs).unwrap_or(true) {
+                best = Some((score, app));
+            }
+        }
+    }
+    best.map(|(_, app)| (app.name.clone(), app.path.clone()))
+}
+
+/// Returns up to `limit` installed PC app display names for LLM-assisted matching.
+pub fn installed_app_names(limit: usize) -> Vec<String> {
+    cached_apps()
+        .iter()
+        .take(limit)
+        .map(|a| a.name.clone())
+        .collect()
+}
+
 fn col(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r, g, b, a }
 }
@@ -648,5 +865,28 @@ unsafe extern "system" fn search_wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::score_app_match;
+
+    #[test]
+    fn matches_acronyms_and_roman_numerals() {
+        assert!(score_app_match("gta 6", "Grand Theft Auto 6") >= 850);
+        assert!(score_app_match("gta 6", "Grand Theft Auto VI") >= 850);
+        assert!(score_app_match("gta6", "Grand Theft Auto VI") >= 850);
+        assert!(score_app_match("rdr2", "Red Dead Redemption 2") >= 850);
+        assert!(score_app_match("cod", "Call of Duty") >= 850);
+        assert!(score_app_match("vscode", "Visual Studio Code") >= 550 || score_app_match("vsc", "Visual Studio Code") >= 850);
+    }
+
+    #[test]
+    fn matches_typos_and_rejects_unrelated() {
+        assert!(score_app_match("discrod", "Discord") >= 550);
+        assert!(score_app_match("spotfy", "Spotify") >= 550);
+        assert_eq!(score_app_match("banana", "Notepad"), 0);
+        assert_eq!(score_app_match("gta 6", "Calculator"), 0);
     }
 }

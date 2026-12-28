@@ -22,9 +22,16 @@ if (-not $installed -or $installed.Count -eq 0) {
   [Console]::Out.Flush()
   exit 1
 }
-$pick = $installed | Where-Object { $_.Culture.Name -like 'en-*' } | Select-Object -First 1
+$uiCulture = [System.Globalization.CultureInfo]::CurrentUICulture.Name
+$pick = $installed | Where-Object { $_.Culture.Name -eq $uiCulture } | Select-Object -First 1
+if (-not $pick) { $pick = $installed | Where-Object { $_.Culture.Name -like 'en-*' } | Select-Object -First 1 }
 if (-not $pick) { $pick = $installed[0] }
 $rec = New-Object System.Speech.Recognition.SpeechRecognitionEngine($pick.Culture)
+
+try {
+  $rec.UpdateRecognizerSetting('CFGConfidenceRejectionThreshold', 20)
+  $rec.UpdateRecognizerSetting('AdaptationOn', 1)
+} catch {}
 
 $cmds = New-Object System.Speech.Recognition.Choices
 $cmds.Add([string[]]@(
@@ -47,14 +54,28 @@ $gb = New-Object System.Speech.Recognition.GrammarBuilder($cmds)
 $gb.Culture = $pick.Culture
 $cmdGrammar = New-Object System.Speech.Recognition.Grammar($gb)
 $cmdGrammar.Name = 'koko_cmd'
-$cmdGrammar.Priority = 10
-$cmdGrammar.Weight = 1.0
+$cmdGrammar.Priority = 2
+$cmdGrammar.Weight = 0.8
 $rec.LoadGrammar($cmdGrammar)
+
+try {
+  $openVerbs = New-Object System.Speech.Recognition.Choices
+  $openVerbs.Add([string[]]@('open','launch','start','run','play'))
+  $gbOpen = New-Object System.Speech.Recognition.GrammarBuilder
+  $gbOpen.Culture = $pick.Culture
+  $gbOpen.Append($openVerbs)
+  $gbOpen.AppendDictation()
+  $openGrammar = New-Object System.Speech.Recognition.Grammar($gbOpen)
+  $openGrammar.Name = 'koko_open'
+  $openGrammar.Priority = 2
+  $openGrammar.Weight = 0.9
+  $rec.LoadGrammar($openGrammar)
+} catch {}
 
 $dict = New-Object System.Speech.Recognition.DictationGrammar
 $dict.Name = 'koko_dict'
 $dict.Priority = 1
-$dict.Weight = 0.6
+$dict.Weight = 1.0
 $rec.LoadGrammar($dict)
 
 try {
@@ -65,15 +86,15 @@ try {
   exit 1
 }
 
-$rec.BabbleTimeout = [TimeSpan]::FromSeconds(4)
-$rec.InitialSilenceTimeout = [TimeSpan]::FromSeconds(10)
-$rec.EndSilenceTimeout = [TimeSpan]::FromMilliseconds(450)
-$rec.EndSilenceTimeoutAmbiguous = [TimeSpan]::FromMilliseconds(600)
+$rec.BabbleTimeout = [TimeSpan]::FromSeconds(8)
+$rec.InitialSilenceTimeout = [TimeSpan]::FromSeconds(12)
+$rec.EndSilenceTimeout = [TimeSpan]::FromMilliseconds(900)
+$rec.EndSilenceTimeoutAmbiguous = [TimeSpan]::FromMilliseconds(1200)
 
 $action = {
   $r = $EventArgs.Result
   if ($null -eq $r -or -not $r.Text) { return }
-  $minConf = if ($r.Grammar.Name -eq 'koko_cmd') { 0.30 } else { 0.42 }
+  $minConf = if ($r.Grammar.Name -eq 'koko_cmd' -or $r.Grammar.Name -eq 'koko_open') { 0.24 } else { 0.18 }
   if ($r.Confidence -ge $minConf) {
     $t = $r.Text.Trim()
     if ($t.Length -gt 0) {

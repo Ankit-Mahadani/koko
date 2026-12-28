@@ -43,12 +43,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows_numerics::Vector2;
 
-use crate::providers::agent::{is_model_installed, models_dir};
+use crate::providers::agent::{
+    is_local_model_installed, is_model_installed, is_preset_installed, models_dir,
+    resolve_local_model_spec, LOCAL_MODEL_PRESETS,
+};
 use crate::providers::converter::{
     execute_conversion, pick_files_dialog, pick_save_dialog, suggest_conversions,
 };
 use crate::providers::privacy::set_startup_enabled;
-use crate::settings::{AmbientStyle, CollapsedStyle, InteractionFreq, KokoStore, ThemePreset};
+use crate::providers::voice::{
+    ensure_kokoro_setup_async, is_kokoro_models_present, kokoro_setup_status, KokoroSetupStatus,
+};
+use crate::settings::{
+    AiProvider, AmbientStyle, CollapsedStyle, InteractionFreq, KokoStore, ThemePreset, VoiceEngine,
+};
 
 const SETTINGS_CLASS: PCWSTR = w!("KokoSettingsWindow");
 const KOKO_SUPPORT_URL: &str = "https://kokopet.vercel.app/support/";
@@ -83,16 +91,18 @@ enum SettingsPage {
     Personalization,
     System,
     Voice,
+    Ai,
     Apps,
     Converter,
 }
 
 impl SettingsPage {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Home,
         Self::Personalization,
         Self::System,
         Self::Voice,
+        Self::Ai,
         Self::Apps,
         Self::Converter,
     ];
@@ -103,6 +113,7 @@ impl SettingsPage {
             Self::Personalization => "Personalization",
             Self::System => "System",
             Self::Voice => "Voice & Audio",
+            Self::Ai => "AI & Models",
             Self::Apps => "Focus & Apps",
             Self::Converter => "File Converter",
         }
@@ -114,10 +125,20 @@ impl SettingsPage {
             Self::Personalization => ("\u{E771}", col(0.76, 0.58, 1.0, 1.0)),
             Self::System => ("\u{E7F8}", col(0.38, 0.78, 1.0, 1.0)),
             Self::Voice => ("\u{E720}", col(0.96, 0.42, 0.52, 1.0)),
+            Self::Ai => ("\u{E99A}", col(0.54, 0.66, 1.0, 1.0)),
             Self::Apps => ("\u{E71D}", col(0.34, 0.88, 0.62, 1.0)),
             Self::Converter => ("\u{E8AB}", col(0.98, 0.80, 0.34, 1.0)),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AiInputField {
+    None,
+    CustomGgufUrl,
+    ApiKey,
+    ModelName,
+    CustomEndpoint,
 }
 
 #[derive(Debug, Clone)]
@@ -143,6 +164,7 @@ enum Action {
     ToggleAlerts,
     ToggleTalk,
     ToggleVoice,
+    CycleVoiceEngine,
     ToggleSfx,
     CycleStyle,
     CycleSkin,
@@ -150,6 +172,10 @@ enum Action {
     CycleFreq,
     CycleFocusMins,
     OpenModelsDir,
+    SetAiProvider(AiProvider),
+    SelectLocalModel(String),
+    DownloadSelectedModel,
+    FocusAiField(AiInputField),
     OpenWebsiteLogin,
     SignOut,
     OpenBuyCoffee,
@@ -173,6 +199,7 @@ struct SettingsState {
     apps: Vec<AppEntry>,
     search: String,
     search_focused: bool,
+    ai_focus: AiInputField,
     capturing_hotkey: bool,
     hits: Vec<HitItem>,
     d2d: ID2D1Factory,
@@ -358,6 +385,7 @@ impl SettingsState {
             apps: index_pc_apps(),
             search: String::new(),
             search_focused: true,
+            ai_focus: AiInputField::None,
             capturing_hotkey: false,
             hits: Vec::new(),
             d2d,
@@ -443,6 +471,72 @@ impl SettingsState {
         let _ = unsafe { PostMessageW(Some(hwnd), self.notify_msg, WPARAM(0), LPARAM(0)) };
     }
 
+    fn notify_island_download_model(&self) {
+        self.store.save();
+        let hwnd = HWND(self.island_hwnd as *mut core::ffi::c_void);
+        // SAFETY: WPARAM(1) requests downloading the currently selected local GGUF model.
+        let _ = unsafe { PostMessageW(Some(hwnd), self.notify_msg, WPARAM(1), LPARAM(0)) };
+    }
+
+    fn active_ai_field_mut(&mut self) -> Option<&mut String> {
+        match self.ai_focus {
+            AiInputField::None => None,
+            AiInputField::CustomGgufUrl => Some(&mut self.store.custom_gguf_url),
+            AiInputField::CustomEndpoint => Some(&mut self.store.ai_endpoint_custom),
+            AiInputField::ApiKey => match self.store.ai_provider {
+                AiProvider::Claude => Some(&mut self.store.api_key_claude),
+                AiProvider::ChatGpt => Some(&mut self.store.api_key_openai),
+                AiProvider::Gemini => Some(&mut self.store.api_key_gemini),
+                AiProvider::OpenRouter => Some(&mut self.store.api_key_openrouter),
+                AiProvider::Custom => Some(&mut self.store.api_key_custom),
+                AiProvider::Local => None,
+            },
+            AiInputField::ModelName => match self.store.ai_provider {
+                AiProvider::Claude => Some(&mut self.store.ai_model_claude),
+                AiProvider::ChatGpt => Some(&mut self.store.ai_model_openai),
+                AiProvider::Gemini => Some(&mut self.store.ai_model_gemini),
+                AiProvider::OpenRouter => Some(&mut self.store.ai_model_openrouter),
+                AiProvider::Custom => Some(&mut self.store.ai_model_custom),
+                AiProvider::Local => None,
+            },
+        }
+    }
+
+    fn read_clipboard_text(hwnd: HWND) -> Option<String> {
+        use windows::Win32::System::DataExchange::{
+            CloseClipboard, GetClipboardData, OpenClipboard,
+        };
+        use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+        unsafe {
+            if OpenClipboard(Some(hwnd)).is_err() {
+                return None;
+            }
+            let mut result = None;
+            if let Ok(handle) = GetClipboardData(13) {
+                // CF_UNICODETEXT = 13
+                let hmem = windows::Win32::Foundation::HGLOBAL(handle.0);
+                let ptr = GlobalLock(hmem) as *const u16;
+                if !ptr.is_null() {
+                    let mut len = 0usize;
+                    while len < 4096 && *ptr.add(len) != 0 {
+                        len += 1;
+                    }
+                    let slice = std::slice::from_raw_parts(ptr, len);
+                    let s = String::from_utf16_lossy(slice)
+                        .replace(['\r', '\n', '\t'], "")
+                        .trim()
+                        .to_string();
+                    if !s.is_empty() {
+                        result = Some(s);
+                    }
+                    let _ = GlobalUnlock(hmem);
+                }
+            }
+            let _ = CloseClipboard();
+            result
+        }
+    }
+
     fn launch_path(hwnd: HWND, path: &str) {
         let path_w = HSTRING::from(path);
         unsafe {
@@ -467,12 +561,16 @@ impl SettingsState {
         }
         let Some(action) = chosen else {
             self.search_focused = false;
+            self.ai_focus = AiInputField::None;
             unsafe {
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
             return;
         };
         let mut changed_store = true;
+        if !matches!(action, Action::FocusAiField(_)) {
+            self.ai_focus = AiInputField::None;
+        }
         match action {
             Action::SelectPage(page) => {
                 self.active_page = page;
@@ -515,6 +613,12 @@ impl SettingsState {
             Action::ToggleAlerts => self.store.alerts_enabled = !self.store.alerts_enabled,
             Action::ToggleTalk => self.store.koko_talk_enabled = !self.store.koko_talk_enabled,
             Action::ToggleVoice => self.store.voice_tts_enabled = !self.store.voice_tts_enabled,
+            Action::CycleVoiceEngine => {
+                self.store.voice_engine = self.store.voice_engine.toggle();
+                if self.store.voice_engine == VoiceEngine::Kokoro {
+                    ensure_kokoro_setup_async(hwnd.0 as isize);
+                }
+            }
             Action::ToggleSfx => self.store.sound_fx_enabled = !self.store.sound_fx_enabled,
             Action::CycleStyle => {
                 self.store.collapsed_style = match self.store.collapsed_style {
@@ -551,6 +655,23 @@ impl SettingsState {
                 let dir = models_dir();
                 let _ = std::fs::create_dir_all(&dir);
                 Self::launch_path(hwnd, &dir.to_string_lossy());
+                changed_store = false;
+            }
+            Action::SetAiProvider(p) => {
+                self.store.ai_provider = p;
+            }
+            Action::SelectLocalModel(id) => {
+                self.store.ai_provider = AiProvider::Local;
+                self.store.local_model_id = id;
+            }
+            Action::DownloadSelectedModel => {
+                self.store.ai_provider = AiProvider::Local;
+                self.notify_island_download_model();
+                changed_store = false;
+            }
+            Action::FocusAiField(f) => {
+                self.ai_focus = f;
+                self.search_focused = false;
                 changed_store = false;
             }
             Action::OpenWebsiteLogin => {
@@ -671,7 +792,22 @@ impl SettingsState {
     }
 
     fn handle_char(&mut self, hwnd: HWND, ch: char) {
-        if self.capturing_hotkey || !self.search_focused || ch.is_control() {
+        if self.capturing_hotkey || ch.is_control() {
+            return;
+        }
+        if self.ai_focus != AiInputField::None {
+            if let Some(field) = self.active_ai_field_mut() {
+                if field.chars().count() < 512 {
+                    field.push(ch);
+                    self.notify_island();
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+            }
+            return;
+        }
+        if !self.search_focused {
             return;
         }
         if self.search.chars().count() < 48 {
@@ -733,9 +869,35 @@ impl SettingsState {
             return;
         }
         match vk {
+            0x56 => {
+                // Ctrl+V paste into focused AI input field.
+                let ctrl_down = unsafe {
+                    use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
+                    GetKeyState(0x11) < 0
+                };
+                if ctrl_down && self.ai_focus != AiInputField::None {
+                    if let Some(pasted) = Self::read_clipboard_text(hwnd) {
+                        if let Some(field) = self.active_ai_field_mut() {
+                            *field = pasted;
+                            self.notify_island();
+                            unsafe {
+                                let _ = InvalidateRect(Some(hwnd), None, false);
+                            }
+                        }
+                    }
+                }
+            }
             0x08 => {
                 // Backspace
-                if self.search_focused {
+                if self.ai_focus != AiInputField::None {
+                    if let Some(field) = self.active_ai_field_mut() {
+                        field.pop();
+                        self.notify_island();
+                        unsafe {
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
+                    }
+                } else if self.search_focused {
                     self.search.pop();
                     unsafe {
                         let _ = InvalidateRect(Some(hwnd), None, false);
@@ -744,7 +906,11 @@ impl SettingsState {
             }
             0x1B => {
                 // Esc
-                self.search.clear();
+                if self.ai_focus != AiInputField::None {
+                    self.ai_focus = AiInputField::None;
+                } else {
+                    self.search.clear();
+                }
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
@@ -1664,9 +1830,427 @@ impl SettingsState {
                     }
                     SettingsPage::Voice => {
                         draw_win_toggle(&mut self.hits, &mut cur_y, "\u{E8BD}", col(0.34, 0.86, 0.74, 1.0), "Koko Talk (Gen-Z)", "Enable spontaneous situational chat lines", self.store.koko_talk_enabled, Action::ToggleTalk);
-                        draw_win_toggle(&mut self.hits, &mut cur_y, "\u{E720}", col(0.96, 0.36, 0.44, 1.0), "Voice TTS", "Read Koko's speech bubbles aloud using SAPI", self.store.voice_tts_enabled, Action::ToggleVoice);
+                        draw_win_toggle(&mut self.hits, &mut cur_y, "\u{E720}", col(0.96, 0.36, 0.44, 1.0), "Voice TTS", "Read Koko's speech bubbles aloud", self.store.voice_tts_enabled, Action::ToggleVoice);
+                        let kokoro_sub;
+                        let voice_desc = match self.store.voice_engine {
+                            VoiceEngine::Windows => {
+                                "Windows default (low RAM). Click to switch to local Kokoro 82M."
+                            }
+                            VoiceEngine::Kokoro => match kokoro_setup_status() {
+                                KokoroSetupStatus::Checking => "Checking Python & Kokoro files...",
+                                KokoroSetupStatus::InstallingPkg => {
+                                    "Installing kokoro-onnx package via pip..."
+                                }
+                                KokoroSetupStatus::DownloadingModel { label, pct } => {
+                                    kokoro_sub = format!("Downloading {label} ({pct}%)...");
+                                    kokoro_sub.as_str()
+                                }
+                                KokoroSetupStatus::Error(err) => {
+                                    kokoro_sub =
+                                        format!("Setup error: {err} (using Windows fallback)");
+                                    kokoro_sub.as_str()
+                                }
+                                KokoroSetupStatus::Ready => {
+                                    "Ready — local Kokoro 82M. Click for Windows default."
+                                }
+                                KokoroSetupStatus::Idle => {
+                                    if is_kokoro_models_present() {
+                                        "Local Kokoro 82M ready. Click for Windows default."
+                                    } else {
+                                        "Downloading & setting up Kokoro 82M automatically..."
+                                    }
+                                }
+                            },
+                        };
+                        draw_win_btn(&mut self.hits, &mut cur_y, "\u{E7F5}", col(0.45, 0.72, 1.0, 1.0), "Voice Engine", voice_desc, self.store.voice_engine.label(), Action::CycleVoiceEngine);
                         draw_win_toggle(&mut self.hits, &mut cur_y, "\u{E767}", col(0.98, 0.78, 0.34, 1.0), "Sound Effects", "Play low-volume situational SFX cues", self.store.sound_fx_enabled, Action::ToggleSfx);
                         draw_win_btn(&mut self.hits, &mut cur_y, "\u{E8BD}", col(0.76, 0.58, 1.0, 1.0), "Interaction Frequency", "How often Koko chimes in while idle", self.store.interact_freq.label(), Action::CycleFreq);
+                    }
+                    SettingsPage::Ai => {
+                        draw_win_btn(
+                            &mut self.hits,
+                            &mut cur_y,
+                            "\u{E99A}",
+                            col(0.54, 0.66, 1.0, 1.0),
+                            "Active AI Provider",
+                            "Default is Local Qwen3-0.6B. Switch to any cloud API anytime.",
+                            self.store.ai_provider.label(),
+                            Action::SetAiProvider(self.store.ai_provider.next()),
+                        );
+
+                        // Provider selector chips row.
+                        let pgap = 6.0;
+                        let pw = (content_w - pgap * (AiProvider::ALL.len() as f32 - 1.0))
+                            / (AiProvider::ALL.len() as f32);
+                        let ph = 30.0;
+                        for (i, prov) in AiProvider::ALL.iter().enumerate() {
+                            let bx = content_l + (i as f32) * (pw + pgap);
+                            let btn = RectF {
+                                left: bx,
+                                top: cur_y,
+                                right: bx + pw,
+                                bottom: cur_y + ph,
+                            };
+                            let active = self.store.ai_provider == *prov;
+                            fill_rr(
+                                btn,
+                                6.0,
+                                if active {
+                                    col(0.30, 0.48, 0.92, 0.85)
+                                } else {
+                                    col(1.0, 1.0, 1.0, 0.06)
+                                },
+                            );
+                            stroke_rr(
+                                btn,
+                                6.0,
+                                if active {
+                                    col(0.55, 0.72, 1.0, 0.9)
+                                } else {
+                                    col(1.0, 1.0, 1.0, 0.12)
+                                },
+                                1.0,
+                            );
+                            let short = match prov {
+                                AiProvider::Local => "Local",
+                                AiProvider::Claude => "Claude",
+                                AiProvider::ChatGpt => "ChatGPT",
+                                AiProvider::Gemini => "Gemini",
+                                AiProvider::OpenRouter => "OpenRouter",
+                                AiProvider::Custom => "Custom",
+                            };
+                            draw_txt(short, &self.fmt_btn, btn, col(0.97, 0.98, 1.0, 1.0));
+                            self.hits.push(HitItem {
+                                rect: btn,
+                                action: Action::SetAiProvider(*prov),
+                            });
+                        }
+                        cur_y += ph + 12.0;
+
+                        if self.store.ai_provider == AiProvider::Local {
+                            draw_txt(
+                                "Local Qwen3 GGUF Models (Default: 0.6B)",
+                                &self.fmt_body,
+                                RectF {
+                                    left: content_l,
+                                    top: cur_y,
+                                    right: content_r,
+                                    bottom: cur_y + 20.0,
+                                },
+                                col(0.92, 0.94, 0.98, 0.95),
+                            );
+                            cur_y += 24.0;
+
+                            let mgap = 6.0;
+                            let mw = (content_w - mgap * 2.0) / 3.0;
+                            let mh = 42.0;
+                            for (i, preset) in LOCAL_MODEL_PRESETS.iter().enumerate() {
+                                let col_i = (i % 3) as f32;
+                                let row_i = (i / 3) as f32;
+                                let bx = content_l + col_i * (mw + mgap);
+                                let by = cur_y + row_i * (mh + mgap);
+                                let card = RectF {
+                                    left: bx,
+                                    top: by,
+                                    right: bx + mw,
+                                    bottom: by + mh,
+                                };
+                                let selected = self.store.local_model_id == preset.id;
+                                let installed = is_preset_installed(preset.id);
+                                fill_rr(
+                                    card,
+                                    6.0,
+                                    if selected {
+                                        col(0.24, 0.42, 0.85, 0.55)
+                                    } else {
+                                        col(1.0, 1.0, 1.0, 0.05)
+                                    },
+                                );
+                                stroke_rr(
+                                    card,
+                                    6.0,
+                                    if selected {
+                                        col(0.55, 0.72, 1.0, 0.95)
+                                    } else {
+                                        col(1.0, 1.0, 1.0, 0.10)
+                                    },
+                                    1.0,
+                                );
+                                let status_tag = if installed { "OK" } else { preset.size_label };
+                                let lbl = format!(
+                                    "{} · {}",
+                                    preset.label.replace("Qwen3 ", "").replace(" (Default)", " ★"),
+                                    status_tag
+                                );
+                                draw_txt(&lbl, &self.fmt_btn, card, col(0.96, 0.98, 1.0, 1.0));
+                                self.hits.push(HitItem {
+                                    rect: card,
+                                    action: Action::SelectLocalModel(preset.id.to_string()),
+                                });
+                            }
+                            cur_y += 2.0 * (mh + mgap) + 6.0;
+
+                            let draw_ai_input = |hits: &mut Vec<HitItem>,
+                                                 y: &mut f32,
+                                                 title: &str,
+                                                 value: &str,
+                                                 placeholder: &str,
+                                                 field: AiInputField,
+                                                 focused: bool,
+                                                 mask: bool| {
+                                let card = RectF {
+                                    left: content_l,
+                                    top: *y,
+                                    right: content_r,
+                                    bottom: *y + 52.0,
+                                };
+                                fill_rr(card, 7.0, col(1.0, 1.0, 1.0, 0.055));
+                                stroke_rr(
+                                    card,
+                                    7.0,
+                                    if focused {
+                                        col(0.45, 0.68, 1.0, 0.95)
+                                    } else {
+                                        col(1.0, 1.0, 1.0, 0.09)
+                                    },
+                                    if focused { 1.4 } else { 1.0 },
+                                );
+                                draw_txt(
+                                    title,
+                                    &self.fmt_small,
+                                    RectF {
+                                        left: card.left + 14.0,
+                                        top: card.top + 6.0,
+                                        right: card.right - 14.0,
+                                        bottom: card.top + 22.0,
+                                    },
+                                    col(0.70, 0.76, 0.88, 0.95),
+                                );
+                                let shown = if value.is_empty() {
+                                    placeholder.to_string()
+                                } else if mask {
+                                    let chars: Vec<char> = value.chars().collect();
+                                    if chars.len() > 8 {
+                                        let tail: String = chars[chars.len() - 4..].iter().collect();
+                                        format!("••••••••••••{tail}")
+                                    } else {
+                                        "••••••••".to_string()
+                                    }
+                                } else if value.len() > 64 {
+                                    format!("...{}", &value[value.len() - 61..])
+                                } else {
+                                    value.to_string()
+                                };
+                                draw_txt(
+                                    &shown,
+                                    &self.fmt_body,
+                                    RectF {
+                                        left: card.left + 14.0,
+                                        top: card.top + 23.0,
+                                        right: card.right - 14.0,
+                                        bottom: card.bottom - 5.0,
+                                    },
+                                    if value.is_empty() {
+                                        col(0.55, 0.60, 0.70, 0.85)
+                                    } else {
+                                        col(0.97, 0.98, 1.0, 1.0)
+                                    },
+                                );
+                                hits.push(HitItem {
+                                    rect: card,
+                                    action: Action::FocusAiField(field),
+                                });
+                                *y += 60.0;
+                            };
+
+                            draw_ai_input(
+                                &mut self.hits,
+                                &mut cur_y,
+                                "Custom HuggingFace GGUF URL (optional — any model / any billion size)",
+                                &self.store.custom_gguf_url,
+                                "Click & Ctrl+V a https://.../model.gguf URL",
+                                AiInputField::CustomGgufUrl,
+                                self.ai_focus == AiInputField::CustomGgufUrl,
+                                false,
+                            );
+
+                            let spec = resolve_local_model_spec(
+                                &self.store.local_model_id,
+                                &self.store.custom_gguf_url,
+                            );
+                            let dl_sub = if is_local_model_installed(&spec) {
+                                format!("{} is installed on this PC", spec.filename)
+                            } else {
+                                format!("Download {} from Hugging Face", spec.label)
+                            };
+                            draw_win_btn(
+                                &mut self.hits,
+                                &mut cur_y,
+                                "\u{E896}",
+                                col(0.34, 0.88, 0.62, 1.0),
+                                "Selected Local Model",
+                                &dl_sub,
+                                if is_local_model_installed(&spec) {
+                                    "Re-verify"
+                                } else {
+                                    "Download"
+                                },
+                                Action::DownloadSelectedModel,
+                            );
+                            draw_win_btn(
+                                &mut self.hits,
+                                &mut cur_y,
+                                "\u{E8B7}",
+                                col(0.76, 0.62, 1.0, 1.0),
+                                "Models Folder",
+                                "Open %LOCALAPPDATA%\\koko\\models",
+                                "Open Folder",
+                                Action::OpenModelsDir,
+                            );
+                        } else {
+                            let (key_val, model_val, key_hint) = match self.store.ai_provider {
+                                AiProvider::Claude => (
+                                    self.store.api_key_claude.as_str(),
+                                    self.store.ai_model_claude.as_str(),
+                                    "sk-ant-...",
+                                ),
+                                AiProvider::ChatGpt => (
+                                    self.store.api_key_openai.as_str(),
+                                    self.store.ai_model_openai.as_str(),
+                                    "sk-proj-...",
+                                ),
+                                AiProvider::Gemini => (
+                                    self.store.api_key_gemini.as_str(),
+                                    self.store.ai_model_gemini.as_str(),
+                                    "AIza...",
+                                ),
+                                AiProvider::OpenRouter => (
+                                    self.store.api_key_openrouter.as_str(),
+                                    self.store.ai_model_openrouter.as_str(),
+                                    "sk-or-v1-...",
+                                ),
+                                _ => (
+                                    self.store.api_key_custom.as_str(),
+                                    self.store.ai_model_custom.as_str(),
+                                    "Optional Bearer API key",
+                                ),
+                            };
+
+                            let draw_ai_input = |hits: &mut Vec<HitItem>,
+                                                 y: &mut f32,
+                                                 title: &str,
+                                                 value: &str,
+                                                 placeholder: &str,
+                                                 field: AiInputField,
+                                                 focused: bool,
+                                                 mask: bool| {
+                                let card = RectF {
+                                    left: content_l,
+                                    top: *y,
+                                    right: content_r,
+                                    bottom: *y + 52.0,
+                                };
+                                fill_rr(card, 7.0, col(1.0, 1.0, 1.0, 0.055));
+                                stroke_rr(
+                                    card,
+                                    7.0,
+                                    if focused {
+                                        col(0.45, 0.68, 1.0, 0.95)
+                                    } else {
+                                        col(1.0, 1.0, 1.0, 0.09)
+                                    },
+                                    if focused { 1.4 } else { 1.0 },
+                                );
+                                draw_txt(
+                                    title,
+                                    &self.fmt_small,
+                                    RectF {
+                                        left: card.left + 14.0,
+                                        top: card.top + 6.0,
+                                        right: card.right - 14.0,
+                                        bottom: card.top + 22.0,
+                                    },
+                                    col(0.70, 0.76, 0.88, 0.95),
+                                );
+                                let shown = if value.is_empty() {
+                                    placeholder.to_string()
+                                } else if mask {
+                                    let chars: Vec<char> = value.chars().collect();
+                                    if chars.len() > 8 {
+                                        let tail: String = chars[chars.len() - 4..].iter().collect();
+                                        format!("••••••••••••{tail}")
+                                    } else {
+                                        "••••••••".to_string()
+                                    }
+                                } else {
+                                    value.to_string()
+                                };
+                                draw_txt(
+                                    &shown,
+                                    &self.fmt_body,
+                                    RectF {
+                                        left: card.left + 14.0,
+                                        top: card.top + 23.0,
+                                        right: card.right - 14.0,
+                                        bottom: card.bottom - 5.0,
+                                    },
+                                    if value.is_empty() {
+                                        col(0.55, 0.60, 0.70, 0.85)
+                                    } else {
+                                        col(0.97, 0.98, 1.0, 1.0)
+                                    },
+                                );
+                                hits.push(HitItem {
+                                    rect: card,
+                                    action: Action::FocusAiField(field),
+                                });
+                                *y += 60.0;
+                            };
+
+                            draw_ai_input(
+                                &mut self.hits,
+                                &mut cur_y,
+                                &format!("{} API Key (click & Ctrl+V to paste)", self.store.ai_provider.label()),
+                                key_val,
+                                key_hint,
+                                AiInputField::ApiKey,
+                                self.ai_focus == AiInputField::ApiKey,
+                                true,
+                            );
+                            draw_ai_input(
+                                &mut self.hits,
+                                &mut cur_y,
+                                "Model ID",
+                                model_val,
+                                "e.g. gpt-4o-mini / claude-sonnet-4-20250514 / gemini-2.0-flash",
+                                AiInputField::ModelName,
+                                self.ai_focus == AiInputField::ModelName,
+                                false,
+                            );
+                            if self.store.ai_provider == AiProvider::Custom {
+                                draw_ai_input(
+                                    &mut self.hits,
+                                    &mut cur_y,
+                                    "OpenAI-Compatible Endpoint URL",
+                                    &self.store.ai_endpoint_custom,
+                                    "https://api.example.com/v1/chat/completions",
+                                    AiInputField::CustomEndpoint,
+                                    self.ai_focus == AiInputField::CustomEndpoint,
+                                    false,
+                                );
+                            }
+                            draw_txt(
+                                "Keys are saved locally in %LOCALAPPDATA%\\Koko\\state.txt and sent directly to your chosen provider.",
+                                &self.fmt_small,
+                                RectF {
+                                    left: content_l,
+                                    top: cur_y + 4.0,
+                                    right: content_r,
+                                    bottom: cur_y + 24.0,
+                                },
+                                col(0.62, 0.68, 0.80, 0.85),
+                            );
+                        }
                     }
                     SettingsPage::Apps => {
                         let model_status = if is_model_installed() {

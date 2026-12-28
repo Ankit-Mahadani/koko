@@ -24,7 +24,232 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 
 use super::audio::is_system_audio_active;
-use super::net::{url_encode, winhttp_download_https};
+use super::net::{url_encode, winhttp_download_https, winhttp_download_to_file};
+use crate::settings::VoiceEngine;
+
+const KOKORO_ONNX_URL: &str =
+    "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx";
+const KOKORO_VOICES_URL: &str =
+    "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin";
+const MAX_KOKORO_ONNX_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_KOKORO_VOICES_BYTES: u64 = 128 * 1024 * 1024;
+const MIN_KOKORO_ONNX_BYTES: u64 = 1_000_000;
+const MIN_KOKORO_VOICES_BYTES: u64 = 100_000;
+
+/// Live status of the automatic local Kokoro 82M download & setup task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KokoroSetupStatus {
+    Idle,
+    Checking,
+    InstallingPkg,
+    DownloadingModel { label: String, pct: u8 },
+    Ready,
+    Error(String),
+}
+
+fn kokoro_status_slot() -> &'static Mutex<KokoroSetupStatus> {
+    use std::sync::OnceLock;
+    static STATUS: OnceLock<Mutex<KokoroSetupStatus>> = OnceLock::new();
+    STATUS.get_or_init(|| Mutex::new(KokoroSetupStatus::Idle))
+}
+
+fn kokoro_setup_running_flag() -> &'static AtomicBool {
+    use std::sync::OnceLock;
+    static RUNNING: OnceLock<AtomicBool> = OnceLock::new();
+    RUNNING.get_or_init(|| AtomicBool::new(false))
+}
+
+fn set_kokoro_status(status: KokoroSetupStatus, notify_hwnd: isize) {
+    if let Ok(mut guard) = kokoro_status_slot().lock() {
+        *guard = status;
+    }
+    if notify_hwnd != 0 {
+        let hwnd = windows::Win32::Foundation::HWND(notify_hwnd as *mut core::ffi::c_void);
+        unsafe {
+            if windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)).as_bool() {
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+            }
+        }
+    }
+}
+
+/// Returns the current automatic Kokoro setup status.
+pub fn kokoro_setup_status() -> KokoroSetupStatus {
+    kokoro_status_slot()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or(KokoroSetupStatus::Idle)
+}
+
+/// Directory where Koko stores downloaded Kokoro ONNX model files (`%APPDATA%\Koko\models`).
+pub fn kokoro_models_dir() -> std::path::PathBuf {
+    let appdata = std::env::var_os("APPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    appdata.join("Koko").join("models")
+}
+
+fn kokoro_file_ready(path: &std::path::Path, min_bytes: u64) -> bool {
+    std::fs::metadata(path)
+        .map(|m| m.is_file() && m.len() >= min_bytes)
+        .unwrap_or(false)
+}
+
+/// Returns true if both Kokoro ONNX model files are present locally.
+pub fn is_kokoro_models_present() -> bool {
+    let mut dirs = vec![kokoro_models_dir()];
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        dirs.push(std::path::PathBuf::from(profile).join(".cache").join("kokoro"));
+    }
+    dirs.into_iter().any(|d| {
+        kokoro_file_ready(&d.join("kokoro-v1.0.onnx"), MIN_KOKORO_ONNX_BYTES)
+            && kokoro_file_ready(&d.join("voices-v1.0.bin"), MIN_KOKORO_VOICES_BYTES)
+    })
+}
+
+/// Downloads Kokoro ONNX model files and installs `kokoro-onnx` via pip in the background if missing.
+/// Safe to call repeatedly; concurrent calls are ignored while setup is already running.
+pub fn ensure_kokoro_setup_async(notify_hwnd: isize) {
+    if kokoro_setup_running_flag()
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+
+    let _ = thread::Builder::new()
+        .name("koko-kokoro-setup".to_string())
+        .spawn(move || {
+            let res = run_kokoro_setup(notify_hwnd);
+            match res {
+                Ok(()) => set_kokoro_status(KokoroSetupStatus::Ready, notify_hwnd),
+                Err(msg) => set_kokoro_status(KokoroSetupStatus::Error(msg), notify_hwnd),
+            }
+            kokoro_setup_running_flag().store(false, Ordering::Release);
+        });
+}
+
+fn run_kokoro_setup(notify_hwnd: isize) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    set_kokoro_status(KokoroSetupStatus::Checking, notify_hwnd);
+
+    let py_ok = Command::new("python")
+        .creation_flags(CREATE_NO_WINDOW)
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !py_ok {
+        return Err("Python 3 not found on PATH".to_string());
+    }
+
+    let pkg_ok = Command::new("python")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["-c", "import kokoro_onnx"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    if !pkg_ok {
+        // Also allow existing PyTorch `kokoro` install without forcing pip if already available.
+        let torch_ok = Command::new("python")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["-c", "import kokoro"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+
+        if !torch_ok {
+            set_kokoro_status(KokoroSetupStatus::InstallingPkg, notify_hwnd);
+            let pip_ok = Command::new("python")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["-m", "pip", "install", "--upgrade", "--quiet", "kokoro-onnx"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !pip_ok {
+                return Err("Failed to install kokoro-onnx via pip".to_string());
+            }
+        }
+    }
+
+    if !is_kokoro_models_present() {
+        let dir = kokoro_models_dir();
+        std::fs::create_dir_all(&dir).map_err(|e| format!("Cannot create models dir: {e}"))?;
+
+        let files = [
+            (
+                "kokoro-v1.0.onnx",
+                KOKORO_ONNX_URL,
+                MAX_KOKORO_ONNX_BYTES,
+                MIN_KOKORO_ONNX_BYTES,
+            ),
+            (
+                "voices-v1.0.bin",
+                KOKORO_VOICES_URL,
+                MAX_KOKORO_VOICES_BYTES,
+                MIN_KOKORO_VOICES_BYTES,
+            ),
+        ];
+
+        for (name, url, max_bytes, min_bytes) in files {
+            let dest = dir.join(name);
+            if kokoro_file_ready(&dest, min_bytes) {
+                continue;
+            }
+            let part = dest.with_extension("part");
+            let _ = std::fs::remove_file(&part);
+
+            let mut last_pct: u8 = 255;
+            set_kokoro_status(
+                KokoroSetupStatus::DownloadingModel {
+                    label: name.to_string(),
+                    pct: 0,
+                },
+                notify_hwnd,
+            );
+            let status = winhttp_download_to_file(url, &dest, max_bytes, |done, total| {
+                let pct = if total > 0 {
+                    ((done * 100) / total).min(100) as u8
+                } else {
+                    0
+                };
+                if pct != last_pct {
+                    last_pct = pct;
+                    set_kokoro_status(
+                        KokoroSetupStatus::DownloadingModel {
+                            label: name.to_string(),
+                            pct,
+                        },
+                        notify_hwnd,
+                    );
+                }
+            })
+            .ok_or_else(|| format!("Download failed: {name}"))?;
+
+            if !(200..300).contains(&status) {
+                let _ = std::fs::remove_file(&part);
+                return Err(format!("HTTP {status} downloading {name}"));
+            }
+            if !kokoro_file_ready(&dest, min_bytes) {
+                return Err(format!("Downloaded {name} is incomplete"));
+            }
+        }
+    }
+
+    Ok(())
+}
 
 static HUS_WAV: &[u8] = include_bytes!("../../assets/hus.wav");
 static ONBOARDING_WAV: &[u8] = include_bytes!("../../assets/onboarding.wav");
@@ -86,7 +311,8 @@ impl SituationalSfx {
 }
 
 enum VoiceCmd {
-    Speak(String),
+    Speak(String, VoiceEngine),
+    ReleaseKokoro,
     Shutdown,
 }
 
@@ -195,8 +421,8 @@ impl VoiceSpeaker {
         }
     }
 
-    /// Speaks a short phrase naturally unless Koko or external audio/voice is ongoing.
-    pub fn speak(&self, text: &str) {
+    /// Speaks a short phrase using the configured voice engine (Windows default or Kokoro 82M).
+    pub fn speak(&self, text: &str, engine: VoiceEngine) {
         if self.is_busy() {
             return;
         }
@@ -205,7 +431,14 @@ impl VoiceSpeaker {
             return;
         }
         if let Some(ref tx) = self.tx {
-            let _ = tx.send(VoiceCmd::Speak(cleaned));
+            let _ = tx.send(VoiceCmd::Speak(cleaned, engine));
+        }
+    }
+
+    /// Stops any active Kokoro Python worker to reclaim RAM when switching back to Windows voice.
+    pub fn release_kokoro(&self) {
+        if let Some(ref tx) = self.tx {
+            let _ = tx.send(VoiceCmd::ReleaseKokoro);
         }
     }
 }
@@ -309,8 +542,14 @@ fn run_voice_worker(
             Err(RecvTimeoutError::Disconnected) => break,
         };
         match cmd {
-            VoiceCmd::Shutdown => break,
-            VoiceCmd::Speak(text) => {
+            VoiceCmd::Shutdown => {
+                shutdown_kokoro_worker();
+                break;
+            }
+            VoiceCmd::ReleaseKokoro => {
+                shutdown_kokoro_worker();
+            }
+            VoiceCmd::Speak(text, voice_engine) => {
                 if is_speaking.load(Ordering::Acquire)
                     || sfx_is_active(&sfx_busy_until)
                     || is_system_audio_active(SYSTEM_AUDIO_SPEECH_THRESHOLD)
@@ -322,10 +561,15 @@ fn run_voice_worker(
                 let eng = engine.get_or_insert_with(LazyVoiceEngine::init);
                 let mut played_neural = false;
 
-                // Optional local Kokoro 82M worker (opt-in via KOKO_USE_KOKORO_82M=1).
-                // Disabled by default because PyTorch + Kokoro 82M uses ~1.2 GB RAM.
-                if std::env::var("KOKO_USE_KOKORO_82M").as_deref() == Ok("1") {
-                    if let Some(wav_bytes) = try_synthesize_kokoro_82m(&text) {
+                // Optional local Kokoro 82M worker (enabled via Settings -> Voice Engine: Kokoro
+                // or env var KOKO_USE_KOKORO_82M=1). Disabled by default because PyTorch + Kokoro 82M
+                // uses ~1.2 GB RAM.
+                let use_kokoro = voice_engine == VoiceEngine::Kokoro
+                    || std::env::var("KOKO_USE_KOKORO_82M").as_deref() == Ok("1");
+                if use_kokoro {
+                    if !is_kokoro_models_present() {
+                        ensure_kokoro_setup_async(0);
+                    } else if let Some(wav_bytes) = try_synthesize_kokoro_82m(&text) {
                         if !sfx_is_active(&sfx_busy_until)
                             && !is_system_audio_active(SYSTEM_AUDIO_SPEECH_THRESHOLD)
                         {
@@ -387,23 +631,41 @@ fn run_voice_worker(
     }
 }
 
+struct KokoroWorker {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    stdout: std::process::ChildStdout,
+}
+
+impl Drop for KokoroWorker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn kokoro_worker_slot() -> &'static Mutex<Option<KokoroWorker>> {
+    use std::sync::OnceLock;
+    static WORKER: OnceLock<Mutex<Option<KokoroWorker>>> = OnceLock::new();
+    WORKER.get_or_init(|| Mutex::new(None))
+}
+
+fn shutdown_kokoro_worker() {
+    if let Ok(mut guard) = kokoro_worker_slot().lock() {
+        *guard = None;
+    }
+}
+
 /// Persistent background Kokoro 82M worker — loads PyTorch/Kokoro once to eliminate cold-start delay.
 fn try_synthesize_kokoro_82m(text: &str) -> Option<Vec<u8>> {
     use std::io::{Read, Write};
     use std::os::windows::process::CommandExt;
-    use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-    use std::sync::OnceLock;
+    use std::process::{Command, Stdio};
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let trimmed = text.replace(['\r', '\n'], " ").trim().to_string();
     if trimmed.is_empty() {
         return None;
-    }
-
-    struct KokoroWorker {
-        _child: Child,
-        stdin: ChildStdin,
-        stdout: ChildStdout,
     }
 
     fn spawn_worker() -> Option<KokoroWorker> {
@@ -487,15 +749,13 @@ for line in sys.stdin:
         let stdin = child.stdin.take()?;
         let stdout = child.stdout.take()?;
         Some(KokoroWorker {
-            _child: child,
+            child,
             stdin,
             stdout,
         })
     }
 
-    static WORKER: OnceLock<Mutex<Option<KokoroWorker>>> = OnceLock::new();
-    let lock = WORKER.get_or_init(|| Mutex::new(None));
-    let mut guard = lock.lock().ok()?;
+    let mut guard = kokoro_worker_slot().lock().ok()?;
     if guard.is_none() {
         *guard = spawn_worker();
     }

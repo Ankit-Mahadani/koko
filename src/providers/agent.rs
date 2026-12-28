@@ -13,17 +13,181 @@ use tokenizers::Tokenizer;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-use super::net::winhttp_download_to_file;
+use super::net::{url_encode, winhttp_download_to_file, winhttp_post_json};
+use crate::settings::{AiProvider, KokoStore};
 
-/// Public Hugging Face URLs for the quantized Qwen3-0.6B GGUF weights and tokenizer.
+/// Public Hugging Face URLs for the default quantized Qwen3-0.6B GGUF weights and tokenizer.
 pub const MODEL_GGUF_URL: &str =
     "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf";
 pub const TOKENIZER_URL: &str =
     "https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main/tokenizer.json";
 
+/// Selectable local Qwen3 GGUF model preset (default is 0.6B).
+#[derive(Debug, Clone, Copy)]
+pub struct LocalModelPreset {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub size_label: &'static str,
+    pub gguf_filename: &'static str,
+    pub gguf_url: &'static str,
+    pub max_bytes: u64,
+}
+
+pub const LOCAL_MODEL_PRESETS: &[LocalModelPreset] = &[
+    LocalModelPreset {
+        id: "qwen3-0.6b",
+        label: "Qwen3 0.6B (Default)",
+        size_label: "~0.4 GB",
+        gguf_filename: "Qwen3-0.6B-Q4_K_M.gguf",
+        gguf_url: MODEL_GGUF_URL,
+        max_bytes: 900 * 1024 * 1024,
+    },
+    LocalModelPreset {
+        id: "qwen3-1.7b",
+        label: "Qwen3 1.7B",
+        size_label: "~1.1 GB",
+        gguf_filename: "Qwen3-1.7B-Q4_K_M.gguf",
+        gguf_url: "https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q4_K_M.gguf",
+        max_bytes: 2 * 1024 * 1024 * 1024,
+    },
+    LocalModelPreset {
+        id: "qwen3-4b",
+        label: "Qwen3 4B",
+        size_label: "~2.5 GB",
+        gguf_filename: "Qwen3-4B-Q4_K_M.gguf",
+        gguf_url: "https://huggingface.co/unsloth/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf",
+        max_bytes: 4 * 1024 * 1024 * 1024,
+    },
+    LocalModelPreset {
+        id: "qwen3-8b",
+        label: "Qwen3 8B",
+        size_label: "~5.0 GB",
+        gguf_filename: "Qwen3-8B-Q4_K_M.gguf",
+        gguf_url: "https://huggingface.co/unsloth/Qwen3-8B-GGUF/resolve/main/Qwen3-8B-Q4_K_M.gguf",
+        max_bytes: 8 * 1024 * 1024 * 1024,
+    },
+    LocalModelPreset {
+        id: "qwen3-14b",
+        label: "Qwen3 14B",
+        size_label: "~9.0 GB",
+        gguf_filename: "Qwen3-14B-Q4_K_M.gguf",
+        gguf_url: "https://huggingface.co/unsloth/Qwen3-14B-GGUF/resolve/main/Qwen3-14B-Q4_K_M.gguf",
+        max_bytes: 14 * 1024 * 1024 * 1024,
+    },
+    LocalModelPreset {
+        id: "qwen3-32b",
+        label: "Qwen3 32B",
+        size_label: "~19.8 GB",
+        gguf_filename: "Qwen3-32B-Q4_K_M.gguf",
+        gguf_url: "https://huggingface.co/unsloth/Qwen3-32B-GGUF/resolve/main/Qwen3-32B-Q4_K_M.gguf",
+        max_bytes: 26 * 1024 * 1024 * 1024,
+    },
+];
+
+/// Snapshot of AI backend configuration synced from `KokoStore`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiConfig {
+    pub provider: AiProvider,
+    pub local_model_id: String,
+    pub custom_gguf_url: String,
+    pub api_key_claude: String,
+    pub api_key_openai: String,
+    pub api_key_gemini: String,
+    pub api_key_openrouter: String,
+    pub api_key_custom: String,
+    pub ai_model_claude: String,
+    pub ai_model_openai: String,
+    pub ai_model_gemini: String,
+    pub ai_model_openrouter: String,
+    pub ai_model_custom: String,
+    pub ai_endpoint_custom: String,
+}
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        Self::from_store(&KokoStore::default())
+    }
+}
+
+impl AiConfig {
+    pub fn from_store(store: &KokoStore) -> Self {
+        Self {
+            provider: store.ai_provider,
+            local_model_id: store.local_model_id.clone(),
+            custom_gguf_url: store.custom_gguf_url.clone(),
+            api_key_claude: store.api_key_claude.clone(),
+            api_key_openai: store.api_key_openai.clone(),
+            api_key_gemini: store.api_key_gemini.clone(),
+            api_key_openrouter: store.api_key_openrouter.clone(),
+            api_key_custom: store.api_key_custom.clone(),
+            ai_model_claude: store.ai_model_claude.clone(),
+            ai_model_openai: store.ai_model_openai.clone(),
+            ai_model_gemini: store.ai_model_gemini.clone(),
+            ai_model_openrouter: store.ai_model_openrouter.clone(),
+            ai_model_custom: store.ai_model_custom.clone(),
+            ai_endpoint_custom: store.ai_endpoint_custom.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalModelSpec {
+    pub id: String,
+    pub label: String,
+    pub filename: String,
+    pub url: String,
+    pub max_bytes: u64,
+}
+
+pub fn resolve_local_model_spec(model_id: &str, custom_url: &str) -> LocalModelSpec {
+    if model_id == "custom" && !custom_url.trim().is_empty() {
+        let trimmed = custom_url.trim();
+        let raw_name = trimmed
+            .rsplit('/')
+            .next()
+            .unwrap_or("custom-model.gguf")
+            .split('?')
+            .next()
+            .unwrap_or("custom-model.gguf");
+        let filename = if raw_name.to_ascii_lowercase().ends_with(".gguf") {
+            raw_name.to_string()
+        } else {
+            format!("{raw_name}.gguf")
+        };
+        return LocalModelSpec {
+            id: "custom".to_string(),
+            label: filename.clone(),
+            filename,
+            url: trimmed.to_string(),
+            max_bytes: 64 * 1024 * 1024 * 1024,
+        };
+    }
+    let preset = LOCAL_MODEL_PRESETS
+        .iter()
+        .find(|p| p.id == model_id)
+        .unwrap_or(&LOCAL_MODEL_PRESETS[0]);
+    LocalModelSpec {
+        id: preset.id.to_string(),
+        label: preset.label.to_string(),
+        filename: preset.gguf_filename.to_string(),
+        url: preset.gguf_url.to_string(),
+        max_bytes: preset.max_bytes,
+    }
+}
+
+/// Returns true when the given local model preset/custom GGUF + tokenizer are present on disk.
+pub fn is_local_model_installed(spec: &LocalModelSpec) -> bool {
+    file_non_empty(&models_dir().join(&spec.filename)) && file_non_empty(&tokenizer_path())
+}
+
+/// Returns true when a preset model id is installed locally.
+pub fn is_preset_installed(id: &str) -> bool {
+    let spec = resolve_local_model_spec(id, "");
+    is_local_model_installed(&spec)
+}
+
 const MODEL_FILENAME: &str = "Qwen3-0.6B-Q4_K_M.gguf";
 const TOKENIZER_FILENAME: &str = "tokenizer.json";
-const MAX_MODEL_BYTES: u64 = 900 * 1024 * 1024;
 const MAX_TOKENIZER_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_GEN_TOKENS: usize = 48;
 
@@ -195,13 +359,21 @@ pub fn fast_route_command(input: &str) -> Option<AgentAction> {
             return Some(AgentAction::VolumeSet(pct.min(100)));
         }
     }
-    if let Some(rest) = lower.strip_prefix("open ").or_else(|| lower.strip_prefix("launch ")) {
+    if let Some(rest) = lower
+        .strip_prefix("open ")
+        .or_else(|| lower.strip_prefix("launch "))
+        .or_else(|| lower.strip_prefix("start "))
+        .or_else(|| lower.strip_prefix("run "))
+    {
         let target = rest.trim();
         if resolve_allowed_app(target).is_some() {
             return Some(AgentAction::OpenApp(target.to_string()));
         }
         if target.starts_with("https://") || target.starts_with("http://") {
             return Some(AgentAction::OpenUrl(target.to_string()));
+        }
+        if let Some((display_name, _)) = crate::search_popup::find_best_app(target) {
+            return Some(AgentAction::OpenApp(display_name));
         }
     }
     if let Some(rest) = lower.strip_prefix("focus ").or_else(|| lower.strip_prefix("timer ")) {
@@ -267,9 +439,17 @@ pub fn extract_action(reply: &str) -> Option<AgentAction> {
             }
         }
         "open_app" => {
-            let target = val.get("target")?.as_str()?.trim().to_ascii_lowercase();
-            resolve_allowed_app(&target)?;
-            Some(AgentAction::OpenApp(target))
+            let target = val.get("target")?.as_str()?.trim();
+            if target.is_empty() {
+                return None;
+            }
+            if resolve_allowed_app(target).is_some() {
+                Some(AgentAction::OpenApp(target.to_ascii_lowercase()))
+            } else if let Some((display_name, _)) = crate::search_popup::find_best_app(target) {
+                Some(AgentAction::OpenApp(display_name))
+            } else {
+                None
+            }
         }
         "open_url" => {
             let url = val.get("url")?.as_str()?.trim();
@@ -322,9 +502,10 @@ enum WorkerMsg {
     Shutdown,
 }
 
-/// Owns the dedicated background thread that runs standalone Qwen3-0.6B inference.
+/// Owns the dedicated background thread that runs standalone Qwen3 GGUF or cloud API inference.
 pub struct AgentProvider {
     snapshot: Arc<Mutex<AgentSnapshot>>,
+    config: Arc<Mutex<AiConfig>>,
     tx: mpsc::Sender<WorkerMsg>,
     worker: Option<JoinHandle<()>>,
 }
@@ -333,17 +514,27 @@ impl AgentProvider {
     /// Starts the lazy `koko-agent` background worker (loads 0 MB of weights until first prompt).
     pub fn start(hwnd: HWND, notify_msg: u32) -> Self {
         let snapshot = Arc::new(Mutex::new(AgentSnapshot::default()));
+        let config = Arc::new(Mutex::new(AiConfig::from_store(&KokoStore::load())));
         let (tx, rx) = mpsc::channel::<WorkerMsg>();
         let shared = Arc::clone(&snapshot);
+        let cfg_worker = Arc::clone(&config);
         let hwnd_raw = hwnd.0 as isize;
         let worker = thread::Builder::new()
             .name("koko-agent".to_string())
-            .spawn(move || run_agent_worker(hwnd_raw, notify_msg, shared, rx))
+            .spawn(move || run_agent_worker(hwnd_raw, notify_msg, shared, cfg_worker, rx))
             .ok();
         Self {
             snapshot,
+            config,
             tx,
             worker,
+        }
+    }
+
+    /// Updates active provider, local model selection, and cloud API keys from `KokoStore`.
+    pub fn update_config(&self, store: &KokoStore) {
+        if let Ok(mut g) = self.config.lock() {
+            *g = AiConfig::from_store(store);
         }
     }
 
@@ -384,6 +575,7 @@ impl Drop for AgentProvider {
 }
 
 struct LoadedModel {
+    model_id: String,
     weights: ModelWeights,
     tokenizer: Tokenizer,
     device: Device,
@@ -404,10 +596,15 @@ fn set_status(shared: &Arc<Mutex<AgentSnapshot>>, hwnd_raw: isize, msg: u32, sta
     post_update(hwnd_raw, msg);
 }
 
+fn current_cfg(cfg: &Arc<Mutex<AiConfig>>) -> AiConfig {
+    cfg.lock().map(|g| g.clone()).unwrap_or_default()
+}
+
 fn run_agent_worker(
     hwnd_raw: isize,
     notify_msg: u32,
     shared: Arc<Mutex<AgentSnapshot>>,
+    config: Arc<Mutex<AiConfig>>,
     rx: mpsc::Receiver<WorkerMsg>,
 ) {
     // Clean up any partial `.part` downloads left behind by a previous crash or disconnect.
@@ -419,7 +616,9 @@ fn run_agent_worker(
             WorkerMsg::Shutdown => break,
             WorkerMsg::Unload => {
                 loaded = None;
-                let st = if is_model_installed() {
+                let cfg = current_cfg(&config);
+                let spec = resolve_local_model_spec(&cfg.local_model_id, &cfg.custom_gguf_url);
+                let st = if is_local_model_installed(&spec) {
                     AgentStatus::Unloaded
                 } else {
                     AgentStatus::NotInstalled
@@ -428,7 +627,9 @@ fn run_agent_worker(
             }
             WorkerMsg::Download => {
                 cleanup_incomplete_downloads();
-                if let Err(err) = download_model_files(&shared, hwnd_raw, notify_msg) {
+                let cfg = current_cfg(&config);
+                let spec = resolve_local_model_spec(&cfg.local_model_id, &cfg.custom_gguf_url);
+                if let Err(err) = download_model_files(&spec, &shared, hwnd_raw, notify_msg) {
                     cleanup_incomplete_downloads();
                     set_status(&shared, hwnd_raw, notify_msg, AgentStatus::Error(err));
                 } else {
@@ -436,12 +637,14 @@ fn run_agent_worker(
                 }
             }
             WorkerMsg::Ask(prompt) => {
+                let cfg = current_cfg(&config);
                 // Instant <1 ms fast path for direct commands.
                 if let Some(action) = fast_route_command(&prompt) {
+                    let spec = resolve_local_model_spec(&cfg.local_model_id, &cfg.custom_gguf_url);
                     if let Ok(mut g) = shared.lock() {
-                        g.status = if loaded.is_some() {
+                        g.status = if cfg.provider != AiProvider::Local || loaded.is_some() {
                             AgentStatus::Ready
-                        } else if is_model_installed() {
+                        } else if is_local_model_installed(&spec) {
                             AgentStatus::Unloaded
                         } else {
                             AgentStatus::NotInstalled
@@ -453,13 +656,39 @@ fn run_agent_worker(
                     post_update(hwnd_raw, notify_msg);
                     continue;
                 }
-                if !is_model_installed() {
+
+                // Cloud API providers (Claude / ChatGPT / Gemini / OpenRouter / Custom).
+                if cfg.provider != AiProvider::Local {
+                    set_status(&shared, hwnd_raw, notify_msg, AgentStatus::Thinking);
+                    match ask_cloud_provider(&cfg, &prompt) {
+                        Ok(reply) => {
+                            let action = extract_action(&reply);
+                            if let Ok(mut g) = shared.lock() {
+                                g.status = AgentStatus::Ready;
+                                g.last_reply = reply;
+                                g.completed_action = action;
+                                g.reply_seq = g.reply_seq.wrapping_add(1);
+                            }
+                            post_update(hwnd_raw, notify_msg);
+                        }
+                        Err(err) => {
+                            set_status(&shared, hwnd_raw, notify_msg, AgentStatus::Error(err));
+                        }
+                    }
+                    continue;
+                }
+
+                let spec = resolve_local_model_spec(&cfg.local_model_id, &cfg.custom_gguf_url);
+                if !is_local_model_installed(&spec) {
                     set_status(&shared, hwnd_raw, notify_msg, AgentStatus::NotInstalled);
                     continue;
                 }
+                if loaded.as_ref().is_some_and(|m| m.model_id != spec.filename) {
+                    loaded = None;
+                }
                 if loaded.is_none() {
                     set_status(&shared, hwnd_raw, notify_msg, AgentStatus::Loading);
-                    match load_qwen3_model() {
+                    match load_qwen3_model(&spec) {
                         Ok(m) => loaded = Some(m),
                         Err(err) => {
                             // If a downloaded model/tokenizer file was truncated or corrupt,
@@ -468,7 +697,7 @@ fn run_agent_worker(
                             cleanup_incomplete_downloads();
                             if err.should_redownload() {
                                 if let Err(dl_err) =
-                                    download_model_files(&shared, hwnd_raw, notify_msg)
+                                    download_model_files(&spec, &shared, hwnd_raw, notify_msg)
                                 {
                                     cleanup_incomplete_downloads();
                                     set_status(
@@ -480,7 +709,7 @@ fn run_agent_worker(
                                     continue;
                                 }
                                 set_status(&shared, hwnd_raw, notify_msg, AgentStatus::Loading);
-                                match load_qwen3_model() {
+                                match load_qwen3_model(&spec) {
                                     Ok(m) => loaded = Some(m),
                                     Err(err2) => {
                                         cleanup_incomplete_downloads();
@@ -507,7 +736,18 @@ fn run_agent_worker(
                 }
                 set_status(&shared, hwnd_raw, notify_msg, AgentStatus::Thinking);
                 let result = if let Some(m) = loaded.as_mut() {
-                    generate_reply(m, &prompt)
+                    if let Some(app_query) = extract_open_app_query(&prompt) {
+                        match resolve_app_with_llm(m, &app_query) {
+                            Ok(Some(matched)) => Ok(format!(
+                                "{{\"tool\":\"open_app\",\"target\":{}}}",
+                                serde_json::to_string(&matched).unwrap_or_else(|_| format!("\"{matched}\""))
+                            )),
+                            Ok(None) => generate_reply(m, &prompt),
+                            Err(_) => generate_reply(m, &prompt),
+                        }
+                    } else {
+                        generate_reply(m, &prompt)
+                    }
                 } else {
                     Err("Model failed to load".to_string())
                 };
@@ -531,7 +771,152 @@ fn run_agent_worker(
     }
 }
 
+fn ask_cloud_provider(cfg: &AiConfig, prompt: &str) -> Result<String, String> {
+    use serde_json::json;
+
+    match cfg.provider {
+        AiProvider::Local => Err("Local provider".to_string()),
+        AiProvider::Claude => {
+            let key = cfg.api_key_claude.trim();
+            if key.is_empty() {
+                return Err("Claude API key not set in Settings".to_string());
+            }
+            let model = if cfg.ai_model_claude.trim().is_empty() {
+                "claude-sonnet-4-20250514"
+            } else {
+                cfg.ai_model_claude.trim()
+            };
+            let body = json!({
+                "model": model,
+                "max_tokens": 256,
+                "system": SYSTEM_PROMPT,
+                "messages": [{ "role": "user", "content": prompt }],
+            })
+            .to_string();
+            let (status, resp) = winhttp_post_json(
+                "https://api.anthropic.com/v1/messages",
+                &[("x-api-key", key), ("anthropic-version", "2023-06-01")],
+                &body,
+                256 * 1024,
+            )
+            .ok_or_else(|| "Claude network error".to_string())?;
+            if !(200..300).contains(&status) {
+                return Err(format!("Claude HTTP {status}"));
+            }
+            let v: serde_json::Value =
+                serde_json::from_str(&resp).map_err(|e| format!("Claude JSON: {e}"))?;
+            v["content"][0]["text"]
+                .as_str()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Empty Claude response".to_string())
+        }
+        AiProvider::Gemini => {
+            let key = cfg.api_key_gemini.trim();
+            if key.is_empty() {
+                return Err("Gemini API key not set in Settings".to_string());
+            }
+            let model = if cfg.ai_model_gemini.trim().is_empty() {
+                "gemini-2.0-flash"
+            } else {
+                cfg.ai_model_gemini.trim()
+            };
+            let url = format!(
+                "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
+                url_encode(model),
+                url_encode(key)
+            );
+            let body = json!({
+                "systemInstruction": { "parts": [{ "text": SYSTEM_PROMPT }] },
+                "contents": [{ "role": "user", "parts": [{ "text": prompt }] }],
+            })
+            .to_string();
+            let (status, resp) = winhttp_post_json(&url, &[], &body, 256 * 1024)
+                .ok_or_else(|| "Gemini network error".to_string())?;
+            if !(200..300).contains(&status) {
+                return Err(format!("Gemini HTTP {status}"));
+            }
+            let v: serde_json::Value =
+                serde_json::from_str(&resp).map_err(|e| format!("Gemini JSON: {e}"))?;
+            v["candidates"][0]["content"]["parts"][0]["text"]
+                .as_str()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Empty Gemini response".to_string())
+        }
+        AiProvider::ChatGpt | AiProvider::OpenRouter | AiProvider::Custom => {
+            let (url, key, model, extra_headers): (String, &str, &str, Vec<(&str, &str)>) =
+                match cfg.provider {
+                    AiProvider::ChatGpt => (
+                        "https://api.openai.com/v1/chat/completions".to_string(),
+                        cfg.api_key_openai.trim(),
+                        if cfg.ai_model_openai.trim().is_empty() {
+                            "gpt-4o-mini"
+                        } else {
+                            cfg.ai_model_openai.trim()
+                        },
+                        Vec::new(),
+                    ),
+                    AiProvider::OpenRouter => (
+                        "https://openrouter.ai/api/v1/chat/completions".to_string(),
+                        cfg.api_key_openrouter.trim(),
+                        if cfg.ai_model_openrouter.trim().is_empty() {
+                            "openai/gpt-4o-mini"
+                        } else {
+                            cfg.ai_model_openrouter.trim()
+                        },
+                        vec![
+                            ("HTTP-Referer", "https://kokopet.vercel.app"),
+                            ("X-Title", "Koko"),
+                        ],
+                    ),
+                    _ => {
+                        let ep = cfg.ai_endpoint_custom.trim();
+                        if ep.is_empty() {
+                            return Err("Custom API endpoint URL not set in Settings".to_string());
+                        }
+                        let m = cfg.ai_model_custom.trim();
+                        if m.is_empty() {
+                            return Err("Custom model name not set in Settings".to_string());
+                        }
+                        (ep.to_string(), cfg.api_key_custom.trim(), m, Vec::new())
+                    }
+                };
+            if key.is_empty() && cfg.provider != AiProvider::Custom {
+                return Err(format!("{} API key not set in Settings", cfg.provider.label()));
+            }
+            let auth_header = format!("Bearer {key}");
+            let mut headers = extra_headers;
+            if !key.is_empty() {
+                headers.push(("Authorization", &auth_header));
+            }
+            let body = json!({
+                "model": model,
+                "max_tokens": 256,
+                "messages": [
+                    { "role": "system", "content": SYSTEM_PROMPT },
+                    { "role": "user", "content": prompt },
+                ],
+            })
+            .to_string();
+            let (status, resp) = winhttp_post_json(&url, &headers, &body, 256 * 1024)
+                .ok_or_else(|| format!("{} network error", cfg.provider.label()))?;
+            if !(200..300).contains(&status) {
+                return Err(format!("{} HTTP {status}", cfg.provider.label()));
+            }
+            let v: serde_json::Value = serde_json::from_str(&resp)
+                .map_err(|e| format!("{} JSON: {e}", cfg.provider.label()))?;
+            v["choices"][0]["message"]["content"]
+                .as_str()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("Empty {} response", cfg.provider.label()))
+        }
+    }
+}
+
 fn download_model_files(
+    spec: &LocalModelSpec,
     shared: &Arc<Mutex<AgentSnapshot>>,
     hwnd_raw: isize,
     notify_msg: u32,
@@ -581,22 +966,21 @@ fn download_model_files(
         }
     }
 
-    if !file_non_empty(&model_path()) {
+    let target_path = dir.join(&spec.filename);
+    if !file_non_empty(&target_path) {
         let mut last_pct: u8 = 255;
+        let dl_label = format!("Downloading {}", spec.label);
         set_status(
             shared,
             hwnd_raw,
             notify_msg,
             AgentStatus::Downloading {
                 pct: 0,
-                label: "Downloading 0.6B".to_string(),
+                label: dl_label.clone(),
             },
         );
-        let model_status = winhttp_download_to_file(
-            MODEL_GGUF_URL,
-            &model_path(),
-            MAX_MODEL_BYTES,
-            |done, total| {
+        let model_status =
+            winhttp_download_to_file(&spec.url, &target_path, spec.max_bytes, |done, total| {
                 let pct = if total > 0 {
                     ((done * 100) / total).min(100) as u8
                 } else {
@@ -610,13 +994,12 @@ fn download_model_files(
                         notify_msg,
                         AgentStatus::Downloading {
                             pct,
-                            label: "Downloading 0.6B".to_string(),
+                            label: dl_label.clone(),
                         },
                     );
                 }
-            },
-        )
-        .ok_or_else(|| "Model download failed".to_string())?;
+            })
+            .ok_or_else(|| "Model download failed".to_string())?;
         if !(200..300).contains(&model_status) {
             return Err(format!("Model HTTP {model_status}"));
         }
@@ -650,13 +1033,13 @@ impl LoadError {
     }
 }
 
-fn load_qwen3_model() -> Result<LoadedModel, LoadError> {
+fn load_qwen3_model(spec: &LocalModelSpec) -> Result<LoadedModel, LoadError> {
     let device = Device::Cpu;
     let tok_path = tokenizer_path();
     let tokenizer = tokenizers::from_file(&tok_path)
         .map_err(|e| LoadError::corrupt(&tok_path, format!("tokenizer: {e}")))?;
 
-    let g_path = model_path();
+    let g_path = models_dir().join(&spec.filename);
     let file = File::open(&g_path).map_err(|e| LoadError::other(format!("open gguf: {e}")))?;
     let mut reader = BufReader::new(file);
     let content = match gguf_file::Content::read(&mut reader) {
@@ -679,12 +1062,58 @@ fn load_qwen3_model() -> Result<LoadedModel, LoadError> {
     let im_end_id = tokenizer.token_to_id("<|im_end|>");
     let eos_id = tokenizer.token_to_id("<|endoftext|>");
     Ok(LoadedModel {
+        model_id: spec.filename.clone(),
         weights,
         tokenizer,
         device,
         im_end_id,
         eos_id,
     })
+}
+
+fn extract_open_app_query(prompt: &str) -> Option<String> {
+    let lower = prompt.trim().to_ascii_lowercase();
+    for prefix in ["open ", "launch ", "start ", "run ", "play "] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let target = rest.trim().trim_end_matches(['.', '!', '?']).trim();
+            if !target.is_empty()
+                && !target.starts_with("http://")
+                && !target.starts_with("https://")
+            {
+                return Some(target.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Uses Qwen3-0.6B to match a user's app query (like `"gta 6"`) against the actual
+/// installed apps list when fast deterministic/acronym matching didn't find it.
+fn resolve_app_with_llm(model: &mut LoadedModel, query: &str) -> Result<Option<String>, String> {
+    let names = crate::search_popup::installed_app_names(40);
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let list = names.join(", ");
+    let prompt = format!(
+        "Installed apps: {list}\nThe user wants to open: \"{query}\".\nReply ONLY with the exact matching app name from the installed apps list above, or reply NONE if no app matches."
+    );
+    let reply = generate_reply(model, &prompt)?;
+    let cleaned = reply
+        .trim()
+        .trim_matches(['"', '\'', '.', '`', ' '])
+        .trim();
+    if cleaned.is_empty() || cleaned.eq_ignore_ascii_case("none") {
+        return Ok(None);
+    }
+    if let Some((display_name, _)) = crate::search_popup::find_best_app(cleaned) {
+        return Ok(Some(display_name));
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    if let Some(exact) = names.into_iter().find(|n| n.to_ascii_lowercase() == lower) {
+        return Ok(Some(exact));
+    }
+    Ok(None)
 }
 
 fn generate_reply(model: &mut LoadedModel, user_prompt: &str) -> Result<String, String> {

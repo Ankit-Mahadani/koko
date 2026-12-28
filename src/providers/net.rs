@@ -25,6 +25,115 @@ pub fn winhttp_get(host: &str, path: &str, max_bytes: usize) -> Option<(u32, Str
     Some((status, text))
 }
 
+/// Performs a synchronous HTTPS POST with a JSON body via WinHTTP, returning `(status_code, utf8_body)`.
+pub fn winhttp_post_json(
+    url: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+    max_bytes: usize,
+) -> Option<(u32, String)> {
+    let rest = url.strip_prefix("https://")?;
+    let (host_port, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = match host_port.split_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().unwrap_or(443)),
+        None => (host_port, 443),
+    };
+    let session = WinHttpHandle(unsafe {
+        WinHttpOpen(
+            w!("KokoDesktopPet/0.2.0 (https://github.com/Ankit-Mahadani/koko)"),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        )
+    });
+    if session.0.is_null() {
+        return None;
+    }
+    let host_w = HSTRING::from(host);
+    let connect = WinHttpHandle(unsafe { WinHttpConnect(session.0, &host_w, port, 0) });
+    if connect.0.is_null() {
+        return None;
+    }
+    let path_w = HSTRING::from(path);
+    let request = WinHttpHandle(unsafe {
+        WinHttpOpenRequest(
+            connect.0,
+            w!("POST"),
+            &path_w,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            core::ptr::null(),
+            WINHTTP_FLAG_SECURE,
+        )
+    });
+    if request.0.is_null() {
+        return None;
+    }
+    let mut header_block = String::from("Content-Type: application/json\r\n");
+    for (k, v) in headers {
+        header_block.push_str(k);
+        header_block.push_str(": ");
+        header_block.push_str(v);
+        header_block.push_str("\r\n");
+    }
+    let headers_u16: Vec<u16> = header_block.encode_utf16().collect();
+    let body_bytes = body.as_bytes();
+    unsafe {
+        WinHttpSendRequest(
+            request.0,
+            Some(&headers_u16),
+            Some(body_bytes.as_ptr().cast()),
+            body_bytes.len() as u32,
+            body_bytes.len() as u32,
+            0,
+        )
+        .ok()?;
+        WinHttpReceiveResponse(request.0, core::ptr::null_mut()).ok()?;
+    }
+
+    let mut status_code: u32 = 0;
+    let mut status_size: u32 = std::mem::size_of::<u32>() as u32;
+    let mut header_idx: u32 = 0;
+    unsafe {
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some((&mut status_code as *mut u32).cast()),
+            &mut status_size,
+            &mut header_idx,
+        )
+        .ok()?;
+    }
+
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        let mut avail: u32 = 0;
+        if unsafe { WinHttpQueryDataAvailable(request.0, &mut avail) }.is_err() || avail == 0 {
+            break;
+        }
+        let want = (avail as usize).min(buf.len());
+        let mut read: u32 = 0;
+        if unsafe { WinHttpReadData(request.0, buf.as_mut_ptr().cast(), want as u32, &mut read) }
+            .is_err()
+            || read == 0
+        {
+            break;
+        }
+        if out.len().saturating_add(read as usize) > max_bytes {
+            break;
+        }
+        out.extend_from_slice(&buf[..read as usize]);
+    }
+    let text = String::from_utf8_lossy(&out).into_owned();
+    Some((status_code, text))
+}
+
 /// Downloads an arbitrary `https://host/path` resource into raw bytes, reporting progress bytes.
 pub fn winhttp_download_https<F: FnMut(usize)>(
     url: &str,

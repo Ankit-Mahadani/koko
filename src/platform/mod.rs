@@ -437,7 +437,9 @@ impl WindowController {
                     AudioCue::HusSfx => self.voice.play_hus_sfx(),
                     AudioCue::OnboardingMusic => self.voice.play_onboarding_loop(),
                     AudioCue::Situational(sfx) => self.voice.play_situational(sfx),
-                    AudioCue::Speak(text) => self.voice.speak(&text),
+                    AudioCue::Speak(text) => {
+                        self.voice.speak(&text, self.state.store.voice_engine);
+                    }
                 }
             }
         }
@@ -1465,7 +1467,7 @@ unsafe extern "system" fn island_wnd_proc(
             ctrl.state.on_mouse_leave();
             if ctrl.state.mode == IslandMode::Collapsed && ctrl.stt_provider.is_listening() {
                 // Grace window so the final spoken words finish recognizing & dispatch in background.
-                ctrl.stt_provider.stop_after_grace(1200);
+                ctrl.stt_provider.stop_after_grace(1800);
             }
             ctrl.sync_region_and_render();
             LRESULT(0)
@@ -1773,6 +1775,13 @@ unsafe extern "system" fn island_wnd_proc(
                 return LRESULT(0);
             };
             ctrl.state.reload_store_from_disk();
+            ctrl.agent_provider.update_config(&ctrl.state.store);
+            if wparam.0 == 1 {
+                ctrl.agent_provider.start_download();
+            }
+            if ctrl.state.store.voice_engine == crate::settings::VoiceEngine::Windows {
+                ctrl.voice.release_kokoro();
+            }
             if ctrl.applied_hotkey != ctrl.state.store.toggle_hotkey {
                 apply_toggle_hotkey(hwnd, &ctrl.state.store.toggle_hotkey);
                 ctrl.applied_hotkey = ctrl.state.store.toggle_hotkey.clone();

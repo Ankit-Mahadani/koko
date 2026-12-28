@@ -147,6 +147,109 @@ impl PetSkin {
     }
 }
 
+/// Selectable AI backend provider (`Local` default using Qwen3-0.6B GGUF).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AiProvider {
+    Local,
+    Claude,
+    ChatGpt,
+    Gemini,
+    OpenRouter,
+    Custom,
+}
+
+impl AiProvider {
+    pub const ALL: [Self; 6] = [
+        Self::Local,
+        Self::Claude,
+        Self::ChatGpt,
+        Self::Gemini,
+        Self::OpenRouter,
+        Self::Custom,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Local => "Local (GGUF)",
+            Self::Claude => "Claude",
+            Self::ChatGpt => "ChatGPT",
+            Self::Gemini => "Gemini",
+            Self::OpenRouter => "OpenRouter",
+            Self::Custom => "Custom API",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Claude => "claude",
+            Self::ChatGpt => "chatgpt",
+            Self::Gemini => "gemini",
+            Self::OpenRouter => "openrouter",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub fn from_key(k: &str) -> Self {
+        match k {
+            "claude" | "anthropic" => Self::Claude,
+            "chatgpt" | "openai" => Self::ChatGpt,
+            "gemini" | "google" => Self::Gemini,
+            "openrouter" => Self::OpenRouter,
+            "custom" => Self::Custom,
+            _ => Self::Local,
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Local => Self::Claude,
+            Self::Claude => Self::ChatGpt,
+            Self::ChatGpt => Self::Gemini,
+            Self::Gemini => Self::OpenRouter,
+            Self::OpenRouter => Self::Custom,
+            Self::Custom => Self::Local,
+        }
+    }
+}
+
+/// Selectable TTS voice engine (`Windows` default for low RAM, `Kokoro` optional local 82M model).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoiceEngine {
+    Windows,
+    Kokoro,
+}
+
+impl VoiceEngine {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Windows => "Windows",
+            Self::Kokoro => "Kokoro",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Windows => "windows",
+            Self::Kokoro => "kokoro",
+        }
+    }
+
+    pub fn from_key(k: &str) -> Self {
+        match k {
+            "kokoro" => Self::Kokoro,
+            _ => Self::Windows,
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Windows => Self::Kokoro,
+            Self::Kokoro => Self::Windows,
+        }
+    }
+}
+
 /// How often Koko spontaneously initiates chatter or ambient reactions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InteractionFreq {
@@ -397,6 +500,21 @@ pub struct KokoStore {
     pub koko_talk_enabled: bool,
     pub sound_fx_enabled: bool,
     pub voice_tts_enabled: bool,
+    pub voice_engine: VoiceEngine,
+    pub ai_provider: AiProvider,
+    pub local_model_id: String,
+    pub custom_gguf_url: String,
+    pub api_key_claude: String,
+    pub api_key_openai: String,
+    pub api_key_gemini: String,
+    pub api_key_openrouter: String,
+    pub api_key_custom: String,
+    pub ai_model_claude: String,
+    pub ai_model_openai: String,
+    pub ai_model_gemini: String,
+    pub ai_model_openrouter: String,
+    pub ai_model_custom: String,
+    pub ai_endpoint_custom: String,
     pub pet_energy: u8,
     pub game_best: u32,
     pub runner_best: u32,
@@ -459,6 +577,21 @@ impl Default for KokoStore {
             koko_talk_enabled: true,
             sound_fx_enabled: true,
             voice_tts_enabled: true,
+            voice_engine: VoiceEngine::Windows,
+            ai_provider: AiProvider::Local,
+            local_model_id: "qwen3-0.6b".to_string(),
+            custom_gguf_url: String::new(),
+            api_key_claude: String::new(),
+            api_key_openai: String::new(),
+            api_key_gemini: String::new(),
+            api_key_openrouter: String::new(),
+            api_key_custom: String::new(),
+            ai_model_claude: "claude-sonnet-4-20250514".to_string(),
+            ai_model_openai: "gpt-4o-mini".to_string(),
+            ai_model_gemini: "gemini-2.0-flash".to_string(),
+            ai_model_openrouter: "openai/gpt-4o-mini".to_string(),
+            ai_model_custom: String::new(),
+            ai_endpoint_custom: String::new(),
             pet_energy: 85,
             game_best: 0,
             runner_best: 0,
@@ -544,6 +677,21 @@ impl KokoStore {
             koko_talk_enabled: true,
             sound_fx_enabled: true,
             voice_tts_enabled: true,
+            voice_engine: VoiceEngine::Windows,
+            ai_provider: AiProvider::Local,
+            local_model_id: "qwen3-0.6b".to_string(),
+            custom_gguf_url: String::new(),
+            api_key_claude: String::new(),
+            api_key_openai: String::new(),
+            api_key_gemini: String::new(),
+            api_key_openrouter: String::new(),
+            api_key_custom: String::new(),
+            ai_model_claude: "claude-sonnet-4-20250514".to_string(),
+            ai_model_openai: "gpt-4o-mini".to_string(),
+            ai_model_gemini: "gemini-2.0-flash".to_string(),
+            ai_model_openrouter: "openai/gpt-4o-mini".to_string(),
+            ai_model_custom: String::new(),
+            ai_endpoint_custom: String::new(),
             pet_energy: 85,
             game_best: 0,
             runner_best: 0,
@@ -689,6 +837,62 @@ impl KokoStore {
                 Some("SOUND_FX") if parts.len() >= 3 => {
                     store.sound_fx_enabled = parts[1] == "1";
                     store.voice_tts_enabled = parts[2] == "1";
+                }
+                Some("VOICE_ENGINE") if parts.len() >= 2 => {
+                    store.voice_engine = VoiceEngine::from_key(parts[1]);
+                }
+                Some("AI_PROVIDER") if parts.len() >= 2 => {
+                    store.ai_provider = AiProvider::from_key(parts[1]);
+                }
+                Some("AI_LOCAL_MODEL") if parts.len() >= 2 => {
+                    let id = unescape_field(parts[1]);
+                    if !id.is_empty() {
+                        store.local_model_id = id;
+                    }
+                }
+                Some("AI_CUSTOM_GGUF") if parts.len() >= 2 => {
+                    store.custom_gguf_url = unescape_field(parts[1]);
+                }
+                Some("AI_KEY") if parts.len() >= 3 => {
+                    let val = unescape_field(parts[2]);
+                    match parts[1] {
+                        "claude" => store.api_key_claude = val,
+                        "chatgpt" | "openai" => store.api_key_openai = val,
+                        "gemini" => store.api_key_gemini = val,
+                        "openrouter" => store.api_key_openrouter = val,
+                        "custom" => store.api_key_custom = val,
+                        _ => {}
+                    }
+                }
+                Some("AI_MODEL") if parts.len() >= 3 => {
+                    let val = unescape_field(parts[2]);
+                    match parts[1] {
+                        "claude" => {
+                            if !val.is_empty() {
+                                store.ai_model_claude = val;
+                            }
+                        }
+                        "chatgpt" | "openai" => {
+                            if !val.is_empty() {
+                                store.ai_model_openai = val;
+                            }
+                        }
+                        "gemini" => {
+                            if !val.is_empty() {
+                                store.ai_model_gemini = val;
+                            }
+                        }
+                        "openrouter" => {
+                            if !val.is_empty() {
+                                store.ai_model_openrouter = val;
+                            }
+                        }
+                        "custom" => store.ai_model_custom = val,
+                        _ => {}
+                    }
+                }
+                Some("AI_ENDPOINT") if parts.len() >= 2 => {
+                    store.ai_endpoint_custom = unescape_field(parts[1]);
                 }
                 Some("PET_CARE") if parts.len() >= 3 => {
                     store.pet_energy = parts[1].parse::<u8>().unwrap_or(85).min(100);
@@ -1049,6 +1253,46 @@ impl KokoStore {
             b01(self.sound_fx_enabled),
             b01(self.voice_tts_enabled)
         ));
+        out.push_str(&format!("VOICE_ENGINE\t{}\n", self.voice_engine.key()));
+        out.push_str(&format!("AI_PROVIDER\t{}\n", self.ai_provider.key()));
+        out.push_str(&format!(
+            "AI_LOCAL_MODEL\t{}\n",
+            escape_field(&self.local_model_id)
+        ));
+        if !self.custom_gguf_url.is_empty() {
+            out.push_str(&format!(
+                "AI_CUSTOM_GGUF\t{}\n",
+                escape_field(&self.custom_gguf_url)
+            ));
+        }
+        for (k, v) in [
+            ("claude", &self.api_key_claude),
+            ("chatgpt", &self.api_key_openai),
+            ("gemini", &self.api_key_gemini),
+            ("openrouter", &self.api_key_openrouter),
+            ("custom", &self.api_key_custom),
+        ] {
+            if !v.is_empty() {
+                out.push_str(&format!("AI_KEY\t{k}\t{}\n", escape_field(v)));
+            }
+        }
+        for (k, v) in [
+            ("claude", &self.ai_model_claude),
+            ("chatgpt", &self.ai_model_openai),
+            ("gemini", &self.ai_model_gemini),
+            ("openrouter", &self.ai_model_openrouter),
+            ("custom", &self.ai_model_custom),
+        ] {
+            if !v.is_empty() {
+                out.push_str(&format!("AI_MODEL\t{k}\t{}\n", escape_field(v)));
+            }
+        }
+        if !self.ai_endpoint_custom.is_empty() {
+            out.push_str(&format!(
+                "AI_ENDPOINT\t{}\n",
+                escape_field(&self.ai_endpoint_custom)
+            ));
+        }
         out.push_str(&format!("PET_CARE\t{}\t{}\n", self.pet_energy, self.game_best));
         out.push_str(&format!("RUNNER_BEST\t{}\n", self.runner_best));
         out.push_str(&format!(
@@ -1308,6 +1552,10 @@ mod tests {
             name: "Code".to_string(),
             path: "C:\\Tools\\Code.exe".to_string(),
         }];
+        store.voice_engine = VoiceEngine::Kokoro;
+        store.ai_provider = AiProvider::OpenRouter;
+        store.local_model_id = "qwen3-4b".to_string();
+        store.api_key_openrouter = "sk-or-test".to_string();
         let serialized = store.to_storage_string();
         let parsed = KokoStore::from_storage_str(&serialized);
         assert_eq!(parsed.user_name.as_deref(), Some("Ankit"));
@@ -1315,5 +1563,12 @@ mod tests {
         assert!(parsed.recent_capture_enabled);
         assert_eq!(parsed.shelf_paths, store.shelf_paths);
         assert_eq!(parsed.recent_apps, store.recent_apps);
+        assert_eq!(parsed.voice_engine, VoiceEngine::Kokoro);
+        assert_eq!(KokoStore::default().voice_engine, VoiceEngine::Windows);
+        assert_eq!(parsed.ai_provider, AiProvider::OpenRouter);
+        assert_eq!(parsed.local_model_id, "qwen3-4b");
+        assert_eq!(parsed.api_key_openrouter, "sk-or-test");
+        assert_eq!(KokoStore::default().ai_provider, AiProvider::Local);
+        assert_eq!(KokoStore::default().local_model_id, "qwen3-0.6b");
     }
 }
